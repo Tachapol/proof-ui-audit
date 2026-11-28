@@ -34,6 +34,7 @@ export async function evaluateDomChecklistMetrics(
   reflow320: { docScrollW: number; overflowing: string[]; navAccessibleAt320: boolean };
   desktopScreenshotBase64?: string;
   mobile320ScreenshotBase64?: string;
+  desktopOverflowAt1280: boolean;
 }> {
   const parsed = new URL(targetUrl);
   const localOriginUrl = new URL(localOrigin);
@@ -776,6 +777,12 @@ export async function evaluateDomChecklistMetrics(
       desktopScreenshotBase64 = undefined;
     }
 
+    const desktopOverflowAt1280 = await page.evaluate(() => {
+      const docEl = document.documentElement;
+      const scrollW = Math.max(docEl.scrollWidth, document.body?.scrollWidth || 0);
+      return scrollW > window.innerWidth + 1;
+    });
+
     // Collect exact 320px overflowing selectors & capture resting 320px screenshot
     await page.setViewportSize({ width: 320, height: 640 });
 
@@ -859,6 +866,7 @@ export async function evaluateDomChecklistMetrics(
       reflow320,
       desktopScreenshotBase64,
       mobile320ScreenshotBase64,
+      desktopOverflowAt1280,
     };
   } finally {
     await browser.close();
@@ -877,6 +885,7 @@ export async function runFullChecklistAudit(input: {
   html: string;
   screenshotBase64?: string;
   mobile320ScreenshotBase64?: string;
+  desktopOverflowAt1280: boolean;
   navAccessibleAt320: boolean;
 }> {
   const { targetUrl, html } = resolveTarget(input);
@@ -911,6 +920,7 @@ export async function runFullChecklistAudit(input: {
     html: html || domRes.pageHtml,
     screenshotBase64: domRes.desktopScreenshotBase64,
     mobile320ScreenshotBase64: domRes.mobile320ScreenshotBase64,
+    desktopOverflowAt1280: domRes.desktopOverflowAt1280,
     navAccessibleAt320: domRes.reflow320.navAccessibleAt320,
   };
 }

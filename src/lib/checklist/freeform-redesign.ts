@@ -61,7 +61,10 @@ function buildFreeformPrompt(
     'RULES:',
     '1. Preserve all real copy, links, navigation items, forms, images, and brand identity — do NOT delete real content or replace it with placeholders.',
     '2. Elevate visual polish: clean spacing rhythm, clear visual hierarchy, strong contrast (>= 4.5:1 text, >= 3:1 UI borders/icons), visible :focus-visible rings, >= 44px touch targets, and clean responsive reflow at 320px without horizontal overflow.',
-    '3. Keep all styles inside the HTML (<style> in <head>) so it renders standalone.',
+    '3. Prevent overlaps: NEVER use fixed `height` on cards, price blocks, or containers that hold buttons/text; use `height: auto`, `min-height`, `flex-direction: column`, and `gap` so >= 44px buttons never overlap adjacent text.',
+    '4. Header & tab bars: keep action buttons in the same row visually aligned (`white-space: nowrap` + `flex-wrap: wrap` with `gap`) so one button does not wrap taller than siblings, and wrap/fit tab bars on mobile without horizontal scrollbars.',
+    '5. Clean link styling: keep `nav`, `footer`, and list/card links (`li a`, button-like links) clean with `text-decoration: none` and a distinct link color (different from surrounding text so `link-distinguishability` passes cleanly); reserve default `text-decoration: underline` for inline links inside prose paragraphs (`p a`) or `:hover`/`:focus-visible`.',
+    '6. Keep all styles inside the HTML (<style> in <head>) so it renders standalone, and keep CSS concise without redundant comments.',
     '',
     'Return ONLY valid JSON with these exact keys:',
     '{',
@@ -114,14 +117,16 @@ function buildPolishPrompt(
     .join('\n');
 }
 
-async function invokeFreeformModel(
+async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
+  schema: T,
   prompt: string,
   desktopBase64?: string,
   mobileBase64?: string
 ): Promise<{
-  parsed: z.infer<typeof FreeformRedesignOutputSchema>;
+  parsed: z.infer<T>;
   provider: 'gemini-vision' | 'openai-vision';
-} | null> {
+} | { error: string }> {
+  const errors: string[] = [];
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
     try {
@@ -142,17 +147,16 @@ async function invokeFreeformModel(
         generationConfig: {
           temperature: 0.2,
           responseMimeType: 'application/json',
-          maxOutputTokens: 16384,
+          maxOutputTokens: 24576,
         },
       });
-      const parsed = FreeformRedesignOutputSchema.safeParse(
-        extractJsonObject(res.response.text())
-      );
+      const parsed = schema.safeParse(extractJsonObject(res.response.text()));
       if (parsed.success) {
         return { parsed: parsed.data, provider: 'gemini-vision' };
       }
-    } catch {
-      // Fall through to OpenAI-compatible provider
+      errors.push(`gemini: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
+    } catch (err) {
+      errors.push(`gemini: ${err instanceof Error ? err.message : 'request failed'}`);
     }
   }
 
@@ -193,25 +197,46 @@ async function invokeFreeformModel(
           max_tokens: 16384,
           messages: [{ role: 'user', content: contentParts }],
         }),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(110_000),
       });
 
       if (response.ok) {
         const json = await response.json();
         const rawText = json?.choices?.[0]?.message?.content;
         if (typeof rawText === 'string') {
-          const parsed = FreeformRedesignOutputSchema.safeParse(extractJsonObject(rawText));
+          const parsed = schema.safeParse(extractJsonObject(rawText));
           if (parsed.success) {
             return { parsed: parsed.data, provider: 'openai-vision' };
           }
+          errors.push(`openai: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
+        } else {
+          errors.push('openai: empty message content');
         }
+      } else {
+        errors.push(`openai: HTTP ${response.status}`);
       }
-    } catch {
-      // Handled below
+    } catch (err) {
+      errors.push(`openai: ${err instanceof Error ? err.message : 'request failed'}`);
     }
   }
 
-  return null;
+  return {
+    error:
+      errors.length > 0
+        ? errors.join(' | ')
+        : 'No AI provider configured (set GEMINI_API_KEY or LLM_API_KEY / LLM_BASE_URL / CPE_MODEL).',
+  };
+}
+
+async function invokeFreeformModel(
+  prompt: string,
+  desktopBase64?: string,
+  mobileBase64?: string
+): Promise<{
+  parsed: z.infer<typeof FreeformRedesignOutputSchema>;
+  provider: 'gemini-vision' | 'openai-vision';
+} | { error: string }> {
+  return invokeVisionJsonModel(FreeformRedesignOutputSchema, prompt, desktopBase64, mobileBase64);
 }
 
 function buildSnapshotFromEval(params: {
@@ -287,11 +312,17 @@ export async function runFreeformAiRedesign(input: {
   maxIterations?: number;
   enablePolishPass?: boolean;
   startIterationNumber?: number;
+  onIteration?: (event: {
+    baselineSummary: ChecklistSummary;
+    snapshot: IterationSnapshot;
+    iterationIndex: number;
+    bestIterationIndex: number;
+  }) => void | Promise<void>;
 }): Promise<{
   baselineSummary: ChecklistSummary;
   iterations: IterationSnapshot[];
   bestIterationIndex: number;
-  stopReason: 'all_passed' | 'no_improvement' | 'max_iterations';
+  stopReason: 'all_passed' | 'targets_passed' | 'no_improvement' | 'max_iterations';
   critique: string[];
   summaryText: string;
   provider: 'gemini-vision' | 'openai-vision';
@@ -313,10 +344,8 @@ export async function runFreeformAiRedesign(input: {
     baselineEval.mobile320ScreenshotBase64
   );
 
-  if (!aiOut) {
-    throw new Error(
-      'AI Critique & Generate unavailable: configure GEMINI_API_KEY or LLM_API_KEY / LLM_BASE_URL / CPE_MODEL.'
-    );
+  if ('error' in aiOut) {
+    throw new Error(`AI Critique & Generate failed: ${aiOut.error}`);
   }
 
   let currentEval = await runFullChecklistAudit({
@@ -336,16 +365,53 @@ export async function runFreeformAiRedesign(input: {
     critique: aiOut.parsed.critique,
   });
 
+  const focusIdSet = new Set((input.focusMetrics || []).map((m) => m.id));
+  const baselinePassedSet = new Set(
+    baselineEval.summary.items
+      .filter((item) => item.status === 'pass')
+      .map((item) => item.id)
+  );
+
+  const round1DesktopOverflowRegressed =
+    !baselineEval.desktopOverflowAt1280 && currentEval.desktopOverflowAt1280;
+  const round1Safe =
+    round1Snapshot.regressedIds.length === 0 &&
+    currentEval.navAccessibleAt320 &&
+    !round1DesktopOverflowRegressed &&
+    round1Snapshot.summary.totalPassed > baselineEval.summary.totalPassed;
+
+  if (round1DesktopOverflowRegressed) {
+    round1Snapshot.notes = 'Desktop layout now overflows at 1280px.';
+    round1Snapshot.vlmReview = {
+      verdict: 'reject',
+      guardPassed: false,
+      viewportEvaluated: '1280x800',
+      critique: 'Desktop layout now overflows at 1280px.',
+      provider: aiOut.provider,
+    };
+  }
+
   const generatedIterations: IterationSnapshot[] = [round1Snapshot];
-  let bestSnapshot = round1Snapshot;
-  let bestIterationIndex = 0;
+  let bestSnapshot: IterationSnapshot | null = round1Safe ? round1Snapshot : null;
+  let bestIterationIndex = round1Safe ? 0 : -1;
+  await input.onIteration?.({
+    baselineSummary: baselineEval.summary,
+    snapshot: round1Snapshot,
+    iterationIndex: 0,
+    bestIterationIndex,
+  });
   let currentHtml = aiOut.parsed.html;
-  let stopReason: 'all_passed' | 'no_improvement' | 'max_iterations' =
-    currentEval.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations';
+  let stopReason: 'all_passed' | 'targets_passed' | 'no_improvement' | 'max_iterations' =
+    round1Safe && currentEval.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations';
 
   for (let round = 2; round <= maxRounds; round++) {
     const remainingFails: FocusMetricHint[] = currentEval.summary.items
-      .filter((item) => item.status === 'fail')
+      .filter((item) => {
+        const isSelectedTarget = focusIdSet.has(item.id) && item.status !== 'pass' && item.status !== 'notApplicable';
+        const isRegressed = item.status === 'fail' && baselinePassedSet.has(item.id);
+        const isFallbackAllFail = focusIdSet.size === 0 && item.status === 'fail';
+        return isSelectedTarget || isRegressed || isFallbackAllFail;
+      })
       .map((item) => ({
         id: item.id,
         title: item.title,
@@ -356,7 +422,7 @@ export async function runFreeformAiRedesign(input: {
       }));
 
     if (remainingFails.length === 0) {
-      stopReason = 'all_passed';
+      stopReason = currentEval.summary.totalFailed === 0 ? 'all_passed' : 'targets_passed';
       break;
     }
 
@@ -366,7 +432,7 @@ export async function runFreeformAiRedesign(input: {
       currentEval.screenshotBase64,
       currentEval.mobile320ScreenshotBase64
     );
-    if (!polishOut) break;
+    if ('error' in polishOut) break;
 
     const polishEval = await runFullChecklistAudit({
       html: polishOut.parsed.html,
@@ -383,7 +449,35 @@ export async function runFreeformAiRedesign(input: {
       critique: polishOut.parsed.critique,
     });
 
-    if (polishSnapshot.summary.totalPassed <= bestSnapshot.summary.totalPassed) {
+    const polishDesktopOverflowRegressed =
+      !baselineEval.desktopOverflowAt1280 && polishEval.desktopOverflowAt1280;
+    const polishSafe =
+      polishSnapshot.regressedIds.length === 0 &&
+      polishEval.navAccessibleAt320 &&
+      !polishDesktopOverflowRegressed &&
+      polishSnapshot.summary.totalPassed > (bestSnapshot?.summary.totalPassed ?? baselineEval.summary.totalPassed);
+
+    if (polishDesktopOverflowRegressed) {
+      polishSnapshot.notes = 'Desktop layout now overflows at 1280px.';
+      polishSnapshot.vlmReview = {
+        verdict: 'reject',
+        guardPassed: false,
+        viewportEvaluated: '1280x800',
+        critique: 'Desktop layout now overflows at 1280px.',
+        provider: polishOut.provider,
+      };
+      generatedIterations.push(polishSnapshot);
+      await input.onIteration?.({
+        baselineSummary: baselineEval.summary,
+        snapshot: polishSnapshot,
+        iterationIndex: generatedIterations.length - 1,
+        bestIterationIndex,
+      });
+      stopReason = 'no_improvement';
+      break;
+    }
+
+    if (!polishSafe) {
       stopReason = 'no_improvement';
       break;
     }
@@ -391,6 +485,12 @@ export async function runFreeformAiRedesign(input: {
     generatedIterations.push(polishSnapshot);
     bestSnapshot = polishSnapshot;
     bestIterationIndex = generatedIterations.length - 1;
+    await input.onIteration?.({
+      baselineSummary: baselineEval.summary,
+      snapshot: polishSnapshot,
+      iterationIndex: generatedIterations.length - 1,
+      bestIterationIndex,
+    });
     currentHtml = polishOut.parsed.html;
     currentEval = polishEval;
 
@@ -405,8 +505,8 @@ export async function runFreeformAiRedesign(input: {
     iterations: generatedIterations,
     bestIterationIndex,
     stopReason,
-    critique: bestSnapshot.appliedPatch?.notes ? [bestSnapshot.appliedPatch.notes] : aiOut.parsed.critique,
-    summaryText: bestSnapshot.vlmReview?.critique || aiOut.parsed.summary,
+    critique: bestSnapshot?.appliedPatch?.notes ? [bestSnapshot.appliedPatch.notes] : aiOut.parsed.critique,
+    summaryText: bestSnapshot?.vlmReview?.critique || aiOut.parsed.summary,
     provider: aiOut.provider,
   };
 }

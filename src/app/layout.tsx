@@ -12,7 +12,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <body>
         <div id="app-root" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
           {children}

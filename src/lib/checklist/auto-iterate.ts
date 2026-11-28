@@ -350,11 +350,11 @@ async function callOpenAICompatibleJsonPatch(
 
   const usage: IterationUsage | undefined = body.usage
     ? {
-        promptTokens: Number(body.usage.prompt_tokens || 0),
-        completionTokens: Number(body.usage.completion_tokens || 0),
-        totalTokens: Number(body.usage.total_tokens || 0),
-        costUsd: typeof body.usage.cost === 'number' ? body.usage.cost : undefined,
-      }
+      promptTokens: Number(body.usage.prompt_tokens || 0),
+      completionTokens: Number(body.usage.completion_tokens || 0),
+      totalTokens: Number(body.usage.total_tokens || 0),
+      costUsd: typeof body.usage.cost === 'number' ? body.usage.cost : undefined,
+    }
     : undefined;
 
   const json = extractJsonFromResponse(raw);
@@ -443,11 +443,10 @@ async function generatePatchWithLlm(
   }
 
   const retryContext = previousFailedAttempt
-    ? `\nIMPORTANT — Previous attempt did NOT improve the score (${previousFailedAttempt.notes}).${
-        previousFailedAttempt.regressedIds.length
-          ? ` It regressed: ${previousFailedAttempt.regressedIds.join(', ')}.`
-          : ''
-      } Previous CSS tried: ${JSON.stringify(previousFailedAttempt.patch?.cssAdditions || [])}. Do NOT repeat the exact same patch; address ALL failing issues listed below including any overflowing selectors at 320px, landmarks, inputs, and links.\n`
+    ? `\nIMPORTANT — Previous attempt did NOT improve the score (${previousFailedAttempt.notes}).${previousFailedAttempt.regressedIds.length
+      ? ` It regressed: ${previousFailedAttempt.regressedIds.join(', ')}.`
+      : ''
+    } Previous CSS tried: ${JSON.stringify(previousFailedAttempt.patch?.cssAdditions || [])}. Do NOT repeat the exact same patch; address ALL failing issues listed below including any overflowing selectors at 320px, landmarks, inputs, and links.\n`
     : '';
 
   const promptHtml = prepareHtmlForPrompt(html);
@@ -585,6 +584,11 @@ export async function runAutoIterationLoop(input: {
   context?: AuditContextInput;
   prioritizedMetricIds?: string[];
   pageHint?: string;
+  onIteration?: (event: {
+    baseline: IterationSnapshot;
+    snapshot: IterationSnapshot;
+    bestIteration: number;
+  }) => void | Promise<void>;
 }): Promise<AutoIterationResult> {
   const maxIterations = Math.min(Math.max(input.maxIterations || 3, 1), 5);
   const baseline = await runFullChecklistAudit({
@@ -691,8 +695,12 @@ export async function runAutoIterationLoop(input: {
     const targetImproved = evalStats.targetPassed > bestStats.targetPassed;
     const overallImproved = evaluated.summary.totalPassed > base.summary.totalPassed;
     const objectiveMet = bestStats.targetTotal > 0 ? targetImproved : overallImproved;
+    const desktopOverflowRegressed = !baseline.desktopOverflowAt1280 && evaluated.desktopOverflowAt1280;
     const gate1Accepted =
-      regressedIds.length === 0 && evaluated.navAccessibleAt320 && objectiveMet;
+      regressedIds.length === 0 &&
+      evaluated.navAccessibleAt320 &&
+      !desktopOverflowRegressed &&
+      objectiveMet;
 
     // Gate 2 (VLM + Anti-Gaming Judge): send 320px screenshots when mobile reflow is targeted/resolved
     const useMobile320Evidence =
@@ -701,19 +709,32 @@ export async function runAutoIterationLoop(input: {
 
     const vlmReview = gate1Accepted
       ? await runVlmJudge({
-          beforeScreenshotBase64: useMobile320Evidence
-            ? bestMobile320ScreenshotBase64
-            : bestScreenshotBase64,
-          afterScreenshotBase64: useMobile320Evidence
-            ? evaluated.mobile320ScreenshotBase64
-            : evaluated.screenshotBase64,
-          viewportEvaluated: useMobile320Evidence ? '320x640' : '1280x800',
-          appliedPatch: fixed.patch,
-          context: input.context,
-        })
+        beforeScreenshotBase64: useMobile320Evidence
+          ? bestMobile320ScreenshotBase64
+          : bestScreenshotBase64,
+        afterScreenshotBase64: useMobile320Evidence
+          ? evaluated.mobile320ScreenshotBase64
+          : evaluated.screenshotBase64,
+        viewportEvaluated: useMobile320Evidence ? '320x640' : '1280x800',
+        appliedPatch: fixed.patch,
+        context: input.context,
+      })
       : undefined;
 
-    iterations.push({
+    const accepted = gate1Accepted && vlmReview?.verdict !== 'reject';
+    const failureNotes = desktopOverflowRegressed
+      ? 'Desktop layout now overflows at 1280px.'
+      : !evaluated.navAccessibleAt320
+        ? 'Gate 1 rejected: navigation became inaccessible at 320px viewport.'
+        : regressedIds.length > 0
+          ? `Gate 1 rejected: ${regressedIds.length} previously passing check(s) regressed (${regressedIds.join(', ')}).`
+          : vlmReview?.verdict === 'reject'
+            ? `Gate 2 rejected: ${vlmReview.critique}`
+            : !objectiveMet
+              ? 'Gate 1 rejected: selected target metrics did not improve.'
+              : fixed.notes;
+
+    const snapshot: IterationSnapshot = {
       iteration: step,
       label: `Iteration ${step}`,
       branchedFromIteration: baseIdx,
@@ -724,13 +745,12 @@ export async function runAutoIterationLoop(input: {
       resolvedIds,
       regressedIds,
       fixerMode: fixed.mode,
-      notes: fixed.notes,
+      notes: accepted ? fixed.notes : failureNotes,
       appliedPatch: fixed.patch,
       vlmReview,
       usage: fixed.usage,
-    });
-
-    const accepted = gate1Accepted && vlmReview?.verdict !== 'reject';
+    };
+    iterations.push(snapshot);
 
     if (accepted) {
       bestIdx = step;
@@ -740,19 +760,18 @@ export async function runAutoIterationLoop(input: {
       lastFailedAttempt = undefined;
     } else {
       staleCount++;
-      const failureNotes = !evaluated.navAccessibleAt320
-        ? 'Gate 1 rejected: navigation became inaccessible at 320px viewport.'
-        : vlmReview?.verdict === 'reject'
-          ? `Gate 2 rejected: ${vlmReview.critique}`
-          : !objectiveMet
-            ? 'Gate 1 rejected: selected target metrics did not improve.'
-            : fixed.notes;
       lastFailedAttempt = {
         notes: failureNotes,
         patch: fixed.patch,
         regressedIds,
       };
     }
+
+    await input.onIteration?.({
+      baseline: iterations[0],
+      snapshot,
+      bestIteration: bestIdx,
+    });
 
     if (evalStats.targetPassed === evalStats.targetTotal && regressedIds.length === 0) {
       stopReason =

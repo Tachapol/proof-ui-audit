@@ -3,14 +3,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
   ArrowLeft,
-  ArrowUp,
+  ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   Download,
+  GripVertical,
   ListChecks,
   Loader2,
   Maximize2,
@@ -27,6 +30,7 @@ import {
   Sparkles,
   Square,
   Tablet,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -78,12 +82,22 @@ interface FigmaReviewCanvasProps {
   selectedMetricIds: Set<string>;
   reviewedMetricIds: Set<string>;
   onToggleMetric: (id: string) => void;
-  onMovePriority: (id: string, dir: -1 | 1) => void;
+  onReorderPriority: (fromId: string, toId: string) => void;
   onConfirmNeedsReview: (id: string) => void;
   maxIterations: number;
   onMaxIterationsChange: (n: number) => void;
+  customPrompt?: string;
+  onCustomPromptChange?: (value: string) => void;
   isOptimizing: boolean;
+  isRedesigning?: boolean;
   onRunOptimization: () => void;
+  onRunRedesign?: () => void;
+  nextBatchPage?: { page: string; passRate: number } | null;
+  onNextBatchPage?: () => void;
+  batchApprovedCount?: number;
+  batchTotalCount?: number;
+  error?: string;
+  onClearError?: () => void;
 }
 
 function injectColoredHighlightCss(
@@ -126,15 +140,57 @@ export function FigmaReviewCanvas({
   selectedMetricIds,
   reviewedMetricIds,
   onToggleMetric,
-  onMovePriority,
+  onReorderPriority,
   onConfirmNeedsReview,
   maxIterations,
   onMaxIterationsChange,
+  customPrompt = '',
+  onCustomPromptChange,
   isOptimizing,
+  isRedesigning,
   onRunOptimization,
+  onRunRedesign,
+  nextBatchPage,
+  onNextBatchPage,
+  batchApprovedCount,
+  batchTotalCount,
+  error,
+  onClearError,
 }: FigmaReviewCanvasProps) {
   const baselineSnapshot = result.iterations[0];
   const activeSnapshot = result.iterations[selectedIter] || baselineSnapshot;
+  const [showApproveBanner, setShowApproveBanner] = useState(false);
+  const [optimizeMenuOpen, setOptimizeMenuOpen] = useState(false);
+  const optimizeMenuRef = useRef<HTMLDivElement>(null);
+  const [dragState, setDragState] = useState<{
+    id: string;
+    offsetY: number;
+  } | null>(null);
+  const priorityItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const dragSessionRef = useRef<{
+    id: string;
+    startY: number;
+    lastY: number;
+    offsetY: number;
+    hasDragged: boolean;
+  } | null>(null);
+  const suppressMetricClickRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setShowApproveBanner(false);
+    setOptimizeMenuOpen(false);
+  }, [selectedPage]);
+
+  useEffect(() => {
+    if (!optimizeMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (optimizeMenuRef.current && !optimizeMenuRef.current.contains(e.target as Node)) {
+        setOptimizeMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [optimizeMenuOpen]);
 
   const [internalActiveTab, setInternalActiveTab] = useState<'canvas' | 'checklist'>('canvas');
   const activeTab = controlledActiveTab ?? internalActiveTab;
@@ -219,6 +275,38 @@ export function FigmaReviewCanvas({
   const [rightOpen, setRightOpen] = useState<boolean>(true);
   const [highlightedMetricId, setHighlightedMetricId] = useState<string | null>(null);
   const [showOnboardingTip, setShowOnboardingTip] = useState<boolean>(false);
+  const [optimizeElapsedSec, setOptimizeElapsedSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isOptimizing) {
+      setOptimizeElapsedSec(0);
+      return;
+    }
+    setOptimizeElapsedSec(0);
+    const id = window.setInterval(() => {
+      setOptimizeElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isOptimizing]);
+
+  const optimizeStage = useMemo(() => {
+    if (optimizeElapsedSec < 4) {
+      return { pct: 18, label: 'Capturing Desktop & Mobile views...' };
+    }
+    if (optimizeElapsedSec < 18) {
+      return { pct: 48, label: 'AI critiquing layout & generating HTML...' };
+    }
+    if (optimizeElapsedSec < 28) {
+      return { pct: 74, label: 'Verifying 36 UX/UI metrics...' };
+    }
+    return {
+      pct: 90,
+      label:
+        maxIterations > 1
+          ? `Polishing remaining issues (up to ${maxIterations} rounds)...`
+          : 'Finalizing redesign...',
+    };
+  }, [optimizeElapsedSec, maxIterations]);
 
   useEffect(() => {
     try {
@@ -713,7 +801,10 @@ export function FigmaReviewCanvas({
 
           <button
             type="button"
-            onClick={() => void onApprove(activeSnapshot)}
+            onClick={() => {
+              void onApprove(activeSnapshot);
+              setShowApproveBanner(true);
+            }}
             className={`inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11px] font-medium transition-colors ${approvedIter === activeSnapshot.iteration
               ? 'bg-[#10a37f] text-white'
               : 'bg-[#0d99ff] hover:bg-[#007be5] text-white'
@@ -815,6 +906,11 @@ export function FigmaReviewCanvas({
                     className="absolute inset-0 border-0 block bg-white pointer-events-none"
                   />
                   {isInteractingBlocked && <div className="absolute inset-0 z-10" />}
+                  {isOptimizing && selectedIter === 0 && (
+                    <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#10a37f]/[0.06]">
+                      <div className="animate-proofui-shimmer absolute inset-y-0 w-1/2 bg-gradient-to-r from-transparent via-white/25 to-transparent" />
+                    </div>
+                  )}
                   {/* Draggable Divider */}
                   <div
                     onPointerDown={(e) => {
@@ -823,10 +919,11 @@ export function FigmaReviewCanvas({
                       setIsSliding(true);
                     }}
                     style={{ left: `${sliderPct}%` }}
-                    className="absolute inset-y-0 z-30 w-1 -ml-0.5 bg-[#0d99ff] cursor-ew-resize flex items-center justify-center shadow"
+                    className="absolute inset-y-0 z-30 w-[2px] -ml-[1px] bg-white cursor-ew-resize flex items-center justify-center shadow-[0_0_8px_rgba(0,0,0,0.45)] before:absolute before:inset-y-0 before:-inset-x-2 before:content-['']"
                   >
-                    <div className="w-8 h-8 rounded-full bg-[#0d99ff] text-white shadow-lg flex items-center justify-center text-xs font-bold ring-2 ring-white/80">
-                      &#8596;
+                    <div className="relative w-9 h-9 rounded-full bg-white text-[#171717] shadow-[0_2px_12px_rgba(0,0,0,0.35)] flex items-center justify-center shrink-0">
+                      <ChevronLeft className="w-3.5 h-3.5 stroke-[2.5] -mr-0.5" />
+                      <ChevronRight className="w-3.5 h-3.5 stroke-[2.5] -ml-0.5" />
                     </div>
                   </div>
                   {renderResizeHandles()}
@@ -895,6 +992,11 @@ export function FigmaReviewCanvas({
                       className="border-0 block bg-white"
                     />
                     {isInteractingBlocked && <div className="absolute inset-0 z-10" />}
+                    {isOptimizing && selectedIter === 0 && (
+                      <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#10a37f]/[0.06]">
+                        <div className="animate-proofui-shimmer absolute inset-y-0 w-1/2 bg-gradient-to-r from-transparent via-white/25 to-transparent" />
+                      </div>
+                    )}
                     {renderResizeHandles()}
                   </div>
                 </div>
@@ -938,6 +1040,12 @@ export function FigmaReviewCanvas({
                 {result.iterations.map((it) => {
                   const isSelected = selectedIter === it.iteration;
                   const isRecommended = result.bestIteration === it.iteration;
+                  const isRejected =
+                    it.vlmReview?.verdict === 'reject' ||
+                    Boolean(it.notes?.includes('Desktop layout now overflows at 1280px.')) ||
+                    Boolean(it.notes?.startsWith('Gate '));
+                  const isPendingReview =
+                    isOptimizing && it.iteration > 0 && !isRecommended && !isRejected;
                   return (
                     <button
                       key={it.iteration}
@@ -961,6 +1069,16 @@ export function FigmaReviewCanvas({
                               Recommended
                             </span>
                           )}
+                          {isRejected && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                              Rejected
+                            </span>
+                          )}
+                          {isPendingReview && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                              Pending review
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div className="mt-1.5 flex items-center justify-between gap-2">
@@ -981,6 +1099,17 @@ export function FigmaReviewCanvas({
                     </button>
                   );
                 })}
+                {isOptimizing && (
+                  <div className="w-full p-2.5 rounded-lg border border-white/[0.1] bg-[#212121] text-xs">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium text-[#d4d4d4] flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 text-[#10a37f] animate-spin shrink-0" />
+                        Iteration {result.iterations.length === 1 ? 1 : result.iterations.length}
+                      </span>
+                      <span className="text-[10px] text-[#9b9b9b]">Generating...</span>
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="p-2.5 border-t border-white/[0.08] space-y-1.5">
                 <button
@@ -1034,8 +1163,29 @@ export function FigmaReviewCanvas({
               </div>
             </aside>
 
+          {/* Live Optimization Progress Pill */}
+          {isOptimizing && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 rounded-full bg-[#2c2c2c]/95 backdrop-blur border border-[#10a37f]/40 shadow-2xl text-[11px] text-[#ececec]"
+            >
+              <Loader2 className="w-3.5 h-3.5 text-[#10a37f] animate-spin shrink-0" />
+              <span className="font-medium whitespace-nowrap">{optimizeStage.label}</span>
+              <div className="w-20 h-1.5 rounded-full bg-[#1e1e1e] overflow-hidden shrink-0">
+                <div
+                  className="h-full bg-[#10a37f] transition-all duration-700 ease-out"
+                  style={{ width: `${optimizeStage.pct}%` }}
+                />
+              </div>
+              <span className="font-mono text-[10px] text-[#9b9b9b] shrink-0">
+                {optimizeElapsedSec}s
+              </span>
+            </div>
+          )}
+
           {/* One-time dismissible onboarding tip */}
-          {showOnboardingTip && (
+          {!isOptimizing && showOnboardingTip && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -1120,24 +1270,108 @@ export function FigmaReviewCanvas({
                         {selectedReadyCount} selected
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onRunOptimization}
-                      disabled={isOptimizing || selectedReadyCount === 0}
-                      className="w-full h-8 px-3 rounded-lg bg-[#10a37f] hover:bg-[#0d8c6d] disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-[11px] flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      {isOptimizing ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          Optimizing...
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-3.5 h-3.5" />
-                          Run Optimization ({selectedReadyCount})
-                        </>
+                    {onCustomPromptChange && (
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="studio-custom-prompt"
+                          className="block text-[10px] font-medium text-[#9b9b9b]"
+                        >
+                          Custom Prompt (optional)
+                        </label>
+                        <textarea
+                          id="studio-custom-prompt"
+                          rows={2}
+                          value={customPrompt}
+                          onChange={(e) => onCustomPromptChange(e.target.value)}
+                          disabled={isOptimizing}
+                          placeholder="e.g., Keep brand blue #006ce4, preserve card grid..."
+                          className="w-full px-2.5 py-1.5 rounded-md bg-[#1e1e1e] border border-white/[0.1] focus:border-[#10a37f] focus:outline-none text-[11px] text-[#ececec] placeholder:text-[#6b7280] resize-y disabled:opacity-50"
+                        />
+                      </div>
+                    )}
+                    <div ref={optimizeMenuRef} className="relative">
+                      <div className="flex w-full h-8 rounded-lg overflow-hidden bg-[#10a37f]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOptimizeMenuOpen(false);
+                            onRunOptimization();
+                          }}
+                          disabled={isOptimizing || selectedReadyCount === 0}
+                          className="flex-1 px-3 hover:bg-[#0d8c6d] disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-[11px] flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          {isOptimizing ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              {isRedesigning ? 'Redesigning HTML...' : 'Optimizing...'}
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-3.5 h-3.5" />
+                              Run Optimization ({selectedReadyCount})
+                            </>
+                          )}
+                        </button>
+                        {onRunRedesign && (
+                          <button
+                            type="button"
+                            onClick={() => setOptimizeMenuOpen((prev) => !prev)}
+                            disabled={isOptimizing}
+                            aria-haspopup="menu"
+                            aria-expanded={optimizeMenuOpen}
+                            title="More optimization modes"
+                            className="w-8 border-l border-black/20 hover:bg-[#0d8c6d] disabled:opacity-50 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors shrink-0"
+                          >
+                            <ChevronDown
+                              className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                                optimizeMenuOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                        )}
+                      </div>
+                      {optimizeMenuOpen && onRunRedesign && (
+                        <div
+                          role="menu"
+                          className="absolute right-0 left-0 mt-1.5 z-40 rounded-lg bg-[#242424] border border-white/[0.12] shadow-2xl p-1 space-y-0.5"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={isOptimizing || selectedReadyCount === 0}
+                            onClick={() => {
+                              setOptimizeMenuOpen(false);
+                              onRunOptimization();
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#323232] disabled:opacity-40 transition-colors"
+                          >
+                            <div className="text-[11px] font-medium text-white">
+                              Run Optimization ({selectedReadyCount})
+                            </div>
+                            <div className="text-[10px] text-[#9b9b9b]">
+                              Safe CSS &amp; attribute patch (keeps layout)
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={isOptimizing}
+                            onClick={() => {
+                              setOptimizeMenuOpen(false);
+                              onRunRedesign();
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#323232] disabled:opacity-40 transition-colors"
+                          >
+                            <div className="text-[11px] font-medium text-[#ececec]">
+                              Full Redesign (AI HTML)
+                            </div>
+                            <div className="text-[10px] text-[#9b9b9b]">
+                              Rewrites full HTML/CSS (may alter layout)
+                            </div>
+                          </button>
+                        </div>
                       )}
-                    </button>
+                    </div>
                     {selectedReviewCount > 0 && (
                       <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 leading-snug">
                         {selectedReviewCount} review item(s) require confirmation before fixing.
@@ -1156,15 +1390,117 @@ export function FigmaReviewCanvas({
                         const isSelected = selectedMetricIds.has(item.id);
                         const isHighlighted = highlightedMetricId === item.id;
                         const canSelect = !isNeedsReview || isReviewed;
+                        const isDragging = dragState?.id === item.id;
                         return (
                           <div
                             key={item.id}
-                            className={`p-2 rounded-lg border transition-colors ${
-                              isHighlighted
-                                ? 'bg-[#383838] border-[#0d99ff]'
-                                : isSelected
-                                  ? 'bg-[#212121] border-white/[0.12]'
-                                  : 'bg-[#1c1c1c] border-white/[0.06] opacity-75'
+                            ref={(el) => {
+                              priorityItemRefs.current[item.id] = el;
+                            }}
+                            onPointerDown={(e) => {
+                              if (isOptimizing || e.button !== 0) return;
+                              const target = e.target as HTMLElement;
+                              if (target.closest('input, [data-no-drag="true"]')) return;
+                              e.stopPropagation();
+                              const id = item.id;
+                              dragSessionRef.current = {
+                                id,
+                                startY: e.clientY,
+                                lastY: e.clientY,
+                                offsetY: 0,
+                                hasDragged: false,
+                              };
+
+                              const orderedIds = orderedPriorityItems.map((m) => m.id);
+                              let currentIds = [...orderedIds];
+
+                              const onMove = (ev: PointerEvent) => {
+                                const session = dragSessionRef.current;
+                                if (!session) return;
+                                if (!session.hasDragged && Math.abs(ev.clientY - session.startY) < 4) {
+                                  return;
+                                }
+                                if (!session.hasDragged) {
+                                  session.hasDragged = true;
+                                  suppressMetricClickRef.current = session.id;
+                                }
+                                const dy = ev.clientY - session.lastY;
+                                session.lastY = ev.clientY;
+                                session.offsetY += dy;
+
+                                const curIdx = currentIds.indexOf(session.id);
+                                if (curIdx > 0) {
+                                  const prevId = currentIds[curIdx - 1];
+                                  const prevEl = priorityItemRefs.current[prevId];
+                                  if (prevEl) {
+                                    const prevRect = prevEl.getBoundingClientRect();
+                                    if (ev.clientY < prevRect.top + prevRect.height * 0.55) {
+                                      onReorderPriority(session.id, prevId);
+                                      const copy = [...currentIds];
+                                      const [m] = copy.splice(curIdx, 1);
+                                      copy.splice(curIdx - 1, 0, m);
+                                      currentIds = copy;
+                                      session.offsetY += prevRect.height + 6;
+                                    }
+                                  }
+                                }
+                                if (curIdx !== -1 && curIdx < currentIds.length - 1) {
+                                  const nextId = currentIds[curIdx + 1];
+                                  const nextEl = priorityItemRefs.current[nextId];
+                                  if (nextEl) {
+                                    const nextRect = nextEl.getBoundingClientRect();
+                                    if (ev.clientY > nextRect.top + nextRect.height * 0.45) {
+                                      onReorderPriority(session.id, nextId);
+                                      const copy = [...currentIds];
+                                      const [m] = copy.splice(curIdx, 1);
+                                      copy.splice(curIdx + 1, 0, m);
+                                      currentIds = copy;
+                                      session.offsetY -= nextRect.height + 6;
+                                    }
+                                  }
+                                }
+
+                                setDragState({ id: session.id, offsetY: session.offsetY });
+                              };
+
+                              const onUp = () => {
+                                window.removeEventListener('pointermove', onMove);
+                                window.removeEventListener('pointerup', onUp);
+                                window.removeEventListener('pointercancel', onUp);
+                                dragSessionRef.current = null;
+                                setDragState(null);
+                                if (suppressMetricClickRef.current) {
+                                  window.setTimeout(() => {
+                                    suppressMetricClickRef.current = null;
+                                  }, 0);
+                                }
+                              };
+
+                              window.addEventListener('pointermove', onMove);
+                              window.addEventListener('pointerup', onUp);
+                              window.addEventListener('pointercancel', onUp);
+                            }}
+                            style={
+                              isDragging
+                                ? {
+                                    transform: `translate3d(0, ${dragState.offsetY}px, 0) scale(1.015)`,
+                                    zIndex: 20,
+                                    position: 'relative',
+                                  }
+                                : undefined
+                            }
+                            className={`p-2 rounded-lg border touch-none select-none ${
+                              isDragging
+                                ? 'bg-[#2a2a2a] border-[#10a37f] shadow-xl cursor-grabbing'
+                                : `transition-all duration-150 ease-out ${
+                                    isOptimizing ? '' : 'cursor-grab'
+                                  } ${
+                                    isHighlighted
+                                      ? 'bg-[#383838] border-[#0d99ff]'
+                                      : isSelected
+                                        ? 'bg-[#212121] border-white/[0.12]'
+                                        : 'bg-[#1c1c1c] border-white/[0.06] opacity-75'
+                                  }`
                             }`}
                           >
                             <div className="flex items-start gap-2">
@@ -1172,6 +1508,7 @@ export function FigmaReviewCanvas({
                                 type="checkbox"
                                 checked={isSelected}
                                 disabled={!canSelect || isOptimizing}
+                                onPointerDown={(e) => e.stopPropagation()}
                                 onChange={() => onToggleMetric(item.id)}
                                 className="mt-0.5 rounded border-white/20 bg-[#1e1e1e] accent-[#10a37f] cursor-pointer disabled:opacity-40"
                                 title={
@@ -1182,44 +1519,48 @@ export function FigmaReviewCanvas({
                               />
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setHighlightedMetricId((prev) => (prev === item.id ? null : item.id))
-                                }
-                                className="flex-1 min-w-0 text-left"
-                                title="Click to highlight on artboard"
+                                onClick={() => {
+                                  if (suppressMetricClickRef.current === item.id) return;
+                                  setHighlightedMetricId((prev) => (prev === item.id ? null : item.id));
+                                }}
+                                className="flex-1 min-w-0 text-left cursor-inherit"
+                                title="Click to highlight, or drag to reorder"
                               >
-                                <div className="flex items-center justify-between gap-1">
+                                <div className="flex items-center justify-between gap-1.5">
                                   <span className="font-medium text-[11px] text-[#ececec] truncate">
                                     #{idx + 1} {item.title}
                                   </span>
-                                  <span className="text-[10px] font-mono text-[#9b9b9b] shrink-0">
-                                    {item.priority}
-                                  </span>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span
+                                      className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
+                                        isNeedsReview
+                                          ? 'bg-amber-500/15 text-amber-300'
+                                          : 'bg-rose-500/15 text-rose-300'
+                                      }`}
+                                    >
+                                      {isNeedsReview ? 'Review' : 'Fail'}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-[#9b9b9b]">
+                                      {item.priority}
+                                    </span>
+                                  </div>
                                 </div>
                                 <div className="text-[10px] text-[#9b9b9b] mt-0.5 line-clamp-2">
                                   {item.measuredSummary}
                                 </div>
                               </button>
-                              <div className="flex flex-col gap-0.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={idx === 0 || isOptimizing}
-                                  onClick={() => onMovePriority(item.id, -1)}
-                                  className="p-0.5 rounded hover:bg-[#383838] text-[#9b9b9b] hover:text-white disabled:opacity-30"
-                                  title="Move up"
-                                >
-                                  <ArrowUp className="w-3 h-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={idx === orderedPriorityItems.length - 1 || isOptimizing}
-                                  onClick={() => onMovePriority(item.id, 1)}
-                                  className="p-0.5 rounded hover:bg-[#383838] text-[#9b9b9b] hover:text-white disabled:opacity-30"
-                                  title="Move down"
-                                >
-                                  <ArrowDown className="w-3 h-3" />
-                                </button>
-                              </div>
+                              <span
+                                className={`mt-0.5 text-[#6b7280] shrink-0 ${
+                                  isOptimizing
+                                    ? 'opacity-30'
+                                    : isDragging
+                                      ? 'text-[#10a37f]'
+                                      : 'hover:text-[#d4d4d4]'
+                                }`}
+                                title="Drag anywhere on card to reorder priority"
+                              >
+                                <GripVertical className="w-3.5 h-3.5" />
+                              </span>
                             </div>
                             {isNeedsReview && (
                               <div className="mt-1.5 pl-5 flex items-center justify-between gap-2">
@@ -1228,6 +1569,7 @@ export function FigmaReviewCanvas({
                                 ) : (
                                   <button
                                     type="button"
+                                    data-no-drag="true"
                                     onClick={() => onConfirmNeedsReview(item.id)}
                                     className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-medium"
                                   >
@@ -1563,6 +1905,78 @@ export function FigmaReviewCanvas({
               )}
             </aside>
         </div>
+
+        {/* Error Toast in Studio */}
+        {error && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-rose-950/95 border border-rose-500/50 shadow-2xl text-xs text-rose-100 max-w-[90vw]">
+            <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="truncate">{error}</span>
+            {onClearError && (
+              <button
+                type="button"
+                onClick={onClearError}
+                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-rose-300 hover:text-white hover:bg-white/10 shrink-0"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Post-Approve Action Toast */}
+        {showApproveBanner && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-full bg-[#1f1f1f] border border-[#10a37f]/50 shadow-2xl text-xs text-[#ececec]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-white">
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#10a37f]" />
+              Approved {activeSnapshot.label} ({activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics})
+            </span>
+            {typeof batchApprovedCount === 'number' && typeof batchTotalCount === 'number' && batchTotalCount > 1 && (
+              <span className="text-[11px] text-[#9b9b9b]">
+                &middot; {batchApprovedCount}/{batchTotalCount} pages
+              </span>
+            )}
+            <div className="h-3.5 w-px bg-white/10 mx-0.5" />
+            {onDownloadHtml && (
+              <button
+                type="button"
+                onClick={onDownloadHtml}
+                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#323232] hover:bg-[#404040] text-[11px] font-medium text-[#ececec] transition-colors"
+              >
+                <Download className="w-3 h-3" />
+                Download HTML
+              </button>
+            )}
+            {nextBatchPage && onNextBatchPage && (
+              <button
+                type="button"
+                onClick={onNextBatchPage}
+                className="inline-flex items-center gap-1 h-6 px-3 rounded-full bg-[#10a37f] hover:bg-[#0d8c6d] text-[11px] font-medium text-white transition-colors"
+              >
+                Next: {nextBatchPage.page}
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+            {typeof batchTotalCount === 'number' && batchTotalCount > 1 && (
+              <button
+                type="button"
+                onClick={onBackToInput}
+                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#323232] hover:bg-[#404040] text-[11px] font-medium text-[#ececec] transition-colors"
+              >
+                Batch Overview
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowApproveBanner(false)}
+              className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#9b9b9b] hover:text-white hover:bg-white/10 transition-colors"
+              title="Dismiss"
+              aria-label="Dismiss"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
     </div>
   );
 }

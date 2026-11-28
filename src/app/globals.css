@@ -3759,3 +3759,16 @@ body.canvas-drawer-resizing iframe {
   line-height: 1.45;
   margin: 0;
 }
+
+@keyframes proofui-shimmer {
+  0% {
+    transform: translateX(-100%) skewX(-12deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-12deg);
+  }
+}
+
+.animate-proofui-shimmer {
+  animation: proofui-shimmer 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}

@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { runAutoIterationLoop } from '@/lib/checklist/auto-iterate';
 import { listUXBenchBookingPages, loadUXBenchBookingHtml } from '@/lib/checklist/uxbench-baseline';
 
+export const maxDuration = 300;
+
 const APPROVALS_FILE = path.resolve(process.cwd(), '.proofui-data', 'checklist-approvals.json');
 
 interface SavedApproval {
@@ -44,6 +46,7 @@ const ChecklistRequestSchema = z.object({
     .optional(),
   prioritizedMetricIds: z.array(z.string()).optional(),
   pageHint: z.string().max(300).optional(),
+  stream: z.boolean().optional(),
 });
 
 const ApproveSchema = z.object({
@@ -87,6 +90,53 @@ export async function POST(req: Request) {
     }
 
     const localOrigin = new URL(req.url).origin;
+
+    if (parsed.data.stream) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          const send = (payload: unknown) => {
+            controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+          };
+          try {
+            const result = await runAutoIterationLoop({
+              html: parsed.data.html,
+              localOrigin,
+              mode: parsed.data.mode,
+              maxIterations: parsed.data.maxIterations,
+              context: parsed.data.context,
+              prioritizedMetricIds: parsed.data.prioritizedMetricIds,
+              pageHint: parsed.data.pageHint,
+              onIteration: ({ baseline, snapshot, bestIteration }) => {
+                send({
+                  type: 'iteration',
+                  baseline,
+                  snapshot,
+                  bestIteration,
+                });
+              },
+            });
+            send({ type: 'done', success: true, result });
+          } catch (err) {
+            send({
+              type: 'error',
+              success: false,
+              error: err instanceof Error ? err.message : 'Checklist optimization failed',
+            });
+          } finally {
+            controller.close();
+          }
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        },
+      });
+    }
+
     const result = await runAutoIterationLoop({
       html: parsed.data.html,
       localOrigin,
