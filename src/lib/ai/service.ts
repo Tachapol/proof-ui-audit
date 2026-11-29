@@ -13,6 +13,7 @@ export interface ExplanationServiceOptions {
 export class ExplanationService {
   private fallbackProvider: DeterministicExplanationProvider;
   private geminiProvider: ExplanationProvider | null = null;
+  private cpeFallbackProvider: ExplanationProvider | null = null;
 
   constructor(options?: ExplanationServiceOptions) {
     this.fallbackProvider = new DeterministicExplanationProvider('no_api_key');
@@ -20,10 +21,17 @@ export class ExplanationService {
     if (options?.provider) {
       this.geminiProvider = options.provider;
     } else {
-      // In automated test environments, never instantiate real Gemini network provider from env
+      // In automated test environments, never instantiate real network providers from env
       const isTestEnv = process.env.NODE_ENV === 'test' || !!process.env.VITEST || !!process.env.PLAYWRIGHT_TEST;
-      if (!isTestEnv && process.env.CPE_API_KEY && process.env.CPE_MODEL) {
-        this.geminiProvider = new CpeExplanationProvider(process.env.CPE_API_KEY, process.env.CPE_MODEL, process.env.CPE_API_BASE_URL);
+      const cpeKey = (process.env.CPE_API_KEY || process.env.LLM_API_KEY)?.trim();
+      const cpeBase = (process.env.CPE_API_BASE_URL || process.env.LLM_API_BASE_URL)?.trim();
+      const primaryModel = (process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
+
+      if (!isTestEnv && cpeKey) {
+        this.geminiProvider = new CpeExplanationProvider(cpeKey, primaryModel, cpeBase);
+        if (primaryModel !== 'qwen3.8-27b') {
+          this.cpeFallbackProvider = new CpeExplanationProvider(cpeKey, 'qwen3.8-27b', cpeBase);
+        }
       } else if (!isTestEnv) {
         const apiKey = options?.geminiApiKey ?? process.env.GEMINI_API_KEY;
         if (apiKey && apiKey.trim().length > 0) {
@@ -47,6 +55,13 @@ export class ExplanationService {
     try {
       return await this.geminiProvider.explain(input);
     } catch (err: any) {
+      if (this.cpeFallbackProvider) {
+        try {
+          return await this.cpeFallbackProvider.explain(input);
+        } catch {
+          // Fall through to deterministic fallback
+        }
+      }
       const errMsg = err?.message || '';
       let reason: AIFallbackReason = 'provider_error';
 

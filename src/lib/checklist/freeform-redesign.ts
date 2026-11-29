@@ -127,6 +127,75 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
   provider: 'gemini-vision' | 'openai-vision';
 } | { error: string }> {
   const errors: string[] = [];
+
+  const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
+  const cpeBase =
+    (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
+    'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  const primaryModel =
+    (process.env.VLM_MODEL || process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
+
+  if (cpeKey && cpeBase) {
+    const endpoint = cpeBase.endsWith('/chat/completions')
+      ? cpeBase
+      : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
+    const candidates = primaryModel === 'qwen3.8-27b' ? [primaryModel] : [primaryModel, 'qwen3.8-27b'];
+
+    for (const modelId of candidates) {
+      try {
+        const includeImages = modelId !== 'qwen3.8-27b';
+        const contentParts: Array<
+          { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+        > = [{ type: 'text', text: prompt }];
+        if (includeImages && desktopBase64) {
+          contentParts.push({
+            type: 'image_url',
+            image_url: { url: `data:image/jpeg;base64,${desktopBase64}` },
+          });
+        }
+        if (includeImages && mobileBase64) {
+          contentParts.push({
+            type: 'image_url',
+            image_url: { url: `data:image/jpeg;base64,${mobileBase64}` },
+          });
+        }
+
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cpeKey}`,
+          },
+          body: JSON.stringify({
+            model: modelId,
+            temperature: 0.2,
+            max_tokens: 16384,
+            messages: [{ role: 'user', content: contentParts }],
+          }),
+          signal: AbortSignal.timeout(110_000),
+        });
+
+        if (response.ok) {
+          const json = await response.json();
+          const rawText = json?.choices?.[0]?.message?.content;
+          if (typeof rawText === 'string') {
+            const parsed = schema.safeParse(extractJsonObject(rawText));
+            if (parsed.success) {
+              return { parsed: parsed.data, provider: 'openai-vision' };
+            }
+            errors.push(`${modelId}: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
+          } else {
+            errors.push(`${modelId}: empty message content`);
+          }
+        } else {
+          errors.push(`${modelId}: HTTP ${response.status}`);
+        }
+      } catch (err) {
+        errors.push(`${modelId}: ${err instanceof Error ? err.message : 'request failed'}`);
+      }
+    }
+  }
+
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
     try {
@@ -160,71 +229,11 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
     }
   }
 
-  const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase = (process.env.LLM_BASE_URL || process.env.CPE_API_BASE_URL)?.trim();
-  const modelId = (process.env.VLM_MODEL || process.env.CPE_MODEL)?.trim();
-  if (cpeKey && cpeBase && modelId) {
-    try {
-      const endpoint = cpeBase.endsWith('/chat/completions')
-        ? cpeBase
-        : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
-
-      const contentParts: Array<
-        { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
-      > = [{ type: 'text', text: prompt }];
-      if (desktopBase64) {
-        contentParts.push({
-          type: 'image_url',
-          image_url: { url: `data:image/jpeg;base64,${desktopBase64}` },
-        });
-      }
-      if (mobileBase64) {
-        contentParts.push({
-          type: 'image_url',
-          image_url: { url: `data:image/jpeg;base64,${mobileBase64}` },
-        });
-      }
-
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cpeKey}`,
-        },
-        body: JSON.stringify({
-          model: modelId,
-          temperature: 0.2,
-          max_tokens: 16384,
-          messages: [{ role: 'user', content: contentParts }],
-        }),
-        signal: AbortSignal.timeout(110_000),
-      });
-
-      if (response.ok) {
-        const json = await response.json();
-        const rawText = json?.choices?.[0]?.message?.content;
-        if (typeof rawText === 'string') {
-          const parsed = schema.safeParse(extractJsonObject(rawText));
-          if (parsed.success) {
-            return { parsed: parsed.data, provider: 'openai-vision' };
-          }
-          errors.push(`openai: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
-        } else {
-          errors.push('openai: empty message content');
-        }
-      } else {
-        errors.push(`openai: HTTP ${response.status}`);
-      }
-    } catch (err) {
-      errors.push(`openai: ${err instanceof Error ? err.message : 'request failed'}`);
-    }
-  }
-
   return {
     error:
       errors.length > 0
         ? errors.join(' | ')
-        : 'No AI provider configured (set GEMINI_API_KEY or LLM_API_KEY / LLM_BASE_URL / CPE_MODEL).',
+        : 'No AI provider configured (set LLM_API_KEY / CPE_API_KEY or GEMINI_API_KEY).',
   };
 }
 

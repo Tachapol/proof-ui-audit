@@ -78,7 +78,9 @@ npm start
 
 | Variable | Required | Description |
 |---|---|---|
-| `GEMINI_API_KEY` | No | Google Gemini API key for AI-assisted explanations. When absent, the tool uses deterministic template fallback with full functionality. |
+| `CPE_API_KEY` / `LLM_API_KEY` | No | API key for the OpenAI-compatible CPE gateway. All AI stages (JSON Patch, Full Redesign, VLM Judge, Explanation, Context Detection) default to **`gpt-6-luna`** and automatically fall back to **`qwen3.8-27b`** on CPE if unavailable. |
+| `CPE_MODEL` / `LLM_MODEL` | No | Override primary gateway model (default: `gpt-6-luna`, fallback: `qwen3.8-27b`). |
+| `GEMINI_API_KEY` | No | Optional secondary Google Gemini API key fallback. When no AI provider is configured, the tool falls back to deterministic rules and templates. |
 
 Copy `.env.example` to `.env.local` and configure as needed.
 

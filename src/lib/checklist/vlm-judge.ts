@@ -138,46 +138,12 @@ export async function runVlmJudge(input: {
 
   const prompt = buildJudgePrompt(input.appliedPatch, viewportEvaluated, input.context);
 
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiKey) {
-    try {
-      const genAI = new GoogleGenerativeAI(geminiKey);
-      const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
-      const model = genAI.getGenerativeModel({ model: modelName });
-      const res = await model.generateContent({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: prompt },
-              { inlineData: { mimeType: 'image/jpeg', data: beforeScreenshotBase64 } },
-              { inlineData: { mimeType: 'image/jpeg', data: afterScreenshotBase64 } },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: 'application/json',
-        },
-      });
-      const parsed = VlmVerdictSchema.safeParse(extractJsonObject(res.response.text()));
-      if (parsed.success) {
-        return {
-          ...parsed.data,
-          guardPassed: true,
-          viewportEvaluated,
-          provider: 'gemini-vision',
-          model: modelName,
-        };
-      }
-    } catch {
-      // Fall through to gateway or unavailable state
-    }
-  }
-
   const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase = (process.env.LLM_BASE_URL || process.env.CPE_API_BASE_URL)?.trim();
-  const vlmModel = (process.env.VLM_MODEL || process.env.CPE_MODEL)?.trim();
+  const cpeBase =
+    (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
+    'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  const vlmModel =
+    (process.env.VLM_MODEL || process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
   if (cpeKey && cpeBase && vlmModel) {
     try {
       const endpoint = cpeBase.endsWith('/chat/completions')
@@ -223,7 +189,44 @@ export async function runVlmJudge(input: {
         }
       }
     } catch {
-      // Fall through honestly
+      // Fall through to Gemini or unavailable state
+    }
+  }
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    try {
+      const genAI = new GoogleGenerativeAI(geminiKey);
+      const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const res = await model.generateContent({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: 'image/jpeg', data: beforeScreenshotBase64 } },
+              { inlineData: { mimeType: 'image/jpeg', data: afterScreenshotBase64 } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0,
+          responseMimeType: 'application/json',
+        },
+      });
+      const parsed = VlmVerdictSchema.safeParse(extractJsonObject(res.response.text()));
+      if (parsed.success) {
+        return {
+          ...parsed.data,
+          guardPassed: true,
+          viewportEvaluated,
+          provider: 'gemini-vision',
+          model: modelName,
+        };
+      }
+    } catch {
+      // Fall through to unavailable state
     }
   }
 

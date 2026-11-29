@@ -908,14 +908,6 @@ export function ChecklistWorkspace({
     setPriorityOrder([]);
     setReviewedMetricIds(new Set());
     setError('');
-    setProductGoal('Hotel search & booking conversion');
-    setBrandKeywords('Trustworthy, clear, conversion-focused');
-    setThemeColors([
-      { hex: '#003580', role: 'Primary' },
-      { hex: '#FFB700', role: 'Accent' },
-    ]);
-    setTargetAudience('Travelers on desktop & mobile');
-    setAdditionalContext('Booking.com blue (#003580) & yellow (#ffb700); preserve search bar & card hierarchy');
     if (initialHtml && defaultPage === (baselinePages[0] || 'index.html')) {
       setHtmlInput(initialHtml);
       return;

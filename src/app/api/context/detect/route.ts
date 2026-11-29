@@ -113,6 +113,62 @@ async function detectContextWithAi(
     compactHtml,
   ].join('\n');
 
+  const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
+  const cpeBase =
+    (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
+    'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  const primaryModel =
+    (process.env.CPE_MODEL || process.env.LLM_MODEL || process.env.VLM_MODEL)?.trim() || 'gpt-6-luna';
+
+  if (cpeKey && cpeBase) {
+    const endpoint = cpeBase.endsWith('/chat/completions')
+      ? cpeBase
+      : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
+    const candidates = primaryModel === 'qwen3.8-27b' ? [primaryModel] : [primaryModel, 'qwen3.8-27b'];
+
+    for (const modelId of candidates) {
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cpeKey}`,
+          },
+          body: JSON.stringify({
+            model: modelId,
+            temperature: 0.1,
+            max_tokens: 1000,
+            messages: [{ role: 'user', content: prompt }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (response.ok) {
+          const json = await response.json();
+          const rawText = json?.choices?.[0]?.message?.content;
+          if (typeof rawText === 'string') {
+            const parsed = AiDetectedContextSchema.safeParse(extractJsonObject(rawText));
+            if (parsed.success) {
+              const colors = parsed.data.themeColors.map((c) => ({
+                hex: normalizeHex6(c.hex) || c.hex.toUpperCase(),
+                role: c.role,
+              }));
+              return {
+                productGoal: parsed.data.productGoal,
+                brandKeywords: parsed.data.brandKeywords,
+                themeColor: colors[0]?.hex || fallback.themeColor,
+                themeColors: colors,
+                targetAudience: parsed.data.targetAudience,
+                additionalContext: parsed.data.additionalContext,
+              };
+            }
+          }
+        }
+      } catch {
+        // Fall through to next candidate or Gemini
+      }
+    }
+  }
+
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
     try {
@@ -141,54 +197,6 @@ async function detectContextWithAi(
           targetAudience: parsed.data.targetAudience,
           additionalContext: parsed.data.additionalContext,
         };
-      }
-    } catch {
-      // Fall through to OpenAI-compatible or heuristic
-    }
-  }
-
-  const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase = (process.env.LLM_BASE_URL || process.env.CPE_API_BASE_URL)?.trim();
-  const modelId = (process.env.CPE_MODEL || process.env.VLM_MODEL)?.trim();
-  if (cpeKey && cpeBase && modelId) {
-    try {
-      const endpoint = cpeBase.endsWith('/chat/completions')
-        ? cpeBase
-        : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cpeKey}`,
-        },
-        body: JSON.stringify({
-          model: modelId,
-          temperature: 0.1,
-          max_tokens: 1000,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (response.ok) {
-        const json = await response.json();
-        const rawText = json?.choices?.[0]?.message?.content;
-        if (typeof rawText === 'string') {
-          const parsed = AiDetectedContextSchema.safeParse(extractJsonObject(rawText));
-          if (parsed.success) {
-            const colors = parsed.data.themeColors.map((c) => ({
-              hex: normalizeHex6(c.hex) || c.hex.toUpperCase(),
-              role: c.role,
-            }));
-            return {
-              productGoal: parsed.data.productGoal,
-              brandKeywords: parsed.data.brandKeywords,
-              themeColor: colors[0]?.hex || fallback.themeColor,
-              themeColors: colors,
-              targetAudience: parsed.data.targetAudience,
-              additionalContext: parsed.data.additionalContext,
-            };
-          }
-        }
       }
     } catch {
       // Fall back to heuristic

@@ -307,20 +307,12 @@ export function applyJsonPatchToHtml(
   return $.html();
 }
 
-async function callOpenAICompatibleJsonPatch(
+async function requestOpenAICompatibleJsonPatch(
+  apiKey: string,
+  baseUrl: string,
+  model: string,
   prompt: string
 ): Promise<{ patch: ChecklistJsonPatch; model: string; usage?: IterationUsage }> {
-  const apiKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim() || '';
-  const model = (process.env.LLM_MODEL || process.env.CPE_MODEL)?.trim() || 'qwen3.8-27b';
-  let baseUrl =
-    (process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
-    'https://gateway.ai.cpe.kmutt.ac.th/v1';
-
-  if (!apiKey) throw new Error('LLM_API_KEY not configured');
-  if (apiKey.startsWith('xpl_') && baseUrl === 'https://gateway.ai.cpe.kmutt.ac.th/v1') {
-    baseUrl = 'https://api.experientiallabs.ai/v1';
-  }
-
   const response = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -376,6 +368,32 @@ async function callOpenAICompatibleJsonPatch(
     model,
     usage,
   };
+}
+
+async function callOpenAICompatibleJsonPatch(
+  prompt: string
+): Promise<{ patch: ChecklistJsonPatch; model: string; usage?: IterationUsage }> {
+  const apiKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim() || '';
+  const primaryModel = (process.env.LLM_MODEL || process.env.CPE_MODEL)?.trim() || 'gpt-6-luna';
+  let baseUrl =
+    (process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
+    'https://gateway.ai.cpe.kmutt.ac.th/v1';
+
+  if (!apiKey) throw new Error('LLM_API_KEY not configured');
+  if (apiKey.startsWith('xpl_') && baseUrl === 'https://gateway.ai.cpe.kmutt.ac.th/v1') {
+    baseUrl = 'https://api.experientiallabs.ai/v1';
+  }
+
+  const candidates = primaryModel === 'qwen3.8-27b' ? [primaryModel] : [primaryModel, 'qwen3.8-27b'];
+  let lastError: unknown;
+  for (const model of candidates) {
+    try {
+      return await requestOpenAICompatibleJsonPatch(apiKey, baseUrl, model, prompt);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('LLM API request failed');
 }
 
 async function callGeminiJsonPatch(prompt: string): Promise<ChecklistJsonPatch> {
