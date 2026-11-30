@@ -840,7 +840,13 @@ export function ChecklistWorkspace({
       /<link\s+[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi,
       (full, href) => {
         const css = findAsset(href);
-        return css !== undefined ? `<style data-source="${href}">\n${css}\n</style>` : full;
+        if (css === undefined) return full;
+        const cssWithImages = css.replace(/url\(["']?([^"')]+)["']?\)/gi, (uFull, urlRef) => {
+          if (/^(data:|https?:|\/\/)/i.test(urlRef.trim())) return uFull;
+          const asset = findAsset(urlRef.trim());
+          return asset?.startsWith('data:') ? `url("${asset}")` : uFull;
+        });
+        return `<style data-source="${href}">\n${cssWithImages}\n</style>`;
       }
     );
 
@@ -854,6 +860,26 @@ export function ChecklistWorkspace({
       }
     );
 
+    html = html.replace(
+      /(<img\b[^>]*?\bsrc=)(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi,
+      (full, prefix, q1, q2, q3) => {
+        const src = (q1 || q2 || q3 || '').trim();
+        if (!src || /^(data:|https?:|\/\/)/i.test(src)) return full;
+        const dataUrl = findAsset(src);
+        return dataUrl?.startsWith('data:') ? `${prefix}"${dataUrl}"` : full;
+      }
+    );
+
+    html = html.replace(
+      /(<[a-z0-9]+\b[^>]*?\bbackground=)(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi,
+      (full, prefix, q1, q2, q3) => {
+        const src = (q1 || q2 || q3 || '').trim();
+        if (!src || /^(data:|https?:|\/\/)/i.test(src)) return full;
+        const dataUrl = findAsset(src);
+        return dataUrl?.startsWith('data:') ? `${prefix}"${dataUrl}"` : full;
+      }
+    );
+
     return html;
   };
 
@@ -864,14 +890,25 @@ export function ChecklistWorkspace({
 
     for (const file of Array.from(fileList)) {
       const lower = file.name.toLowerCase();
-      if (!/\.(html?|css|js)$/i.test(lower)) continue;
+      const isTextAsset = /\.(html?|css|js)$/i.test(lower);
+      const isImageAsset = /\.(png|jpe?g|gif|webp|svg)$/i.test(lower);
+      if (!isTextAsset && !isImageAsset) continue;
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       const parts = rel.split('/');
       if (parts.length > 1 && rootFolderName === 'Uploaded Source') {
         rootFolderName = parts[0];
       }
       const key = parts.length > 1 ? parts.slice(1).join('/') : rel;
-      files[key] = await file.text();
+      if (isImageAsset) {
+        files[key] = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        });
+      } else {
+        files[key] = await file.text();
+      }
     }
 
     const htmlPages = Object.keys(files)
