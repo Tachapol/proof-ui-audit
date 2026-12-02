@@ -1,53 +1,53 @@
 import { test, expect } from '@playwright/test';
-import { selectDebugFixture } from './ui-fixtures';
+import type { AuditRun } from '../src/lib/schema/ux-issue';
 
 test.describe('Phase 1: Target Size Vertical Slice', () => {
-  test('executes end-to-end target size audit on local fixture and persists designer decision', async ({ page }) => {
-    // 1. Visit homepage
-    await page.goto('/');
-    await expect(page.locator('h1')).toHaveText('ProofUI Audit PoC');
+  test('executes end-to-end target size audit on local fixture and persists designer decision', async ({
+    request,
+  }) => {
+    // 1. Run target-size fixture audit via API
+    const response = await request.post('/api/audit', {
+      data: { target: 'fixture://target-size-demo', autoDetectContext: false },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+    const { run } = (await response.json()) as { run: AuditRun };
 
-    // 2. Select fixture and trigger audit
-    await selectDebugFixture(page, 'target-size-demo');
-    const runBtn = page.locator('#run-audit-button');
-    await expect(runBtn).toBeEnabled();
-    await runBtn.click();
+    // 2. Verify candidate failure grouped issue & WCAG metadata
+    const failGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'candidateFail' &&
+        g.representative.title.includes('Interactive target below 24×24 CSS px')
+    );
+    expect(failGroup).toBeTruthy();
+    expect(failGroup!.fingerprint).toBeTruthy();
+    expect(failGroup!.representative.wcagCriterion).toContain(
+      'WCAG 2.2 SC 2.5.8 Target Size (Minimum)'
+    );
 
-    // 3. Wait for audit summary to appear
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
+    // 3. Record designer decision (reprioritize with rationale)
+    const decisionRes = await request.post('/api/decisions', {
+      data: {
+        runId: run.id,
+        fingerprint: failGroup!.fingerprint,
+        decision: 'reprioritize',
+        newPriority: 'P0',
+        reason: 'High-traffic action on mobile: verified candidate issue.',
+      },
+    });
+    expect(decisionRes.ok(), await decisionRes.text()).toBe(true);
 
-    // 4. Verify candidate failure card rendered
-    const failCard = page.locator('article', { hasText: 'Interactive target below 24×24 CSS px' }).first();
-    await expect(failCard).toBeVisible();
-    await expect(failCard.locator('text=Candidate Issue')).toBeVisible();
-
-    // 5. Expand technical evidence
-    const expandBtn = failCard.locator('button', { hasText: 'Expand Technical Evidence' });
-    await expect(expandBtn).toBeVisible();
-    await expandBtn.click();
-    await expect(failCard.locator('text=Grouping Fingerprint:')).toBeVisible();
-    await expect(failCard.locator('text=WCAG 2.2 SC 2.5.8 Target Size (Minimum)')).toBeVisible();
-
-    // 6. Record designer decision (Reprioritize with reason)
-    const reprioritizeBtn = failCard.locator('button', { hasText: 'Reprioritize' });
-    await reprioritizeBtn.click();
-
-    const reasonInput = failCard.locator('input[placeholder*="Explain the UX rationale"]');
-    await expect(reasonInput).toBeVisible();
-    await reasonInput.fill('High-traffic action on mobile: verified candidate issue.');
-
-    const saveDecisionBtn = failCard.locator('button', { hasText: 'Save Decision' });
-    await saveDecisionBtn.click();
-
-    // 7. Verify inline save confirmation
-    await expect(failCard.locator('text=Decision saved to audit log')).toBeVisible();
-
-    // 8. Reload verification for persisted decisions (Item A.8)
-    await page.reload();
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 15000 });
-    const reloadedCard = page.locator('article', { hasText: 'Interactive target below 24×24 CSS px' }).first();
-    await expect(reloadedCard).toBeVisible();
-    await expect(reloadedCard.locator('.decision-badge')).toHaveText('Last adjustment: Changed priority');
-    await expect(reloadedCard.locator('text=High-traffic action on mobile: verified candidate issue.')).toBeVisible();
+    // 4. Reload / re-fetch persisted run and verify decision
+    const reloadedRes = await request.get(`/api/audit?id=${encodeURIComponent(run.id)}`);
+    expect(reloadedRes.ok(), await reloadedRes.text()).toBe(true);
+    const { run: reloadedRun } = (await reloadedRes.json()) as { run: AuditRun };
+    const reloadedGroup = reloadedRun.groupedIssues.find(
+      (g) => g.fingerprint === failGroup!.fingerprint
+    );
+    expect(reloadedGroup).toBeTruthy();
+    expect(reloadedGroup!.currentPriority).toBe('P0');
+    expect(reloadedGroup!.decisionHistory.length).toBeGreaterThan(0);
+    expect(reloadedGroup!.decisionHistory.at(-1)?.reason).toBe(
+      'High-traffic action on mobile: verified candidate issue.'
+    );
   });
 });

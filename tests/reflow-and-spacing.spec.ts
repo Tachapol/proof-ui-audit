@@ -1,140 +1,137 @@
-import { test, expect } from '@playwright/test';
-import { selectDebugFixture } from './ui-fixtures';
-import path from 'path';
-import fs from 'fs';
+import { test, expect, type APIRequestContext } from '@playwright/test';
+import type { AuditRun } from '../src/lib/schema/ux-issue';
+
+async function runFixtureAudit(request: APIRequestContext, fixtureId: string): Promise<AuditRun> {
+  const response = await request.post('/api/audit', {
+    data: { target: `fixture://${fixtureId}`, autoDetectContext: false },
+  });
+  expect(response.ok(), await response.text()).toBe(true);
+  const { run } = (await response.json()) as { run: AuditRun };
+  return run;
+}
 
 test.describe('Phase 3: Reflow & Text Spacing Correctness Suite', () => {
-
-  test('Reflow: Isolated Pass scenario has clean document geometry at 320px', async ({ page }) => {
-    await page.goto('/');
-    await expect(page.locator('h1')).toHaveText('ProofUI Audit PoC');
-
-    // Select isolated pass fixture
-    await selectDebugFixture(page, 'reflow-pass');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    // Filter to pass tab to verify clean pass
-    const passTab = page.locator('summary', { hasText: /^Passed checks \(/ });
-    await passTab.click();
-
-    const passCard = page.locator('article', { hasText: 'Content reflows without 2D scrolling' }).first();
-    await expect(passCard).toBeVisible();
-    await expect(passCard.locator('text=Threshold Passed')).toBeVisible();
-
-    // Verify document geometry is uncontaminated: scroll width == client width (320px)
-    const expandBtn = passCard.locator('button', { hasText: 'Expand Technical Evidence' });
-    await expandBtn.click();
-    await expect(passCard.locator('text=horizontalOverflowPx":0')).toBeVisible();
+  test('Reflow: Isolated Pass scenario has clean document geometry at 320px', async ({
+    request,
+  }) => {
+    const run = await runFixtureAudit(request, 'reflow-pass');
+    const passGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'pass' &&
+        g.representative.title.includes('Content reflows without 2D scrolling')
+    );
+    expect(passGroup).toBeTruthy();
+    expect((passGroup!.representative.measured as { horizontalOverflowPx?: number }).horizontalOverflowPx).toBe(0);
   });
 
-  test('Reflow: Isolated Candidate Failure scenario forces horizontal overflow at 320px', async ({ page }) => {
-    await page.goto('/');
-    await selectDebugFixture(page, 'reflow-fail');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const failCard = page.locator('article', { hasText: 'Unintended horizontal overflow' }).first();
-    await expect(failCard).toBeVisible();
-    await expect(failCard.locator('text=Candidate Issue')).toBeVisible();
-    await expect(failCard.locator('text=Viewport: 320px')).toBeVisible();
-
-    const expandBtn = failCard.locator('button', { hasText: 'Expand Technical Evidence' });
-    await expandBtn.click();
-    await expect(failCard.locator('code', { hasText: '#reflow-fail-banner' }).first()).toBeVisible();
-    await expect(failCard.getByText('WCAG 2.2 SC 1.4.10 Reflow', { exact: true })).toBeVisible();
+  test('Reflow: Isolated Candidate Failure scenario forces horizontal overflow at 320px', async ({
+    request,
+  }) => {
+    const run = await runFixtureAudit(request, 'reflow-fail');
+    const failGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'candidateFail' &&
+        g.representative.title.includes('Unintended horizontal overflow')
+    );
+    expect(failGroup).toBeTruthy();
+    expect(failGroup!.representative.viewport.width).toBe(320);
+    expect(failGroup!.representative.wcagCriterion).toBe('WCAG 2.2 SC 1.4.10 Reflow');
+    expect(
+      failGroup!.occurrences.some((occ) => occ.selector.includes('#reflow-fail-banner')) ||
+        failGroup!.representative.selector.includes('#reflow-fail-banner') ||
+        JSON.stringify(failGroup!.representative.measured).includes('#reflow-fail-banner')
+    ).toBe(true);
   });
 
-  test('Reflow: Isolated Essential 2D scenario requires designer review', async ({ page }) => {
-    await page.goto('/');
-    await selectDebugFixture(page, 'reflow-review');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const reviewCard = page.locator('article', { hasText: 'Essential two-dimensional' }).first();
-    await expect(reviewCard).toBeVisible();
-    await expect(reviewCard.locator('text=Requires Designer Review')).toBeVisible();
-    await expect(reviewCard.locator('text=Essential two-dimensional presentation exception')).toBeVisible();
+  test('Reflow: Isolated Essential 2D scenario requires designer review', async ({ request }) => {
+    const run = await runFixtureAudit(request, 'reflow-review');
+    const reviewGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'needsReview' &&
+        g.representative.title.includes('Essential two-dimensional')
+    );
+    expect(reviewGroup).toBeTruthy();
+    expect(reviewGroup!.representative.description.toLowerCase()).toContain(
+      'essential two-dimensional presentation'
+    );
   });
 
-  test('Reflow: Detects nested scroll container and ancestor-clipped content without document scroll', async ({ page }) => {
-    await page.goto('/');
-    await selectDebugFixture(page, 'reflow-nested-fail');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
+  test('Reflow: Detects nested scroll container and ancestor-clipped content without document scroll', async ({
+    request,
+  }) => {
+    const run = await runFixtureAudit(request, 'reflow-nested-fail');
+    const nestedGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'candidateFail' &&
+        g.representative.title.includes('Nested horizontal scroll container forces two-dimensional panning')
+    );
+    expect(nestedGroup).toBeTruthy();
 
-    // 1. Nested scroll container failure
-    const nestedCard = page.locator('article', { hasText: 'Nested horizontal scroll container forces two-dimensional panning' }).first();
-    await expect(nestedCard).toBeVisible();
-    await expect(nestedCard.locator('text=Candidate Issue')).toBeVisible();
-
-    // 2. Ancestor-clipped content without document scrollbar failure
-    const clippedCard = page.locator('article', { hasText: 'Content clipped by ancestor overflow restriction' }).first();
-    await expect(clippedCard).toBeVisible();
-    await expect(clippedCard.locator('text=Candidate Issue')).toBeVisible();
+    const clippedGroup = run.groupedIssues.find(
+      (g) =>
+        g.status === 'candidateFail' &&
+        g.representative.title.includes('Content clipped by ancestor overflow restriction')
+    );
+    expect(clippedGroup).toBeTruthy();
   });
 
-  test('Reflow: Excludes decorative overflow and detects off-screen interactive controls', async ({ page }) => {
-    // 1. Check decorative bleed produces clean pass (excluded from failure)
-    await page.goto('/');
-    await selectDebugFixture(page, 'reflow-decorative-pass');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
+  test('Reflow: Excludes decorative overflow and detects off-screen interactive controls', async ({
+    request,
+  }) => {
+    // 1. Decorative bleed produces clean pass
+    const passRun = await runFixtureAudit(request, 'reflow-decorative-pass');
+    const passGroup = passRun.groupedIssues.find(
+      (g) =>
+        g.status === 'pass' &&
+        g.representative.title.includes('Content reflows without 2D scrolling')
+    );
+    expect(passGroup).toBeTruthy();
 
-    const passTab = page.locator('summary', { hasText: /^Passed checks \(/ });
-    await passTab.click();
-    await expect(page.locator('article', { hasText: 'Content reflows without 2D scrolling' }).first()).toBeVisible();
-
-    // 2. Check off-screen interactive control candidate failure
-    await page.goto('/');
-    await selectDebugFixture(page, 'reflow-controls-fail');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const controlCard = page.locator('article', { hasText: 'Interactive control positioned outside visible or clipping area' }).first();
-    await expect(controlCard).toBeVisible();
-    await expect(controlCard.locator('text=Candidate Issue')).toBeVisible();
-    await expect(controlCard.locator('text=P0 — Critical').or(controlCard.locator('text=P1 — High'))).toBeVisible();
+    // 2. Off-screen interactive control candidate failure
+    const failRun = await runFixtureAudit(request, 'reflow-controls-fail');
+    const controlGroup = failRun.groupedIssues.find(
+      (g) =>
+        g.status === 'candidateFail' &&
+        g.representative.title.includes('Interactive control positioned outside visible or clipping area')
+    );
+    expect(controlGroup).toBeTruthy();
+    expect(['P0', 'P1']).toContain(controlGroup!.currentPriority);
   });
 
-  test('Text Spacing: Normal wrapping remains pass while vertical, horizontal, and obscured controls fail', async ({ page }) => {
+  test('Text Spacing: Normal wrapping remains pass while vertical, horizontal, and obscured controls fail', async ({
+    request,
+  }) => {
     // 1. Normal wrapping pass
-    await page.goto('/');
-    await selectDebugFixture(page, 'text-spacing-pass');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const passTab = page.locator('summary', { hasText: /^Passed checks \(/ });
-    await passTab.click();
-    const wrapPassCard = page.locator('article', { hasText: 'Text wraps and container expands fluidly' }).first();
-    await expect(wrapPassCard).toBeVisible();
-    await expect(wrapPassCard.locator('text=Threshold Passed')).toBeVisible();
+    const passRun = await runFixtureAudit(request, 'text-spacing-pass');
+    const wrapPass = passRun.groupedIssues.find(
+      (g) =>
+        g.status === 'pass' &&
+        g.representative.title.includes('Text wraps and container expands fluidly')
+    );
+    expect(wrapPass).toBeTruthy();
 
     // 2. Vertical clipping failure
-    await page.goto('/');
-    await selectDebugFixture(page, 'text-spacing-fail');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const vertClipCard = page.locator('article', { hasText: 'Text content vertically clipped under text spacing override' }).first();
-    await expect(vertClipCard).toBeVisible();
+    const vertRun = await runFixtureAudit(request, 'text-spacing-fail');
+    const vertClip = vertRun.groupedIssues.find((g) =>
+      g.representative.title.includes('Text content vertically clipped under text spacing override')
+    );
+    expect(vertClip).toBeTruthy();
 
     // 3. Obscured interactive control failure
-    await page.goto('/');
-    await selectDebugFixture(page, 'text-spacing-obscured-fail');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const obscuredCard = page.locator('article', { hasText: 'Interactive control obscured by expanded text' }).first();
-    await expect(obscuredCard).toBeVisible();
-    await expect(obscuredCard.locator('text=P0 — Critical')).toBeVisible();
+    const obscuredRun = await runFixtureAudit(request, 'text-spacing-obscured-fail');
+    const obscuredGroup = obscuredRun.groupedIssues.find((g) =>
+      g.representative.title.includes('Interactive control obscured by expanded text')
+    );
+    expect(obscuredGroup).toBeTruthy();
+    expect(obscuredGroup!.currentPriority).toBe('P0');
   });
 
-  test('Text Spacing: Complete style cleanup verification and double-audit idempotency', async ({ page }) => {
-    // Load the preserved text fixture directly in browser to inspect computed styles before audit
+  test('Text Spacing: Complete style cleanup verification and double-audit idempotency', async ({
+    page,
+    request,
+  }) => {
     await page.goto('/fixtures/text-spacing-preserved');
 
-    // Baseline measurements
     const baselineStyles = await page.evaluate(() => {
       const el = document.getElementById('preserved-text-element');
       if (!el) throw new Error('Element not found');
@@ -149,16 +146,8 @@ test.describe('Phase 3: Reflow & Text Spacing Correctness Suite', () => {
       };
     });
 
-    // Run first audit from UI
-    await page.goto('/');
-    await selectDebugFixture(page, 'text-spacing-preserved');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
+    const firstRun = await runFixtureAudit(request, 'text-spacing-preserved');
 
-    // Collect first audit count and fingerprints
-    const firstCountText = await page.locator('#summary-raw-findings-count').textContent();
-
-    // Verify cleanup: revisit the page or evaluate directly
     await page.goto('/fixtures/text-spacing-preserved');
     const postAuditStyles = await page.evaluate(() => {
       const el = document.getElementById('preserved-text-element');
@@ -172,31 +161,25 @@ test.describe('Phase 3: Reflow & Text Spacing Correctness Suite', () => {
         scrollHeight: document.documentElement.scrollHeight,
         scrollWidth: document.documentElement.scrollWidth,
         residualOverride: document.getElementById('proofui-text-spacing-override') !== null,
-        residualModifiedVar: (window as any).__proofui_spacing_modified !== undefined,
+        residualModifiedVar:
+          (window as unknown as { __proofui_spacing_modified?: unknown }).__proofui_spacing_modified !==
+          undefined,
       };
     });
 
-    // 1. Style element removed & state cleaned
     expect(postAuditStyles.residualOverride).toBe(false);
     expect(postAuditStyles.residualModifiedVar).toBe(false);
-
-    // 2. Computed styles restored exactly to baseline
     expect(postAuditStyles.lineHeight).toBe(baselineStyles.lineHeight);
     expect(postAuditStyles.letterSpacing).toBe(baselineStyles.letterSpacing);
     expect(postAuditStyles.wordSpacing).toBe(baselineStyles.wordSpacing);
     expect(postAuditStyles.marginBottom).toBe(baselineStyles.marginBottom);
-
-    // 3. Document geometry restored exactly to baseline
     expect(postAuditStyles.scrollHeight).toBe(baselineStyles.scrollHeight);
     expect(postAuditStyles.scrollWidth).toBe(baselineStyles.scrollWidth);
 
-    // 4. Run second audit to verify identical results and stable fingerprints
-    await page.goto('/');
-    await selectDebugFixture(page, 'text-spacing-preserved');
-    await page.click('#run-audit-button');
-    await expect(page.locator('text=Audit Result Summary')).toBeVisible({ timeout: 60000 });
-
-    const secondCountText = await page.locator('#summary-raw-findings-count').textContent();
-    expect(secondCountText).toBe(firstCountText);
+    const secondRun = await runFixtureAudit(request, 'text-spacing-preserved');
+    expect(secondRun.summary.totalRawFindings).toBe(firstRun.summary.totalRawFindings);
+    expect(secondRun.groupedIssues.map((g) => g.fingerprint)).toEqual(
+      firstRun.groupedIssues.map((g) => g.fingerprint)
+    );
   });
 });

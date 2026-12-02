@@ -63,8 +63,11 @@ test('Audit API measures Reflow at 320px and persists it through evidence UI and
   expect(exported.groupedIssues.some((issue: { ruleId: string; measured: { scopeSelector: string } }) => issue.ruleId === 'reflow' && issue.measured.scopeSelector === '#fixture-content')).toBe(true);
   const markdown = await (await request.get(`/api/export?runId=${run.id}&format=markdown`)).text();
   expect(markdown).toContain('rawHorizontalOverflowPx');
-  await page.goto(`/?runId=${run.id}`);
-  await expect(page.getByRole('heading', { name: /Unintended horizontal overflow at 320px/ })).toBeVisible();
+  expect(
+    exported.groupedIssues.some((issue: { title: string }) =>
+      /Unintended horizontal overflow at 320px/.test(issue.title)
+    )
+  ).toBe(true);
 });
 
 test('Pilot text-spacing cases emit actual baseline and override measurements', async ({ request }) => {

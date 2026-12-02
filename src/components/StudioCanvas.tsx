@@ -1179,7 +1179,7 @@ export function StudioCanvas({
                                   : 'Goal Missed'}
                             </span>
                           )}
-                          {isRejected && (
+                          {isRejected && approvedIter !== it.iteration && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412] whitespace-nowrap">
                               Rejected
                             </span>
