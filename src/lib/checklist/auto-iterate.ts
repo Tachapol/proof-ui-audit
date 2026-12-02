@@ -612,7 +612,7 @@ export async function runAutoIterationLoop(input: {
     bestIteration: number;
   }) => void | Promise<void>;
 }): Promise<AutoIterationResult> {
-  const maxIterations = Math.min(Math.max(input.maxIterations || 3, 1), 5);
+  const maxIterations = Math.max(input.maxIterations || 3, 1);
   const baseline = await runFullChecklistAudit({
     html: input.html,
     url: input.url,

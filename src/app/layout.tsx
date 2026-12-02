@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'ProofUI Audit PoC — Evidence-Based UX/UI Optimization',
+  title: 'ProofUI — Evidence-Based UX/UI Optimization',
   description: 'A focused research prototype for evidence-based UX/UI optimization with designer-in-the-loop validation across five WCAG-informed criteria.',
 };
 

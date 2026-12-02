@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Columns2,
   Copy,
   Download,
@@ -52,13 +53,13 @@ const PRESET_DIMENSIONS: Record<CanvasViewportPreset, { width: number; height: n
 };
 
 function ChecklistStatusIcon({ status }: { status: ChecklistStatus }) {
-  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#10a37f] shrink-0" />;
-  if (status === 'fail') return <XCircle className="w-4 h-4 text-rose-400 shrink-0" />;
-  if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />;
-  return <MinusCircle className="w-4 h-4 text-[#6b7280] shrink-0" />;
+  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#7052B8] shrink-0" />;
+  if (status === 'fail') return <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />;
+  if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-[#1E4675] shrink-0" />;
+  return <MinusCircle className="w-4 h-4 text-[#5E5A78] shrink-0" />;
 }
 
-interface FigmaReviewCanvasProps {
+interface StudioCanvasProps {
   selectedPage: string;
   result: AutoIterationResult;
   selectedIter: number;
@@ -116,7 +117,7 @@ function injectColoredHighlightCss(
   return `${tag}\n${html}`;
 }
 
-export function FigmaReviewCanvas({
+export function StudioCanvas({
   selectedPage,
   result,
   selectedIter,
@@ -156,7 +157,7 @@ export function FigmaReviewCanvas({
   batchTotalCount,
   error,
   onClearError,
-}: FigmaReviewCanvasProps) {
+}: StudioCanvasProps) {
   const baselineSnapshot = result.iterations[0];
   const activeSnapshot = result.iterations[selectedIter] || baselineSnapshot;
   const [showApproveBanner, setShowApproveBanner] = useState(false);
@@ -638,25 +639,25 @@ export function FigmaReviewCanvas({
       <div
         onPointerDown={(e) => startResize('w', e)}
         title="Drag to resize width"
-        className="absolute top-0 right-0 bottom-3 w-2 cursor-ew-resize hover:bg-[#0d99ff]/60 transition-colors z-20"
+        className="absolute top-0 right-0 bottom-3 w-2 cursor-ew-resize hover:bg-[#7052B8]/60 transition-colors z-20"
       />
       {/* Bottom edge height resize */}
       <div
         onPointerDown={(e) => startResize('h', e)}
         title="Drag to resize height"
-        className="absolute bottom-0 left-0 right-3 h-2 cursor-ns-resize hover:bg-[#0d99ff]/60 transition-colors z-20"
+        className="absolute bottom-0 left-0 right-3 h-2 cursor-ns-resize hover:bg-[#7052B8]/60 transition-colors z-20"
       />
       {/* Corner resize */}
       <div
         onPointerDown={(e) => startResize('wh', e)}
         title="Drag to resize width & height"
-        className="absolute bottom-0 right-0 w-3.5 h-3.5 cursor-nwse-resize bg-[#0d99ff]/80 rounded-tl z-30"
+        className="absolute bottom-0 right-0 w-3.5 h-3.5 cursor-nwse-resize bg-[#7052B8]/80 rounded-tl z-30"
       />
     </>
   );
 
   return (
-    <div className="figma-workspace fixed inset-0 !m-0 z-50 bg-[#1e1e1e] text-[#ececec] flex flex-col select-none [color-scheme:dark]">
+    <div className="studio-workspace relative h-full w-full !m-0 bg-[#F3F0F8] text-[#2B2740] flex flex-col select-none [color-scheme:light]">
       {/* Transparent drag shield while panning/sliding/resizing so iframes cannot capture pointer events */}
       {(isPanning || isSliding || isResizing) && (
         <div
@@ -665,34 +666,34 @@ export function FigmaReviewCanvas({
         />
       )}
 
-      {/* Top Figma-style Toolbar */}
-      <header className="figma-toolbar h-14 px-3.5 bg-[#2c2c2c] border-b border-white/[0.1] flex items-center justify-between gap-2 shrink-0">
+      {/* Top Studio Toolbar */}
+      <header className="studio-toolbar h-14 px-3.5 bg-white border-b border-[#CFC4EC] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             onClick={onBackToInput}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#1e1e1e] border border-white/[0.08] text-[11px] text-[#d4d4d4] hover:text-white hover:bg-[#383838] transition-colors shrink-0"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] text-[11px] text-[#2B2740] hover:text-[#2B2740] hover:bg-[#F0EAFF] transition-colors shrink-0"
             title="Back to Input & Batch Overview"
           >
             <ArrowLeft className="w-3 h-3" />
             <span>Input</span>
           </button>
-          <span className="text-[11px] font-mono text-[#b4b4b4] truncate max-w-[160px]" title={selectedPage}>
+          <span className="text-[11px] font-mono text-[#5E5A78] truncate max-w-[160px]" title={selectedPage}>
             {selectedPage}
           </span>
         </div>
 
         {/* Center Controls: Desktop / Tablet / Mobile Pill + Compare (always visible on Canvas) */}
         <div className="flex items-center gap-2 overflow-x-auto">
-            <div className="inline-flex items-center rounded-full bg-[#1e1e1e] p-0.5 border border-white/[0.08] gap-0.5">
+            <div className="inline-flex items-center rounded-full bg-[#F3F0F8] p-0.5 border border-[#E6DFF3] gap-0.5">
               <button
                 type="button"
                 onClick={() => selectViewportPreset('desktop')}
                 title={PRESET_DIMENSIONS.desktop.label}
                 aria-label="Desktop viewport"
                 className={`inline-flex items-center justify-center h-6 px-2 rounded-full transition-colors ${viewportPreset === 'desktop'
-                  ? 'bg-[#3f3f3f] text-white shadow-sm'
-                  : 'text-[#8e8e8e] hover:text-white'
+                  ? 'bg-[#5B5470] text-white shadow-sm'
+                  : 'text-[#5E5A78] hover:text-[#2B2740]'
                   }`}
               >
                 <Monitor className="w-3 h-3" />
@@ -703,8 +704,8 @@ export function FigmaReviewCanvas({
                 title={PRESET_DIMENSIONS.tablet.label}
                 aria-label="Tablet viewport"
                 className={`inline-flex items-center justify-center h-6 px-2 rounded-full transition-colors ${viewportPreset === 'tablet'
-                  ? 'bg-[#3f3f3f] text-white shadow-sm'
-                  : 'text-[#8e8e8e] hover:text-white'
+                  ? 'bg-[#5B5470] text-white shadow-sm'
+                  : 'text-[#5E5A78] hover:text-[#2B2740]'
                   }`}
               >
                 <Tablet className="w-3 h-3" />
@@ -715,8 +716,8 @@ export function FigmaReviewCanvas({
                 title={PRESET_DIMENSIONS.mobile.label}
                 aria-label="Mobile viewport"
                 className={`inline-flex items-center justify-center h-6 px-2 rounded-full transition-colors ${viewportPreset === 'mobile'
-                  ? 'bg-[#3f3f3f] text-white shadow-sm'
-                  : 'text-[#8e8e8e] hover:text-white'
+                  ? 'bg-[#5B5470] text-white shadow-sm'
+                  : 'text-[#5E5A78] hover:text-[#2B2740]'
                   }`}
               >
                 <Smartphone className="w-3 h-3" />
@@ -724,11 +725,11 @@ export function FigmaReviewCanvas({
             </div>
 
             {activeSnapshot.iteration !== 0 && (
-              <div className="inline-flex items-center rounded-full bg-[#1e1e1e] p-0.5 border border-white/[0.08] gap-0.5">
+              <div className="inline-flex items-center rounded-full bg-[#F3F0F8] p-0.5 border border-[#E6DFF3] gap-0.5">
                 <button
                   type="button"
                   onClick={() => setCompareMode('split')}
-                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'split' ? 'bg-[#3f3f3f] text-white shadow-sm' : 'text-[#9b9b9b] hover:text-white'
+                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'split' ? 'bg-[#5B5470] text-white shadow-sm' : 'text-[#5E5A78] hover:text-[#2B2740]'
                     }`}
                 >
                   <Columns2 className="w-3 h-3" />
@@ -737,7 +738,7 @@ export function FigmaReviewCanvas({
                 <button
                   type="button"
                   onClick={() => setCompareMode('slider')}
-                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'slider' ? 'bg-[#3f3f3f] text-white shadow-sm' : 'text-[#9b9b9b] hover:text-white'
+                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'slider' ? 'bg-[#5B5470] text-white shadow-sm' : 'text-[#5E5A78] hover:text-[#2B2740]'
                     }`}
                 >
                   <SlidersHorizontal className="w-3 h-3" />
@@ -746,7 +747,7 @@ export function FigmaReviewCanvas({
                 <button
                   type="button"
                   onClick={() => setCompareMode('after')}
-                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'after' ? 'bg-[#3f3f3f] text-white shadow-sm' : 'text-[#9b9b9b] hover:text-white'
+                  className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'after' ? 'bg-[#5B5470] text-white shadow-sm' : 'text-[#5E5A78] hover:text-[#2B2740]'
                     }`}
                 >
                   <Square className="w-3 h-3" />
@@ -758,22 +759,22 @@ export function FigmaReviewCanvas({
 
         {/* Right Controls: Zoom + 100% + Fit + Approve + Copy */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="hidden sm:inline-flex items-center rounded-full bg-[#1e1e1e] border border-white/[0.08] h-7 px-1.5 gap-1">
+          <div className="hidden sm:inline-flex items-center rounded-full bg-[#F3F0F8] border border-[#E6DFF3] h-7 px-1.5 gap-1">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.1).toFixed(2))))}
-              className="h-5 w-5 inline-flex items-center justify-center text-[#b4b4b4] hover:text-white rounded-full"
+              className="h-5 w-5 inline-flex items-center justify-center text-[#5E5A78] hover:text-[#2B2740] rounded-full"
               title="Zoom out (-)"
             >
               <Minus className="w-3 h-3" />
             </button>
-            <span className="text-[11px] font-mono w-9 text-center text-white">
+            <span className="text-[11px] font-mono w-9 text-center text-[#2B2740]">
               {Math.round(zoom * 100)}%
             </span>
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2, Number((z + 0.1).toFixed(2))))}
-              className="h-5 w-5 inline-flex items-center justify-center text-[#b4b4b4] hover:text-white rounded-full"
+              className="h-5 w-5 inline-flex items-center justify-center text-[#5E5A78] hover:text-[#2B2740] rounded-full"
               title="Zoom in (+)"
             >
               <Plus className="w-3 h-3" />
@@ -782,8 +783,8 @@ export function FigmaReviewCanvas({
               type="button"
               onClick={toggleOneToOneZoom}
               className={`h-5 px-2 inline-flex items-center rounded-full text-[10px] leading-none ${Math.abs(zoom - 1) < 0.02
-                ? 'bg-[#0d99ff] text-white'
-                : 'bg-[#383838] hover:bg-[#444] text-white'
+                ? 'bg-[#7052B8] text-white'
+                : 'bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[#2B2740]'
                 }`}
               title="Toggle 100% zoom"
             >
@@ -792,7 +793,7 @@ export function FigmaReviewCanvas({
             <button
               type="button"
               onClick={() => fitCanvasToView()}
-              className="h-5 px-2 inline-flex items-center rounded-full bg-[#383838] hover:bg-[#444] text-[10px] leading-none text-white"
+              className="h-5 px-2 inline-flex items-center rounded-full bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[10px] leading-none text-[#2B2740]"
               title="Fit to screen (0)"
             >
               Fit
@@ -805,9 +806,9 @@ export function FigmaReviewCanvas({
               void onApprove(activeSnapshot);
               setShowApproveBanner(true);
             }}
-            className={`inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11px] font-medium transition-colors ${approvedIter === activeSnapshot.iteration
-              ? 'bg-[#10a37f] text-white'
-              : 'bg-[#0d99ff] hover:bg-[#007be5] text-white'
+            className={`inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11px] font-semibold transition-colors ${approvedIter === activeSnapshot.iteration
+              ? 'bg-[#CDEFE3] text-[#1D5B47] border border-[#9FE2CA]'
+              : 'bg-[#7052B8] hover:bg-[#5F43A3] text-white'
               }`}
           >
             <Check className="w-3 h-3" />
@@ -817,7 +818,7 @@ export function FigmaReviewCanvas({
           <button
             type="button"
             onClick={onCopyHtml}
-            className="inline-flex items-center gap-1 h-7 px-3 rounded-full bg-[#ececec] text-[#171717] font-medium text-[11px] hover:bg-white transition-colors"
+            className="inline-flex items-center gap-1 h-7 px-3 rounded-full bg-white border border-[#CBB9F7] text-[#2B2740] font-medium text-[11px] hover:bg-[#F8F5FF] transition-colors"
           >
             <Copy className="w-3 h-3" />
             {copied ? 'Copied' : 'Copy HTML'}
@@ -827,7 +828,7 @@ export function FigmaReviewCanvas({
             <button
               type="button"
               onClick={onDownloadHtml}
-              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#383838] text-[#ececec] font-medium text-[11px] hover:bg-[#444] transition-colors"
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F0EAFF] text-[#2B2740] font-medium text-[11px] hover:bg-[#E6DCFF] transition-colors"
               title="Download HTML file"
             >
               <Download className="w-3 h-3" />
@@ -847,7 +848,7 @@ export function FigmaReviewCanvas({
           backgroundSize: '20px 20px',
           cursor: isPanning ? 'grabbing' : 'grab',
         }}
-        className="relative flex-1 overflow-hidden bg-[#1e1e1e]"
+        className="relative flex-1 overflow-hidden bg-[#F3F0F8]"
       >
           {/* Scaled & Panned Artboards Layer */}
           <div
@@ -868,10 +869,10 @@ export function FigmaReviewCanvas({
                   className="flex items-center justify-between mb-2 px-1 text-xs cursor-pointer"
                   title="Double-click to toggle 100% zoom"
                 >
-                  <span className="text-[#b4b4b4]">
+                  <span className="text-[#5E5A78]">
                     Before ({baselineSnapshot.summary.totalPassed}/{baselineSnapshot.summary.totalMetrics})
                   </span>
-                  <span className="font-medium text-[#10a37f]">
+                  <span className="font-medium text-[#7052B8]">
                     {Math.round(sliderPct)}% &middot; After {activeSnapshot.label} (
                     {frameWidth}&times;{frameHeight})
                   </span>
@@ -879,7 +880,7 @@ export function FigmaReviewCanvas({
                 <div
                   ref={sliderContainerRef}
                   style={{ width: frameWidth, height: frameHeight }}
-                  className="relative rounded-md overflow-hidden shadow-2xl ring-1 ring-[#10a37f]/50 bg-white"
+                  className="relative rounded-md overflow-hidden shadow-2xl ring-1 ring-[#CBB9F7] bg-white"
                 >
                   {/* After (Full Layer Underneath) */}
                   <iframe
@@ -907,7 +908,7 @@ export function FigmaReviewCanvas({
                   />
                   {isInteractingBlocked && <div className="absolute inset-0 z-10" />}
                   {isOptimizing && selectedIter === 0 && (
-                    <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#10a37f]/[0.06]">
+                    <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#7052B8]/[0.06]">
                       <div className="animate-proofui-shimmer absolute inset-y-0 w-1/2 bg-gradient-to-r from-transparent via-white/25 to-transparent" />
                     </div>
                   )}
@@ -921,7 +922,7 @@ export function FigmaReviewCanvas({
                     style={{ left: `${sliderPct}%` }}
                     className="absolute inset-y-0 z-30 w-[2px] -ml-[1px] bg-white cursor-ew-resize flex items-center justify-center shadow-[0_0_8px_rgba(0,0,0,0.45)] before:absolute before:inset-y-0 before:-inset-x-2 before:content-['']"
                   >
-                    <div className="relative w-9 h-9 rounded-full bg-white text-[#171717] shadow-[0_2px_12px_rgba(0,0,0,0.35)] flex items-center justify-center shrink-0">
+                    <div className="relative w-9 h-9 rounded-full bg-white text-[#2B2740] shadow-[0_2px_12px_rgba(0,0,0,0.35)] flex items-center justify-center shrink-0">
                       <ChevronLeft className="w-3.5 h-3.5 stroke-[2.5] -mr-0.5" />
                       <ChevronRight className="w-3.5 h-3.5 stroke-[2.5] -ml-0.5" />
                     </div>
@@ -935,7 +936,7 @@ export function FigmaReviewCanvas({
                   <div className="flex flex-col shrink-0">
                     <div
                       onDoubleClick={toggleOneToOneZoom}
-                      className="flex items-center justify-between mb-2 px-1 text-xs text-[#b4b4b4] cursor-pointer"
+                      className="flex items-center justify-between mb-2 px-1 text-xs text-[#5E5A78] cursor-pointer"
                       title="Double-click to toggle 100% zoom"
                     >
                       <span>
@@ -970,17 +971,17 @@ export function FigmaReviewCanvas({
                     className="flex items-center justify-between mb-2 px-1 text-xs cursor-pointer"
                     title="Double-click to toggle 100% zoom"
                   >
-                    <span className="font-medium text-white flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-[#10a37f]" />
+                    <span className="font-medium text-[#2B2740] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-[#7052B8]" />
                       {activeSnapshot.label} &middot; {frameWidth}&times;{frameHeight}
                     </span>
-                    <span className="font-mono text-[#10a37f]">
+                    <span className="font-mono text-[#7052B8]">
                       {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics}
                     </span>
                   </div>
                   <div
                     style={{ width: frameWidth, height: frameHeight }}
-                    className="relative rounded-md overflow-hidden shadow-2xl ring-2 ring-[#10a37f]/60 bg-white"
+                    className="relative rounded-md overflow-hidden shadow-2xl ring-2 ring-[#7052B8]/60 bg-white"
                   >
                     <iframe
                       ref={afterFrameRef}
@@ -993,7 +994,7 @@ export function FigmaReviewCanvas({
                     />
                     {isInteractingBlocked && <div className="absolute inset-0 z-10" />}
                     {isOptimizing && selectedIter === 0 && (
-                      <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#10a37f]/[0.06]">
+                      <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-[#7052B8]/[0.06]">
                         <div className="animate-proofui-shimmer absolute inset-y-0 w-1/2 bg-gradient-to-r from-transparent via-white/25 to-transparent" />
                       </div>
                     )}
@@ -1009,7 +1010,7 @@ export function FigmaReviewCanvas({
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => setLeftOpen(true)}
-            className={`absolute top-3 left-3 z-20 p-2 rounded-lg bg-[#2c2c2c]/95 border border-white/[0.1] shadow-lg text-[#ececec] hover:bg-[#383838] transition-all duration-200 ${
+            className={`absolute top-3 left-3 z-20 p-2 rounded-lg bg-white/95 border border-[#CFC4EC] shadow-lg text-[#2B2740] hover:bg-[#F0EAFF] transition-all duration-200 ${
               leftOpen ? 'opacity-0 pointer-events-none scale-95' : 'opacity-100 scale-100'
             }`}
             title="Show Iterations"
@@ -1019,18 +1020,18 @@ export function FigmaReviewCanvas({
           <aside
             onPointerDown={(e) => e.stopPropagation()}
             onWheel={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-3 bottom-3 w-[240px] z-30 rounded-xl bg-[#2c2c2c]/95 backdrop-blur border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`absolute top-3 left-3 bottom-3 w-[240px] z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
               leftOpen
                 ? 'translate-x-0 opacity-100'
                 : '-translate-x-[260px] opacity-0 pointer-events-none'
             }`}
           >
-              <div className="px-3 py-2 border-b border-white/[0.08] flex items-center justify-between">
-                <span className="text-xs font-semibold text-white">Iterations</span>
+              <div className="px-3 py-2 border-b border-[#E6DFF3] flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#2B2740]">Iterations</span>
                 <button
                   type="button"
                   onClick={() => setLeftOpen(false)}
-                  className="p-1 rounded hover:bg-[#383838] text-[#9b9b9b]"
+                  className="p-1 rounded hover:bg-[#F0EAFF] text-[#5E5A78]"
                   title="Collapse panel"
                 >
                   <PanelLeftClose className="w-3.5 h-3.5" />
@@ -1052,45 +1053,45 @@ export function FigmaReviewCanvas({
                       type="button"
                       onClick={() => onSelectIter(it.iteration)}
                       className={`w-full text-left p-2.5 rounded-lg border text-xs transition-colors ${isSelected
-                        ? 'bg-[#383838] border-[#0d99ff]'
-                        : 'bg-[#212121] border-white/[0.08] hover:bg-[#2a2a2a]'
+                        ? 'bg-[#F0EAFF] border-[#7052B8]'
+                        : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
                         }`}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <span className="font-medium text-white">{it.label}</span>
+                        <span className="font-medium text-[#2B2740]">{it.label}</span>
                         <div className="flex items-center gap-1">
                           {approvedIter === it.iteration && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#10a37f] text-white">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#7052B8] text-white">
                               Approved
                             </span>
                           )}
                           {isRecommended && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#10a37f]/20 text-[#10a37f]">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#CDEFE3] text-[#7052B8]">
                               Recommended
                             </span>
                           )}
                           {isRejected && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412]">
                               Rejected
                             </span>
                           )}
                           {isPendingReview && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#D1E6FF] text-[#1E4675]">
                               Pending review
                             </span>
                           )}
                         </div>
                       </div>
                       <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <span className="font-mono text-sm text-[#ececec]">
+                        <span className="font-mono text-sm text-[#2B2740]">
                           {it.summary.totalPassed}/{it.summary.totalMetrics}
                         </span>
                         <span
                           className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded ${it.summary.passRate >= 80
-                            ? 'text-[#10a37f] bg-[#10a37f]/15'
+                            ? 'text-[#7052B8] bg-[#CDEFE3]'
                             : it.summary.passRate >= 60
-                              ? 'text-amber-300 bg-amber-500/15'
-                              : 'text-rose-300 bg-rose-500/15'
+                              ? 'text-[#1E4675] bg-[#D1E6FF]'
+                              : 'text-[#9A3412] bg-[#FFDECF]'
                             }`}
                         >
                           {it.summary.passRate}%
@@ -1100,66 +1101,99 @@ export function FigmaReviewCanvas({
                   );
                 })}
                 {isOptimizing && (
-                  <div className="w-full p-2.5 rounded-lg border border-white/[0.1] bg-[#212121] text-xs">
+                  <div className="w-full p-2.5 rounded-lg border border-[#CFC4EC] bg-[#FBF9FF] text-xs">
                     <div className="flex items-center justify-between gap-1">
-                      <span className="font-medium text-[#d4d4d4] flex items-center gap-1.5">
-                        <Loader2 className="w-3 h-3 text-[#10a37f] animate-spin shrink-0" />
+                      <span className="font-medium text-[#2B2740] flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 text-[#7052B8] animate-spin shrink-0" />
                         Iteration {result.iterations.length === 1 ? 1 : result.iterations.length}
                       </span>
-                      <span className="text-[10px] text-[#9b9b9b]">Generating...</span>
+                      <span className="text-[10px] text-[#5E5A78]">Generating...</span>
                     </div>
                   </div>
                 )}
               </div>
-              <div className="p-2.5 border-t border-white/[0.08] space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextMode: RightPanelMode =
-                      rightPanelMode === 'priorities' && rightOpen ? 'inspector' : 'priorities';
-                    setRightPanelMode(nextMode);
-                    setActiveTab('canvas');
-                    setRightOpen(true);
-                  }}
-                  className={`w-full py-1.5 px-2.5 rounded-lg text-[11px] font-medium border transition-colors flex items-center justify-between ${
-                    rightPanelMode === 'priorities' && rightOpen
-                      ? 'bg-[#3f3f3f] text-white border-[#0d99ff]'
-                      : 'bg-[#212121] text-[#d4d4d4] border-white/[0.08] hover:bg-[#2a2a2a]'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <ListChecks className="w-3.5 h-3.5 text-[#10a37f]" />
-                    Choose Metrics
-                  </span>
-                  <span className="font-mono text-[10px] text-[#9b9b9b]">
-                    {selectedReadyCount}/{orderedPriorityItems.length}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextIsChecklist = !(isChecklistDrawerOpen && rightOpen);
-                    setRightPanelMode(
-                      nextIsChecklist
-                        ? 'checklist'
-                        : result.iterations.length === 1
-                          ? 'priorities'
-                          : 'inspector'
-                    );
-                    setActiveTab(nextIsChecklist ? 'checklist' : 'canvas');
-                    setRightOpen(true);
-                    if (nextIsChecklist) onOpenChecklistTab?.();
-                  }}
-                  className={`w-full py-1.5 px-2.5 rounded-lg text-[11px] font-medium border transition-colors ${
-                    isChecklistDrawerOpen && rightOpen
-                      ? 'bg-[#3f3f3f] text-white border-[#0d99ff]'
-                      : 'bg-[#212121] text-[#d4d4d4] border-white/[0.08] hover:bg-[#2a2a2a]'
-                  }`}
-                >
-                  {isChecklistDrawerOpen && rightOpen
-                    ? 'Close Checklist Drawer'
-                    : `Checklist (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`}
-                </button>
+              <div className="p-2.5 border-t border-[#E6DFF3] space-y-1.5">
+                {(() => {
+                  const isPrioritiesActive = rightPanelMode === 'priorities' && rightOpen;
+                  const isChecklistActive = isChecklistDrawerOpen && rightOpen;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextMode: RightPanelMode = isPrioritiesActive ? 'inspector' : 'priorities';
+                          setRightPanelMode(nextMode);
+                          setActiveTab('canvas');
+                          setRightOpen(true);
+                        }}
+                        style={{ minHeight: 34 }}
+                        className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold border transition-colors flex items-center justify-between gap-2 ${
+                          isPrioritiesActive
+                            ? 'bg-[#7052B8] text-white border-[#7052B8] shadow-sm'
+                            : 'bg-[#FBF9FF] text-[#2B2740] border-[#E6DFF3] hover:bg-[#F3EEFF] hover:border-[#CBB9F7]'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <ListChecks
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isPrioritiesActive ? 'text-white' : 'text-[#7052B8]'
+                            }`}
+                          />
+                          <span>Choose Metrics</span>
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold shrink-0 ${
+                            isPrioritiesActive
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[#F0EAFF] text-[#5F43A3]'
+                          }`}
+                        >
+                          {selectedReadyCount}/{orderedPriorityItems.length}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextIsChecklist = !isChecklistActive;
+                          setRightPanelMode(
+                            nextIsChecklist
+                              ? 'checklist'
+                              : result.iterations.length === 1
+                                ? 'priorities'
+                                : 'inspector'
+                          );
+                          setActiveTab(nextIsChecklist ? 'checklist' : 'canvas');
+                          setRightOpen(true);
+                          if (nextIsChecklist) onOpenChecklistTab?.();
+                        }}
+                        style={{ minHeight: 34 }}
+                        className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold border transition-colors flex items-center justify-between gap-2 ${
+                          isChecklistActive
+                            ? 'bg-[#7052B8] text-white border-[#7052B8] shadow-sm'
+                            : 'bg-[#FBF9FF] text-[#2B2740] border-[#E6DFF3] hover:bg-[#F3EEFF] hover:border-[#CBB9F7]'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <ClipboardCheck
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isChecklistActive ? 'text-white' : 'text-[#7052B8]'
+                            }`}
+                          />
+                          <span>{isChecklistActive ? 'Close Checklist' : 'Checklist'}</span>
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold shrink-0 ${
+                            isChecklistActive
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[#F0EAFF] text-[#5F43A3]'
+                          }`}
+                        >
+                          {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics}
+                        </span>
+                      </button>
+                    </>
+                  );
+                })()}
               </div>
             </aside>
 
@@ -1168,17 +1202,17 @@ export function FigmaReviewCanvas({
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
-              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 rounded-full bg-[#2c2c2c]/95 backdrop-blur border border-[#10a37f]/40 shadow-2xl text-[11px] text-[#ececec]"
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 rounded-full bg-white/95 backdrop-blur border border-[#7052B8]/40 shadow-2xl text-[11px] text-[#2B2740]"
             >
-              <Loader2 className="w-3.5 h-3.5 text-[#10a37f] animate-spin shrink-0" />
+              <Loader2 className="w-3.5 h-3.5 text-[#7052B8] animate-spin shrink-0" />
               <span className="font-medium whitespace-nowrap">{optimizeStage.label}</span>
-              <div className="w-20 h-1.5 rounded-full bg-[#1e1e1e] overflow-hidden shrink-0">
+              <div className="w-20 h-1.5 rounded-full bg-[#F3F0F8] overflow-hidden shrink-0">
                 <div
-                  className="h-full bg-[#10a37f] transition-all duration-700 ease-out"
+                  className="h-full bg-[#7052B8] transition-all duration-700 ease-out"
                   style={{ width: `${optimizeStage.pct}%` }}
                 />
               </div>
-              <span className="font-mono text-[10px] text-[#9b9b9b] shrink-0">
+              <span className="font-mono text-[10px] text-[#5E5A78] shrink-0">
                 {optimizeElapsedSec}s
               </span>
             </div>
@@ -1189,13 +1223,13 @@ export function FigmaReviewCanvas({
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
-              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[#2c2c2c]/95 backdrop-blur border border-white/[0.12] shadow-xl text-[11px] text-[#d4d4d4]"
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-xl text-[11px] text-[#2B2740]"
             >
               <span>Drag outside frame to pan &middot; Ctrl+Scroll to zoom &middot; Drag edge to resize</span>
               <button
                 type="button"
                 onClick={dismissOnboardingTip}
-                className="px-2 py-0.5 rounded-full bg-[#3f3f3f] hover:bg-[#4a4a4a] text-[10px] font-medium text-white"
+                className="px-2 py-0.5 rounded-full bg-[#5B5470] hover:bg-[#E6DCFF] text-[10px] font-medium text-white"
               >
                 Got it
               </button>
@@ -1207,7 +1241,7 @@ export function FigmaReviewCanvas({
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => setRightOpen(true)}
-            className={`absolute top-3 right-3 z-20 p-2 rounded-lg bg-[#2c2c2c]/95 border border-white/[0.1] shadow-lg text-[#ececec] hover:bg-[#383838] transition-all duration-200 ${
+            className={`absolute top-3 right-3 z-20 p-2 rounded-lg bg-white/95 border border-[#CFC4EC] shadow-lg text-[#2B2740] hover:bg-[#F0EAFF] transition-all duration-200 ${
               rightOpen ? 'opacity-0 pointer-events-none scale-95' : 'opacity-100 scale-100'
             }`}
             title="Show Inspector"
@@ -1225,14 +1259,14 @@ export function FigmaReviewCanvas({
                     ? '310px'
                     : '280px',
             }}
-            className={`absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-[#2c2c2c]/95 backdrop-blur border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
               rightOpen
                 ? 'translate-x-0 opacity-100'
                 : 'translate-x-full opacity-0 pointer-events-none'
             }`}
           >
-              <div className="px-3 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-white">
+              <div className="px-3 py-2 border-b border-[#E6DFF3] flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#2B2740]">
                   {rightPanelMode === 'checklist'
                     ? `Checklist (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`
                     : rightPanelMode === 'priorities'
@@ -1242,7 +1276,7 @@ export function FigmaReviewCanvas({
                 <button
                   type="button"
                   onClick={() => setRightOpen(false)}
-                  className="p-1 rounded hover:bg-[#383838] text-[#9b9b9b]"
+                  className="p-1 rounded hover:bg-[#F0EAFF] text-[#5E5A78]"
                   title="Collapse panel"
                 >
                   <PanelRightClose className="w-3.5 h-3.5" />
@@ -1250,23 +1284,25 @@ export function FigmaReviewCanvas({
               </div>
               {rightPanelMode === 'priorities' ? (
                 <div className="flex flex-col flex-1 min-h-0 text-xs select-text">
-                  <div className="p-3 border-b border-white/[0.08] space-y-2.5 bg-[#262626]/60">
+                  <div className="p-3 border-b border-[#E6DFF3] space-y-2.5 bg-[#F8F5FF]">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-[11px] text-[#9b9b9b] flex items-center gap-1.5">
+                      <label className="text-[11px] text-[#5E5A78] flex items-center gap-1.5">
                         <span>Max rounds</span>
-                        <select
+                        <input
+                          type="number"
+                          min={1}
                           value={maxIterations}
-                          onChange={(e) => onMaxIterationsChange(Number(e.target.value))}
+                          onChange={(e) => {
+                            const val = Number.parseInt(e.target.value, 10);
+                            if (Number.isFinite(val) && val >= 1) {
+                              onMaxIterationsChange(val);
+                            }
+                          }}
                           disabled={isOptimizing}
-                          className="h-6 px-2 rounded bg-[#1e1e1e] border border-white/[0.1] text-[#ececec] text-[11px]"
-                        >
-                          <option value={1}>1</option>
-                          <option value={2}>2</option>
-                          <option value={3}>3</option>
-                          <option value={5}>5</option>
-                        </select>
+                          className="h-6 w-14 px-2 rounded bg-[#F3F0F8] border border-[#CFC4EC] text-[#2B2740] text-[11px] font-mono"
+                        />
                       </label>
-                      <span className="text-[10px] font-mono text-[#9b9b9b]">
+                      <span className="text-[10px] font-mono text-[#5E5A78]">
                         {selectedReadyCount} selected
                       </span>
                     </div>
@@ -1274,7 +1310,7 @@ export function FigmaReviewCanvas({
                       <div className="space-y-1">
                         <label
                           htmlFor="studio-custom-prompt"
-                          className="block text-[10px] font-medium text-[#9b9b9b]"
+                          className="block text-[10px] font-medium text-[#5E5A78]"
                         >
                           Custom Prompt (optional)
                         </label>
@@ -1285,12 +1321,12 @@ export function FigmaReviewCanvas({
                           onChange={(e) => onCustomPromptChange(e.target.value)}
                           disabled={isOptimizing}
                           placeholder="e.g., Keep brand blue #006ce4, preserve card grid..."
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#1e1e1e] border border-white/[0.1] focus:border-[#10a37f] focus:outline-none text-[11px] text-[#ececec] placeholder:text-[#6b7280] resize-y disabled:opacity-50"
+                          className="w-full px-2.5 py-1.5 rounded-md bg-[#F3F0F8] border border-[#CFC4EC] focus:border-[#7052B8] focus:outline-none text-[11px] text-[#2B2740] placeholder:text-[#5E5A78] resize-y disabled:opacity-50"
                         />
                       </div>
                     )}
                     <div ref={optimizeMenuRef} className="relative">
-                      <div className="flex w-full h-8 rounded-lg overflow-hidden bg-[#10a37f]">
+                      <div className="flex w-full h-8 rounded-lg overflow-hidden bg-[#7052B8]">
                         <button
                           type="button"
                           onClick={() => {
@@ -1298,7 +1334,7 @@ export function FigmaReviewCanvas({
                             onRunOptimization();
                           }}
                           disabled={isOptimizing || selectedReadyCount === 0}
-                          className="flex-1 px-3 hover:bg-[#0d8c6d] disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-[11px] flex items-center justify-center gap-1.5 transition-colors"
+                          className="flex-1 px-3 hover:bg-[#5F43A3] disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-[11px] flex items-center justify-center gap-1.5 transition-colors"
                         >
                           {isOptimizing ? (
                             <>
@@ -1320,7 +1356,7 @@ export function FigmaReviewCanvas({
                             aria-haspopup="menu"
                             aria-expanded={optimizeMenuOpen}
                             title="More optimization modes"
-                            className="w-8 border-l border-black/20 hover:bg-[#0d8c6d] disabled:opacity-50 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors shrink-0"
+                            className="w-8 border-l border-black/20 hover:bg-[#5F43A3] disabled:opacity-50 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors shrink-0"
                           >
                             <ChevronDown
                               className={`w-3.5 h-3.5 transition-transform duration-150 ${
@@ -1333,7 +1369,7 @@ export function FigmaReviewCanvas({
                       {optimizeMenuOpen && onRunRedesign && (
                         <div
                           role="menu"
-                          className="absolute right-0 left-0 mt-1.5 z-40 rounded-lg bg-[#242424] border border-white/[0.12] shadow-2xl p-1 space-y-0.5"
+                          className="absolute right-0 left-0 mt-1.5 z-40 rounded-lg bg-white border border-[#CFC4EC] shadow-2xl p-1 space-y-0.5"
                         >
                           <button
                             type="button"
@@ -1343,12 +1379,12 @@ export function FigmaReviewCanvas({
                               setOptimizeMenuOpen(false);
                               onRunOptimization();
                             }}
-                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#323232] disabled:opacity-40 transition-colors"
+                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#F0EAFF] disabled:opacity-40 transition-colors"
                           >
-                            <div className="text-[11px] font-medium text-white">
+                            <div className="text-[11px] font-medium text-[#2B2740]">
                               Run Optimization ({selectedReadyCount})
                             </div>
-                            <div className="text-[10px] text-[#9b9b9b]">
+                            <div className="text-[10px] text-[#5E5A78]">
                               Safe CSS &amp; attribute patch (keeps layout)
                             </div>
                           </button>
@@ -1360,12 +1396,12 @@ export function FigmaReviewCanvas({
                               setOptimizeMenuOpen(false);
                               onRunRedesign();
                             }}
-                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#323232] disabled:opacity-40 transition-colors"
+                            className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#F0EAFF] disabled:opacity-40 transition-colors"
                           >
-                            <div className="text-[11px] font-medium text-[#ececec]">
+                            <div className="text-[11px] font-medium text-[#2B2740]">
                               Full Redesign (AI HTML)
                             </div>
-                            <div className="text-[10px] text-[#9b9b9b]">
+                            <div className="text-[10px] text-[#5E5A78]">
                               Rewrites full HTML/CSS (may alter layout)
                             </div>
                           </button>
@@ -1373,14 +1409,14 @@ export function FigmaReviewCanvas({
                       )}
                     </div>
                     {selectedReviewCount > 0 && (
-                      <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 leading-snug">
+                      <div className="p-2 rounded-lg bg-[#D1E6FF]/60 border border-[#9EC5FA] text-[10px] text-[#1E4675] leading-snug">
                         {selectedReviewCount} review item(s) require confirmation before fixing.
                       </div>
                     )}
                   </div>
                   <div className="p-2.5 space-y-1.5 overflow-y-auto flex-1">
                     {orderedPriorityItems.length === 0 ? (
-                      <div className="p-4 rounded-lg bg-[#212121] border border-white/[0.06] text-center text-[#9b9b9b] text-[11px]">
+                      <div className="p-4 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3] text-center text-[#5E5A78] text-[11px]">
                         All metrics passed on baseline.
                       </div>
                     ) : (
@@ -1491,15 +1527,15 @@ export function FigmaReviewCanvas({
                             }
                             className={`p-2 rounded-lg border touch-none select-none ${
                               isDragging
-                                ? 'bg-[#2a2a2a] border-[#10a37f] shadow-xl cursor-grabbing'
+                                ? 'bg-[#F3F0F8] border-[#7052B8] shadow-xl cursor-grabbing'
                                 : `transition-all duration-150 ease-out ${
                                     isOptimizing ? '' : 'cursor-grab'
                                   } ${
                                     isHighlighted
-                                      ? 'bg-[#383838] border-[#0d99ff]'
+                                      ? 'bg-[#F0EAFF] border-[#7052B8]'
                                       : isSelected
-                                        ? 'bg-[#212121] border-white/[0.12]'
-                                        : 'bg-[#1c1c1c] border-white/[0.06] opacity-75'
+                                        ? 'bg-[#FBF9FF] border-[#CFC4EC]'
+                                        : 'bg-[#FBF9FF] border-[#E6DFF3] opacity-75'
                                   }`
                             }`}
                           >
@@ -1510,7 +1546,7 @@ export function FigmaReviewCanvas({
                                 disabled={!canSelect || isOptimizing}
                                 onPointerDown={(e) => e.stopPropagation()}
                                 onChange={() => onToggleMetric(item.id)}
-                                className="mt-0.5 rounded border-white/20 bg-[#1e1e1e] accent-[#10a37f] cursor-pointer disabled:opacity-40"
+                                className="mt-0.5 rounded border-[#CBB9F7] bg-[#F3F0F8] accent-[#7052B8] cursor-pointer disabled:opacity-40"
                                 title={
                                   canSelect
                                     ? 'Include in auto-fix'
@@ -1527,35 +1563,35 @@ export function FigmaReviewCanvas({
                                 title="Click to highlight, or drag to reorder"
                               >
                                 <div className="flex items-center justify-between gap-1.5">
-                                  <span className="font-medium text-[11px] text-[#ececec] truncate">
+                                  <span className="font-medium text-[11px] text-[#2B2740] truncate">
                                     #{idx + 1} {item.title}
                                   </span>
                                   <div className="flex items-center gap-1 shrink-0">
                                     <span
                                       className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
                                         isNeedsReview
-                                          ? 'bg-amber-500/15 text-amber-300'
-                                          : 'bg-rose-500/15 text-rose-300'
+                                          ? 'bg-[#D1E6FF] text-[#1E4675]'
+                                          : 'bg-[#FFDECF] text-[#9A3412]'
                                       }`}
                                     >
                                       {isNeedsReview ? 'Review' : 'Fail'}
                                     </span>
-                                    <span className="text-[10px] font-mono text-[#9b9b9b]">
+                                    <span className="text-[10px] font-mono text-[#5E5A78]">
                                       {item.priority}
                                     </span>
                                   </div>
                                 </div>
-                                <div className="text-[10px] text-[#9b9b9b] mt-0.5 line-clamp-2">
+                                <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
                                   {item.measuredSummary}
                                 </div>
                               </button>
                               <span
-                                className={`mt-0.5 text-[#6b7280] shrink-0 ${
+                                className={`mt-0.5 text-[#5E5A78] shrink-0 ${
                                   isOptimizing
                                     ? 'opacity-30'
                                     : isDragging
-                                      ? 'text-[#10a37f]'
-                                      : 'hover:text-[#d4d4d4]'
+                                      ? 'text-[#7052B8]'
+                                      : 'hover:text-[#2B2740]'
                                 }`}
                                 title="Drag anywhere on card to reorder priority"
                               >
@@ -1565,13 +1601,13 @@ export function FigmaReviewCanvas({
                             {isNeedsReview && (
                               <div className="mt-1.5 pl-5 flex items-center justify-between gap-2">
                                 {isReviewed ? (
-                                  <span className="text-[10px] text-[#10a37f]">Confirmed for fix</span>
+                                  <span className="text-[10px] text-[#7052B8]">Confirmed for fix</span>
                                 ) : (
                                   <button
                                     type="button"
                                     data-no-drag="true"
                                     onClick={() => onConfirmNeedsReview(item.id)}
-                                    className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[10px] font-medium"
+                                    className="px-2 py-0.5 rounded bg-[#D1E6FF] hover:bg-[#B8D7FF] border border-[#9EC5FA] text-[#1E4675] text-[10px] font-medium"
                                   >
                                     Confirm for fix
                                   </button>
@@ -1587,26 +1623,26 @@ export function FigmaReviewCanvas({
               ) : isChecklistDrawerOpen ? (
                 <div className="p-3.5 space-y-4 overflow-y-auto flex-1 text-xs select-text">
                   <div className="grid grid-cols-3 gap-2">
-                    <div className="p-2.5 rounded-lg bg-[#212121] border border-white/[0.06]">
-                      <div className="text-[10px] text-[#9b9b9b]">Passed</div>
-                      <div className="text-lg font-semibold text-[#10a37f]">
+                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
+                      <div className="text-[10px] text-[#5E5A78]">Passed</div>
+                      <div className="text-lg font-semibold text-[#7052B8]">
                         {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics}
                       </div>
-                      <div className="text-[10px] text-[#9b9b9b]">{activeSnapshot.summary.passRate}%</div>
+                      <div className="text-[10px] text-[#5E5A78]">{activeSnapshot.summary.passRate}%</div>
                     </div>
-                    <div className="p-2.5 rounded-lg bg-[#212121] border border-white/[0.06]">
-                      <div className="text-[10px] text-[#9b9b9b]">Needs Fix</div>
-                      <div className="text-lg font-semibold text-rose-400">
+                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
+                      <div className="text-[10px] text-[#5E5A78]">Needs Fix</div>
+                      <div className="text-lg font-semibold text-[#B42318]">
                         {activeSnapshot.summary.totalFailed}
                       </div>
-                      <div className="text-[10px] text-[#9b9b9b]">Click to highlight</div>
+                      <div className="text-[10px] text-[#5E5A78]">Click to highlight</div>
                     </div>
-                    <div className="p-2.5 rounded-lg bg-[#212121] border border-white/[0.06]">
-                      <div className="text-[10px] text-[#9b9b9b]">Needs Review</div>
-                      <div className="text-lg font-semibold text-amber-400">
+                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
+                      <div className="text-[10px] text-[#5E5A78]">Needs Review</div>
+                      <div className="text-lg font-semibold text-[#1E4675]">
                         {activeSnapshot.summary.totalNeedsReview}
                       </div>
-                      <div className="text-[10px] text-[#9b9b9b]">Manual check</div>
+                      <div className="text-[10px] text-[#5E5A78]">Manual check</div>
                     </div>
                   </div>
 
@@ -1616,21 +1652,21 @@ export function FigmaReviewCanvas({
                       const pillars = activeSnapshot.summary.pillars.filter((p) => p.group === group);
                       return (
                         <div key={group} className="space-y-2.5">
-                          <h3 className="text-xs font-semibold text-white px-0.5">
+                          <h3 className="text-xs font-semibold text-[#2B2740] px-0.5">
                             {group === 'ux' ? 'UX' : 'UI'} ({groupSummary.passed}/{groupSummary.total})
                           </h3>
                           {pillars.map((pillar: ChecklistPillarSummary) => {
                             const pct = pillar.total > 0 ? Math.round((pillar.passed / pillar.total) * 100) : 0;
                             return (
-                              <div key={pillar.id} className="rounded-lg bg-[#212121] border border-white/[0.06] p-2.5 space-y-2">
+                              <div key={pillar.id} className="rounded-lg bg-[#FBF9FF] border border-[#E6DFF3] p-2.5 space-y-2">
                                 <div className="flex items-center justify-between">
-                                  <span className="font-medium text-white text-[11px]">{pillar.label}</span>
-                                  <span className="text-[10px] font-mono text-[#10a37f]">
+                                  <span className="font-medium text-[#2B2740] text-[11px]">{pillar.label}</span>
+                                  <span className="text-[10px] font-mono text-[#7052B8]">
                                     {pillar.passed}/{pillar.total}
                                   </span>
                                 </div>
-                                <div className="h-1 w-full rounded-full bg-[#383838] overflow-hidden">
-                                  <div className="h-full bg-[#10a37f]" style={{ width: `${pct}%` }} />
+                                <div className="h-1 w-full rounded-full bg-[#F0EAFF] overflow-hidden">
+                                  <div className="h-full bg-[#7052B8]" style={{ width: `${pct}%` }} />
                                 </div>
                                 <div className="space-y-1">
                                   {pillar.items.map((item) => {
@@ -1647,21 +1683,21 @@ export function FigmaReviewCanvas({
                                         }}
                                         className={`w-full text-left flex items-start gap-2 p-1.5 rounded border text-[11px] transition-colors ${
                                           isHighlighted
-                                            ? 'bg-[#383838] border-[#0d99ff]'
+                                            ? 'bg-[#F0EAFF] border-[#7052B8]'
                                             : item.status === 'notApplicable'
-                                              ? 'bg-[#1a1a1a] border-transparent opacity-55 cursor-default'
-                                              : 'bg-[#1a1a1a] border-white/[0.04] hover:bg-[#2a2a2a]'
+                                              ? 'bg-[#F0EAFF] border-transparent opacity-55 cursor-default'
+                                              : 'bg-[#F0EAFF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
                                         }`}
                                       >
                                         <ChecklistStatusIcon status={item.status} />
                                         <div className="min-w-0 flex-1">
                                           <div className="flex items-center justify-between gap-1">
-                                            <span className="font-medium text-[#ececec] truncate">{item.title}</span>
-                                            <span className="text-[9px] font-mono text-[#9b9b9b] shrink-0">
+                                            <span className="font-medium text-[#2B2740] truncate">{item.title}</span>
+                                            <span className="text-[9px] font-mono text-[#5E5A78] shrink-0">
                                               {item.status === 'notApplicable' ? 'N/A' : item.priority}
                                             </span>
                                           </div>
-                                          <div className="text-[10px] text-[#9b9b9b] line-clamp-2">
+                                          <div className="text-[10px] text-[#5E5A78] line-clamp-2">
                                             {item.measuredSummary}
                                           </div>
                                         </div>
@@ -1680,10 +1716,10 @@ export function FigmaReviewCanvas({
               ) : (
               <div className="p-3 space-y-3 overflow-y-auto flex-1 text-xs">
                 {/* Decision-First Summary */}
-                <div className="p-2.5 rounded-lg bg-[#212121] border border-white/[0.08] space-y-2">
+                <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3] space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-white">{activeSnapshot.label}</span>
-                    <span className="font-mono text-[#10a37f]">
+                    <span className="font-semibold text-[#2B2740]">{activeSnapshot.label}</span>
+                    <span className="font-mono text-[#7052B8]">
                       {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics} passed
                     </span>
                   </div>
@@ -1691,8 +1727,8 @@ export function FigmaReviewCanvas({
                   {/* Clickable resolved checks styled consistently with Needs Fix / Needs Review */}
                   {activeSnapshot.resolvedIds.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-[#10a37f] flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#10a37f]" />
+                      <div className="text-[11px] font-medium text-[#7052B8] flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#7052B8]" />
                         Fixed ({activeSnapshot.resolvedIds.length})
                       </div>
                       <div className="space-y-1">
@@ -1712,20 +1748,20 @@ export function FigmaReviewCanvas({
                               }}
                               className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${
                                 isHighlighted
-                                  ? 'bg-[#383838] border-[#10a37f]'
-                                  : 'bg-[#171717]/80 border-white/[0.06] hover:bg-[#2a2a2a]'
+                                  ? 'bg-[#F0EAFF] border-[#7052B8]'
+                                  : 'bg-white/80 border-[#E6DFF3] hover:bg-[#F3F0F8]'
                               }`}
                             >
                               <div className="flex items-center justify-between gap-1.5">
-                                <span className="font-medium text-[#ececec] truncate">{cleanTitle}</span>
+                                <span className="font-medium text-[#2B2740] truncate">{cleanTitle}</span>
                                 {item?.priority && (
-                                  <span className="text-[10px] font-mono text-[#9b9b9b] shrink-0">
+                                  <span className="text-[10px] font-mono text-[#5E5A78] shrink-0">
                                     {item.priority}
                                   </span>
                                 )}
                               </div>
                               {item?.measuredSummary && (
-                                <div className="text-[10px] text-[#9b9b9b] mt-0.5 line-clamp-2">
+                                <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
                                   {item.measuredSummary}
                                 </div>
                               )}
@@ -1747,15 +1783,15 @@ export function FigmaReviewCanvas({
                       <div
                         className={`p-2 rounded border text-[11px] space-y-1 ${
                           vr.verdict === 'approve'
-                            ? 'bg-[#10a37f]/10 border-[#10a37f]/30 text-[#d4d4d4]'
+                            ? 'bg-[#E6DCFF]/60 border-[#7052B8]/30 text-[#2B2740]'
                             : vr.verdict === 'warn'
-                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                              ? 'bg-[#D1E6FF]/60 border-[#9EC5FA] text-[#1E4675]'
                               : vr.verdict === 'reject'
-                                ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-                                : 'bg-[#2a2a2a] border-white/[0.1] text-[#d4d4d4]'
+                                ? 'bg-[#FFDECF]/60 border-rose-500/30 text-[#7D2E1D]'
+                                : 'bg-[#F3F0F8] border-[#CFC4EC] text-[#2B2740]'
                         }`}
                       >
-                        <div className="font-medium text-white">
+                        <div className="font-medium text-[#2B2740]">
                           {vr.verdict === 'approve'
                             ? 'Visual review passed'
                             : vr.verdict === 'warn'
@@ -1768,10 +1804,10 @@ export function FigmaReviewCanvas({
                           {shortTakeaway}
                         </div>
                         <details className="pt-0.5">
-                          <summary className="cursor-pointer text-[10px] text-[#9b9b9b] hover:text-white">
+                          <summary className="cursor-pointer text-[10px] text-[#5E5A78] hover:text-[#2B2740]">
                             Review details
                           </summary>
-                          <div className="mt-1.5 space-y-1 text-[10px] text-[#b4b4b4] border-t border-white/[0.08] pt-1.5 select-text">
+                          <div className="mt-1.5 space-y-1 text-[10px] text-[#5E5A78] border-t border-[#E6DFF3] pt-1.5 select-text">
                             <div className="font-mono">
                               {vr.visualScore !== undefined
                                 ? `Visual ${vr.visualScore}/5 · ${vr.semanticPass ? 'Semantic OK' : 'Semantic Issue'}`
@@ -1782,7 +1818,7 @@ export function FigmaReviewCanvas({
                             </div>
                             <p className="leading-relaxed">{vr.critique}</p>
                             {activeSnapshot.notes && (
-                              <p className="leading-relaxed text-[#9b9b9b]">Patch note: {activeSnapshot.notes}</p>
+                              <p className="leading-relaxed text-[#5E5A78]">Patch note: {activeSnapshot.notes}</p>
                             )}
                           </div>
                         </details>
@@ -1791,7 +1827,7 @@ export function FigmaReviewCanvas({
                   })()}
 
                   {savedApprovalInfo && (
-                    <div className="text-[11px] text-[#10a37f] pt-0.5">
+                    <div className="text-[11px] text-[#7052B8] pt-0.5">
                       Saved: {savedApprovalInfo.label} ({savedApprovalInfo.score})
                     </div>
                   )}
@@ -1799,13 +1835,13 @@ export function FigmaReviewCanvas({
 
                 {/* Split Remaining Issues: Must Fix (Fail) vs Needs Review */}
                 {remainingIssues.length === 0 ? (
-                  <div className="text-[11px] text-[#10a37f]">All applicable metrics passed!</div>
+                  <div className="text-[11px] text-[#7052B8]">All applicable metrics passed!</div>
                 ) : (
                   <div className="space-y-3">
                     {failIssues.length > 0 && (
                       <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-rose-300 flex items-center gap-1">
-                          <XCircle className="w-3.5 h-3.5 text-rose-400" />
+                        <div className="text-[11px] font-medium text-[#9A3412] flex items-center gap-1">
+                          <XCircle className="w-3.5 h-3.5 text-[#B42318]" />
                           Needs Fix ({failIssues.length})
                         </div>
                         <div className="space-y-1">
@@ -1817,17 +1853,17 @@ export function FigmaReviewCanvas({
                                 type="button"
                                 onClick={() => setHighlightedMetricId((prev) => (prev === item.id ? null : item.id))}
                                 className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${isActive
-                                  ? 'bg-[#383838] border-[#0d99ff]'
-                                  : 'bg-[#212121] border-white/[0.06] hover:bg-[#2a2a2a]'
+                                  ? 'bg-[#F0EAFF] border-[#7052B8]'
+                                  : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
                                   }`}
                               >
                                 <div className="flex items-center justify-between gap-1.5">
-                                  <span className="font-medium text-[#ececec] truncate">{item.title}</span>
-                                  <span className="text-[10px] font-mono text-[#9b9b9b] shrink-0">
+                                  <span className="font-medium text-[#2B2740] truncate">{item.title}</span>
+                                  <span className="text-[10px] font-mono text-[#5E5A78] shrink-0">
                                     {item.priority}
                                   </span>
                                 </div>
-                                <div className="text-[10px] text-[#9b9b9b] mt-0.5 line-clamp-2">
+                                <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
                                   {item.measuredSummary}
                                 </div>
                               </button>
@@ -1839,8 +1875,8 @@ export function FigmaReviewCanvas({
 
                     {reviewIssues.length > 0 && (
                       <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-amber-300 flex items-center gap-1">
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                        <div className="text-[11px] font-medium text-[#1E4675] flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#1E4675]" />
                           Needs Review ({reviewIssues.length})
                         </div>
                         <div className="space-y-1">
@@ -1852,17 +1888,17 @@ export function FigmaReviewCanvas({
                                 type="button"
                                 onClick={() => setHighlightedMetricId((prev) => (prev === item.id ? null : item.id))}
                                 className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${isActive
-                                  ? 'bg-[#383838] border-[#0d99ff]'
-                                  : 'bg-[#212121] border-white/[0.06] hover:bg-[#2a2a2a]'
+                                  ? 'bg-[#F0EAFF] border-[#7052B8]'
+                                  : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
                                   }`}
                               >
                                 <div className="flex items-center justify-between gap-1.5">
-                                  <span className="font-medium text-[#ececec] truncate">{item.title}</span>
-                                  <span className="text-[10px] font-mono text-[#9b9b9b] shrink-0">
+                                  <span className="font-medium text-[#2B2740] truncate">{item.title}</span>
+                                  <span className="text-[10px] font-mono text-[#5E5A78] shrink-0">
                                     {item.priority}
                                   </span>
                                 </div>
-                                <div className="text-[10px] text-[#9b9b9b] mt-0.5 line-clamp-2">
+                                <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
                                   {item.measuredSummary}
                                 </div>
                               </button>
@@ -1876,14 +1912,14 @@ export function FigmaReviewCanvas({
 
                 {/* Selected Highlight Details */}
                 {highlightedItem && (
-                  <div className="p-2.5 rounded-lg bg-[#212121] border border-[#0d99ff]/40 space-y-1">
-                    <div className="font-medium text-white flex items-center gap-1">
-                      <Maximize2 className="w-3 h-3 text-[#0d99ff]" />
+                  <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#7052B8]/40 space-y-1">
+                    <div className="font-medium text-[#2B2740] flex items-center gap-1">
+                      <Maximize2 className="w-3 h-3 text-[#7052B8]" />
                       {highlightedItem.title}
                     </div>
-                    <div className="text-[11px] text-[#d4d4d4]">{highlightedItem.recommendation}</div>
+                    <div className="text-[11px] text-[#2B2740]">{highlightedItem.recommendation}</div>
                     {highlightedItem.samples.length > 0 && (
-                      <div className="text-[10px] font-mono text-[#9b9b9b] whitespace-pre-wrap select-text">
+                      <div className="text-[10px] font-mono text-[#5E5A78] whitespace-pre-wrap select-text">
                         {highlightedItem.samples.join('\n')}
                       </div>
                     )}
@@ -1892,11 +1928,11 @@ export function FigmaReviewCanvas({
 
                 {/* Technical JSON Patch collapsed by default */}
                 {activeSnapshot.appliedPatch && (
-                  <details className="pt-1 border-t border-white/[0.08]">
-                    <summary className="cursor-pointer text-[11px] text-[#9b9b9b] hover:text-white">
+                  <details className="pt-1 border-t border-[#E6DFF3]">
+                    <summary className="cursor-pointer text-[11px] text-[#5E5A78] hover:text-[#2B2740]">
                       View Technical Patch (JSON)
                     </summary>
-                    <pre className="mt-2 p-2 rounded-lg bg-[#1e1e1e] border border-white/[0.08] text-[10px] font-mono text-[#d4d4d4] overflow-x-auto max-h-[220px] whitespace-pre-wrap select-text">
+                    <pre className="mt-2 p-2 rounded-lg bg-[#F3F0F8] border border-[#E6DFF3] text-[10px] font-mono text-[#2B2740] overflow-x-auto max-h-[220px] whitespace-pre-wrap select-text">
                       {JSON.stringify(activeSnapshot.appliedPatch, null, 2)}
                     </pre>
                   </details>
@@ -1908,14 +1944,14 @@ export function FigmaReviewCanvas({
 
         {/* Error Toast in Studio */}
         {error && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-rose-950/95 border border-rose-500/50 shadow-2xl text-xs text-rose-100 max-w-[90vw]">
-            <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-[#FFDECF] border border-rose-500/50 shadow-2xl text-xs text-[#7D2E1D] max-w-[90vw]">
+            <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />
             <span className="truncate">{error}</span>
             {onClearError && (
               <button
                 type="button"
                 onClick={onClearError}
-                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-rose-300 hover:text-white hover:bg-white/10 shrink-0"
+                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#9A3412] hover:text-[#2B2740] hover:bg-[#F0EAFF] shrink-0"
                 aria-label="Dismiss error"
               >
                 <X className="w-3 h-3" />
@@ -1926,22 +1962,22 @@ export function FigmaReviewCanvas({
 
         {/* Post-Approve Action Toast */}
         {showApproveBanner && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-full bg-[#1f1f1f] border border-[#10a37f]/50 shadow-2xl text-xs text-[#ececec]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-white">
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#10a37f]" />
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-full bg-white border border-[#7052B8]/40 shadow-2xl text-xs text-[#2B2740]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#2B2740]">
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#7052B8]" />
               Approved {activeSnapshot.label} ({activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics})
             </span>
             {typeof batchApprovedCount === 'number' && typeof batchTotalCount === 'number' && batchTotalCount > 1 && (
-              <span className="text-[11px] text-[#9b9b9b]">
+              <span className="text-[11px] text-[#5E5A78]">
                 &middot; {batchApprovedCount}/{batchTotalCount} pages
               </span>
             )}
-            <div className="h-3.5 w-px bg-white/10 mx-0.5" />
+            <div className="h-3.5 w-px bg-[#E6DFF3] mx-0.5" />
             {onDownloadHtml && (
               <button
                 type="button"
                 onClick={onDownloadHtml}
-                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#323232] hover:bg-[#404040] text-[11px] font-medium text-[#ececec] transition-colors"
+                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[11px] font-medium text-[#2B2740] transition-colors"
               >
                 <Download className="w-3 h-3" />
                 Download HTML
@@ -1951,7 +1987,7 @@ export function FigmaReviewCanvas({
               <button
                 type="button"
                 onClick={onNextBatchPage}
-                className="inline-flex items-center gap-1 h-6 px-3 rounded-full bg-[#10a37f] hover:bg-[#0d8c6d] text-[11px] font-medium text-white transition-colors"
+                className="inline-flex items-center gap-1 h-6 px-3 rounded-full bg-[#7052B8] hover:bg-[#5F43A3] text-[11px] font-medium text-white transition-colors"
               >
                 Next: {nextBatchPage.page}
                 <ArrowRight className="w-3 h-3" />
@@ -1961,7 +1997,7 @@ export function FigmaReviewCanvas({
               <button
                 type="button"
                 onClick={onBackToInput}
-                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#323232] hover:bg-[#404040] text-[11px] font-medium text-[#ececec] transition-colors"
+                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[11px] font-medium text-[#2B2740] transition-colors"
               >
                 Batch Overview
               </button>
@@ -1969,7 +2005,7 @@ export function FigmaReviewCanvas({
             <button
               type="button"
               onClick={() => setShowApproveBanner(false)}
-              className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#9b9b9b] hover:text-white hover:bg-white/10 transition-colors"
+              className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#5E5A78] hover:text-[#2B2740] hover:bg-[#F0EAFF] transition-colors"
               title="Dismiss"
               aria-label="Dismiss"
             >

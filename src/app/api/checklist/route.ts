@@ -35,7 +35,7 @@ async function writeApprovals(data: Record<string, SavedApproval>): Promise<void
 const ChecklistRequestSchema = z.object({
   html: z.string().trim().min(1, 'HTML source code is required.').max(5_000_000),
   mode: z.enum(['audit', 'iterate']).default('iterate'),
-  maxIterations: z.number().int().min(1).max(5).default(3),
+  maxIterations: z.number().int().min(1).default(3),
   context: z
     .object({
       productGoal: z.string().max(500).optional(),

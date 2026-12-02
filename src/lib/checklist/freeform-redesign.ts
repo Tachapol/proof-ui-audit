@@ -336,9 +336,9 @@ export async function runFreeformAiRedesign(input: {
   summaryText: string;
   provider: 'gemini-vision' | 'openai-vision';
 }> {
-  const maxRounds = Math.min(
-    5,
-    Math.max(1, input.maxIterations ?? (input.enablePolishPass === false ? 1 : 2))
+  const maxRounds = Math.max(
+    1,
+    input.maxIterations ?? (input.enablePolishPass === false ? 1 : 2)
   );
 
   const baselineEval = await runFullChecklistAudit({
