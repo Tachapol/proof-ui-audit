@@ -122,6 +122,22 @@ export interface IterationUsage {
   costUsd?: number;
 }
 
+export interface GoalCheckItem {
+  label: string;
+  met: boolean;
+  note?: string;
+}
+
+export interface GoalAlignmentReview {
+  goalStatus: 'met' | 'partial' | 'missed';
+  goalScore: number;
+  goalChecks?: GoalCheckItem[];
+  goalEvidence: string;
+  missingPoints: string[];
+  provider: 'gemini-vision' | 'openai-vision';
+  model?: string;
+}
+
 export interface VlmReviewSummary {
   verdict: 'approve' | 'warn' | 'reject' | 'unavailable';
   guardPassed: boolean;
@@ -147,6 +163,7 @@ export interface IterationSnapshot {
   notes: string;
   appliedPatch?: ChecklistJsonPatch;
   vlmReview?: VlmReviewSummary;
+  goalReview?: GoalAlignmentReview;
   usage?: IterationUsage;
 }
 

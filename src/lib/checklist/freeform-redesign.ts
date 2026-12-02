@@ -1,6 +1,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
 import { runFullChecklistAudit } from './dom-evaluators';
+import { runVlmGoalJudge, runVlmJudge } from './vlm-judge';
 import type { AuditContextInput, ChecklistSummary, IterationSnapshot } from './types';
 
 export interface FocusMetricHint {
@@ -83,10 +84,12 @@ function buildFreeformPrompt(
 function buildPolishPrompt(
   html: string,
   remainingFails: FocusMetricHint[],
-  context?: AuditContextInput
+  context?: AuditContextInput,
+  goalMissingPoints: string[] = []
 ): string {
   const contextLines = [
     context?.productGoal ? `- Product Goal: ${context.productGoal}` : '',
+    context?.customPrompt ? `- Optimization Goal: ${context.customPrompt}` : '',
     context?.theme ? `- Brand / Theme Colors: ${context.theme}` : '',
   ].filter(Boolean);
 
@@ -96,12 +99,14 @@ function buildPolishPrompt(
   );
 
   return [
-    'You are doing a 1-pass targeted accessibility & UX polish on an already redesigned HTML page.',
-    'Keep the existing visual design, layout, spacing, and all content from the HTML below intact, and fix ONLY the remaining failing metrics listed below.',
+    'You are doing a 1-pass targeted polish on an already redesigned HTML page.',
+    'Keep the existing visual design, layout, spacing, and all content from the HTML below intact, and address ONLY the remaining issues and missing goal points listed below.',
     '',
     contextLines.length ? 'PRODUCT CONTEXT:\n' + contextLines.join('\n') : '',
-    'REMAINING FAILING METRICS TO FIX:',
-    failLines.join('\n'),
+    failLines.length ? 'REMAINING FAILING METRICS TO FIX:\n' + failLines.join('\n') : '',
+    goalMissingPoints.length
+      ? 'MISSING GOAL REQUIREMENTS TO ADDRESS:\n' + goalMissingPoints.map((g, i) => `${i + 1}. ${g}`).join('\n')
+      : '',
     '',
     'Return ONLY valid JSON with these exact keys:',
     '{',
@@ -398,11 +403,37 @@ export async function runFreeformAiRedesign(input: {
       critique: 'Desktop layout now overflows at 1280px.',
       provider: aiOut.provider,
     };
+  } else {
+    const [vlmRes, goalRes] = await Promise.all([
+      runVlmJudge({
+        beforeScreenshotBase64: baselineEval.screenshotBase64,
+        afterScreenshotBase64: currentEval.screenshotBase64,
+        viewportEvaluated: '1280x800',
+        appliedPatch: round1Snapshot.appliedPatch || { cssAdditions: [], attributePatches: [] },
+        changeSummary: round1Snapshot.notes || aiOut.parsed.summary,
+        context: input.context,
+      }),
+      runVlmGoalJudge({
+        beforeScreenshotBase64: baselineEval.screenshotBase64,
+        afterScreenshotBase64: currentEval.screenshotBase64,
+        context: input.context,
+      }),
+    ]);
+    if (vlmRes.verdict !== 'unavailable') {
+      round1Snapshot.vlmReview = vlmRes;
+    }
+    round1Snapshot.goalReview = goalRes;
   }
 
+  let pendingGoalGaps =
+    round1Snapshot.goalReview && round1Snapshot.goalReview.goalStatus !== 'met'
+      ? round1Snapshot.goalReview.missingPoints
+      : [];
+
+  const round1Accepted = round1Safe && round1Snapshot.vlmReview?.verdict !== 'reject';
   const generatedIterations: IterationSnapshot[] = [round1Snapshot];
-  let bestSnapshot: IterationSnapshot | null = round1Safe ? round1Snapshot : null;
-  let bestIterationIndex = round1Safe ? 0 : -1;
+  let bestSnapshot: IterationSnapshot | null = round1Accepted ? round1Snapshot : null;
+  let bestIterationIndex = round1Accepted ? 0 : -1;
   await input.onIteration?.({
     baselineSummary: baselineEval.summary,
     snapshot: round1Snapshot,
@@ -411,7 +442,7 @@ export async function runFreeformAiRedesign(input: {
   });
   let currentHtml = aiOut.parsed.html;
   let stopReason: 'all_passed' | 'targets_passed' | 'no_improvement' | 'max_iterations' =
-    round1Safe && currentEval.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations';
+    round1Accepted && currentEval.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations';
 
   for (let round = 2; round <= maxRounds; round++) {
     const remainingFails: FocusMetricHint[] = currentEval.summary.items
@@ -430,12 +461,12 @@ export async function runFreeformAiRedesign(input: {
         samples: item.samples,
       }));
 
-    if (remainingFails.length === 0) {
+    if (remainingFails.length === 0 && pendingGoalGaps.length === 0) {
       stopReason = currentEval.summary.totalFailed === 0 ? 'all_passed' : 'targets_passed';
       break;
     }
 
-    const polishPrompt = buildPolishPrompt(currentHtml, remainingFails, input.context);
+    const polishPrompt = buildPolishPrompt(currentHtml, remainingFails, input.context, pendingGoalGaps);
     const polishOut = await invokeFreeformModel(
       polishPrompt,
       currentEval.screenshotBase64,
@@ -475,6 +506,42 @@ export async function runFreeformAiRedesign(input: {
         critique: 'Desktop layout now overflows at 1280px.',
         provider: polishOut.provider,
       };
+      generatedIterations.push(polishSnapshot);
+      await input.onIteration?.({
+        baselineSummary: baselineEval.summary,
+        snapshot: polishSnapshot,
+        iterationIndex: generatedIterations.length - 1,
+        bestIterationIndex,
+      });
+      stopReason = 'no_improvement';
+      break;
+    }
+
+    const [polishVlmRes, polishGoalRes] = await Promise.all([
+      runVlmJudge({
+        beforeScreenshotBase64: baselineEval.screenshotBase64,
+        afterScreenshotBase64: polishEval.screenshotBase64,
+        viewportEvaluated: '1280x800',
+        appliedPatch: polishSnapshot.appliedPatch || { cssAdditions: [], attributePatches: [] },
+        changeSummary: polishSnapshot.notes || polishOut.parsed.summary,
+        context: input.context,
+      }),
+      runVlmGoalJudge({
+        beforeScreenshotBase64: baselineEval.screenshotBase64,
+        afterScreenshotBase64: polishEval.screenshotBase64,
+        context: input.context,
+      }),
+    ]);
+    if (polishVlmRes.verdict !== 'unavailable') {
+      polishSnapshot.vlmReview = polishVlmRes;
+    }
+    polishSnapshot.goalReview = polishGoalRes;
+    pendingGoalGaps =
+      polishSnapshot.goalReview && polishSnapshot.goalReview.goalStatus !== 'met'
+        ? polishSnapshot.goalReview.missingPoints
+        : [];
+
+    if (polishVlmRes.verdict === 'reject') {
       generatedIterations.push(polishSnapshot);
       await input.onIteration?.({
         baselineSummary: baselineEval.summary,

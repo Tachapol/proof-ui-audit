@@ -60,6 +60,15 @@ const ApproveSchema = z.object({
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const page = searchParams.get('page') || 'index.html';
+  const approvalOnly = searchParams.get('approvalOnly') === '1';
+  if (approvalOnly) {
+    const approvals = await readApprovals();
+    return NextResponse.json({
+      success: true,
+      page,
+      savedApproval: approvals[page] || null,
+    });
+  }
   const pages = listUXBenchBookingPages();
   const html = loadUXBenchBookingHtml(page);
   if (!html) {

@@ -15,6 +15,7 @@ import {
   Copy,
   Download,
   GripVertical,
+  HelpCircle,
   ListChecks,
   Loader2,
   Maximize2,
@@ -53,10 +54,10 @@ const PRESET_DIMENSIONS: Record<CanvasViewportPreset, { width: number; height: n
 };
 
 function ChecklistStatusIcon({ status }: { status: ChecklistStatus }) {
-  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#7052B8] shrink-0" />;
+  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#1D5B47] shrink-0" />;
   if (status === 'fail') return <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />;
-  if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-[#1E4675] shrink-0" />;
-  return <MinusCircle className="w-4 h-4 text-[#5E5A78] shrink-0" />;
+  if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />;
+  return <MinusCircle className="w-4 h-4 text-[#9B95B0] shrink-0" />;
 }
 
 interface StudioCanvasProps {
@@ -182,18 +183,82 @@ export function StudioCanvas({
     setOptimizeMenuOpen(false);
   }, [selectedPage]);
 
+  const [maxRoundsMenuOpen, setMaxRoundsMenuOpen] = useState(false);
+  const maxRoundsMenuRef = useRef<HTMLDivElement>(null);
+  const [goalTipOpen, setGoalTipOpen] = useState(false);
+  const [isGeneratingGoal, setIsGeneratingGoal] = useState(false);
+  const goalTipRef = useRef<HTMLDivElement>(null);
+  const [goalAlignmentTipOpen, setGoalAlignmentTipOpen] = useState(false);
+  const [visualReviewTipOpen, setVisualReviewTipOpen] = useState(false);
+  const [metricsScoreFilter, setMetricsScoreFilter] = useState<'all' | 'pass' | 'fail' | 'needsReview'>('all');
+  const [hideNaMetrics, setHideNaMetrics] = useState(false);
+
   useEffect(() => {
-    if (!optimizeMenuOpen) return;
+    if (!optimizeMenuOpen && !maxRoundsMenuOpen && !goalTipOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (optimizeMenuRef.current && !optimizeMenuRef.current.contains(e.target as Node)) {
         setOptimizeMenuOpen(false);
       }
+      if (maxRoundsMenuRef.current && !maxRoundsMenuRef.current.contains(e.target as Node)) {
+        setMaxRoundsMenuOpen(false);
+      }
+      if (goalTipRef.current && !goalTipRef.current.contains(e.target as Node)) {
+        setGoalTipOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOptimizeMenuOpen(false);
+        setMaxRoundsMenuOpen(false);
+        setGoalTipOpen(false);
+      }
     };
     window.addEventListener('mousedown', handleOutside);
-    return () => window.removeEventListener('mousedown', handleOutside);
-  }, [optimizeMenuOpen]);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [optimizeMenuOpen, maxRoundsMenuOpen, goalTipOpen]);
 
   const [internalActiveTab, setInternalActiveTab] = useState<'canvas' | 'checklist'>('canvas');
+  const handleAutoGenerateGoal = async () => {
+    const sourceHtml = (activeSnapshot?.html || result.iterations[0]?.html || '').trim();
+    if (!sourceHtml || isGeneratingGoal) return;
+    setIsGeneratingGoal(true);
+    try {
+      const res = await fetch('/api/context/detect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ html: sourceHtml }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.context) {
+        throw new Error(data.error || 'Failed to generate goal');
+      }
+      const ctx = data.context as {
+        additionalContext?: string;
+        productGoal?: string;
+        themeColors?: Array<{ hex: string; role: string }>;
+        themeColor?: string;
+      };
+      const baseGoal = (ctx.additionalContext || ctx.productGoal || '').trim();
+      const primaryHex = ctx.themeColors?.[0]?.hex || ctx.themeColor;
+      const generatedGoal =
+        primaryHex && baseGoal && !baseGoal.toLowerCase().includes(primaryHex.toLowerCase())
+          ? `${baseGoal} Keep brand color ${primaryHex} consistent.`
+          : baseGoal;
+      if (generatedGoal) {
+        onCustomPromptChange?.(generatedGoal);
+      }
+      setGoalTipOpen(false);
+    } catch {
+      // Keep popup open so user can retry or pick a quick example
+    } finally {
+      setIsGeneratingGoal(false);
+    }
+  };
+
   const activeTab = controlledActiveTab ?? internalActiveTab;
   const setActiveTab = (tab: 'canvas' | 'checklist') => {
     setInternalActiveTab(tab);
@@ -303,9 +368,11 @@ export function StudioCanvas({
     return {
       pct: 90,
       label:
-        maxIterations > 1
-          ? `Polishing remaining issues (up to ${maxIterations} rounds)...`
-          : 'Finalizing redesign...',
+        maxIterations >= 9999
+          ? 'Polishing remaining issues (unlimited rounds)...'
+          : maxIterations > 1
+            ? `Polishing remaining issues (up to ${maxIterations} rounds)...`
+            : 'Finalizing redesign...',
     };
   }, [optimizeElapsedSec, maxIterations]);
 
@@ -411,10 +478,11 @@ export function StudioCanvas({
     (targetW?: number, targetH?: number) => {
       const el = viewportRef.current;
       if (!el) return;
-      const leftPad = leftOpen ? 252 : 16;
-      const checklistW = Math.min(720, Math.max(420, Math.round(el.clientWidth * 0.5)));
-      const rightPad = rightOpen ? (isChecklistDrawerOpen ? checklistW + 16 : 292) : 16;
-      const availW = Math.max(280, el.clientWidth - leftPad - rightPad - 32);
+      const leftPad = leftOpen ? 264 : 16;
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : el.clientWidth;
+      const checklistW = Math.min(720, Math.max(420, Math.round(viewportW * 0.5)));
+      const rightPad = rightOpen ? (isChecklistDrawerOpen ? checklistW + 24 : 334) : 16;
+      const availW = Math.max(240, el.clientWidth - leftPad - rightPad);
       const availH = Math.max(360, el.clientHeight - 36);
 
       const w = targetW ?? frameWidth;
@@ -424,10 +492,13 @@ export function StudioCanvas({
 
       const zoomByW = availW / totalArtboardW;
       const zoomByH = (availH - 24) / h;
-      const nextZoom = Math.max(0.25, Math.min(1, Number(Math.min(zoomByW, zoomByH).toFixed(2))));
+      const nextZoom = Math.max(
+        0.25,
+        Math.min(1, Math.floor(Math.min(zoomByW, zoomByH) * 100) / 100)
+      );
 
       const renderedW = totalArtboardW * nextZoom;
-      const centerX = leftPad + Math.max(12, (availW + 32 - renderedW) / 2);
+      const centerX = leftPad + Math.max(0, (availW - renderedW) / 2);
       setZoom(nextZoom);
       setPan({ x: Math.round(centerX), y: 12 });
     },
@@ -672,11 +743,11 @@ export function StudioCanvas({
           <button
             type="button"
             onClick={onBackToInput}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] text-[11px] text-[#2B2740] hover:text-[#2B2740] hover:bg-[#F0EAFF] transition-colors shrink-0"
-            title="Back to Input & Batch Overview"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-xl bg-[#F3F0F8] border border-[#E6DFF3] text-[11px] text-[#2B2740] hover:text-[#2B2740] hover:bg-[#F0EAFF] transition-colors shrink-0"
+            title="Back to Summary"
           >
             <ArrowLeft className="w-3 h-3" />
-            <span>Input</span>
+            <span>Summary</span>
           </button>
           <span className="text-[11px] font-mono text-[#5E5A78] truncate max-w-[160px]" title={selectedPage}>
             {selectedPage}
@@ -806,7 +877,7 @@ export function StudioCanvas({
               void onApprove(activeSnapshot);
               setShowApproveBanner(true);
             }}
-            className={`inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11px] font-semibold transition-colors ${approvedIter === activeSnapshot.iteration
+            className={`inline-flex items-center gap-1 h-7 px-3 rounded-xl text-[11px] font-semibold transition-colors ${approvedIter === activeSnapshot.iteration
               ? 'bg-[#CDEFE3] text-[#1D5B47] border border-[#9FE2CA]'
               : 'bg-[#7052B8] hover:bg-[#5F43A3] text-white'
               }`}
@@ -818,7 +889,7 @@ export function StudioCanvas({
           <button
             type="button"
             onClick={onCopyHtml}
-            className="inline-flex items-center gap-1 h-7 px-3 rounded-full bg-white border border-[#CBB9F7] text-[#2B2740] font-medium text-[11px] hover:bg-[#F8F5FF] transition-colors"
+            className="inline-flex items-center gap-1 h-7 px-3 rounded-xl bg-white border border-[#CBB9F7] text-[#2B2740] font-medium text-[11px] hover:bg-[#F8F5FF] transition-colors"
           >
             <Copy className="w-3 h-3" />
             {copied ? 'Copied' : 'Copy HTML'}
@@ -828,7 +899,7 @@ export function StudioCanvas({
             <button
               type="button"
               onClick={onDownloadHtml}
-              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F0EAFF] text-[#2B2740] font-medium text-[11px] hover:bg-[#E6DCFF] transition-colors"
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-xl bg-[#F0EAFF] text-[#2B2740] font-medium text-[11px] hover:bg-[#E6DCFF] transition-colors"
               title="Download HTML file"
             >
               <Download className="w-3 h-3" />
@@ -1020,7 +1091,7 @@ export function StudioCanvas({
           <aside
             onPointerDown={(e) => e.stopPropagation()}
             onWheel={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-3 bottom-3 w-[240px] z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`cursor-default absolute top-3 left-3 bottom-3 w-[240px] z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
               leftOpen
                 ? 'translate-x-0 opacity-100'
                 : '-translate-x-[260px] opacity-0 pointer-events-none'
@@ -1040,11 +1111,11 @@ export function StudioCanvas({
               <div className="p-2.5 space-y-2 overflow-y-auto flex-1">
                 {result.iterations.map((it) => {
                   const isSelected = selectedIter === it.iteration;
-                  const isRecommended = result.bestIteration === it.iteration;
                   const isRejected =
                     it.vlmReview?.verdict === 'reject' ||
                     Boolean(it.notes?.includes('Desktop layout now overflows at 1280px.')) ||
                     Boolean(it.notes?.startsWith('Gate '));
+                  const isRecommended = result.bestIteration === it.iteration && !isRejected;
                   const isPendingReview =
                     isOptimizing && it.iteration > 0 && !isRecommended && !isRejected;
                   return (
@@ -1057,46 +1128,69 @@ export function StudioCanvas({
                         : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
                         }`}
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="font-medium text-[#2B2740]">{it.label}</span>
-                        <div className="flex items-center gap-1">
-                          {approvedIter === it.iteration && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#7052B8] text-white">
-                              Approved
-                            </span>
-                          )}
-                          {isRecommended && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#CDEFE3] text-[#7052B8]">
-                              Recommended
-                            </span>
-                          )}
-                          {isRejected && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412]">
-                              Rejected
-                            </span>
-                          )}
-                          {isPendingReview && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#D1E6FF] text-[#1E4675]">
-                              Pending review
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <span className="font-mono text-sm text-[#2B2740]">
-                          {it.summary.totalPassed}/{it.summary.totalMetrics}
-                        </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[#2B2740] whitespace-nowrap">{it.label}</span>
                         <span
-                          className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded ${it.summary.passRate >= 80
-                            ? 'text-[#7052B8] bg-[#CDEFE3]'
+                          className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded shrink-0 ${it.summary.passRate >= 80
+                            ? 'text-[#1D5B47] bg-[#CDEFE3]'
                             : it.summary.passRate >= 60
-                              ? 'text-[#1E4675] bg-[#D1E6FF]'
+                              ? 'text-[#92400E] bg-[#FEF3C7]'
                               : 'text-[#9A3412] bg-[#FFDECF]'
                             }`}
                         >
                           {it.summary.passRate}%
                         </span>
                       </div>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs text-[#5E5A78]">
+                          {it.summary.totalPassed}/{it.summary.totalMetrics} passed
+                        </span>
+                      </div>
+                      {(approvedIter === it.iteration ||
+                        isRecommended ||
+                        Boolean(it.goalReview) ||
+                        isRejected ||
+                        isPendingReview) && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {approvedIter === it.iteration && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#7052B8] text-white whitespace-nowrap">
+                              Approved
+                            </span>
+                          )}
+                          {isRecommended && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#CDEFE3] text-[#1D5B47] font-medium whitespace-nowrap">
+                              Recommended
+                            </span>
+                          )}
+                          {it.goalReview && (
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${
+                                it.goalReview.goalStatus === 'met'
+                                  ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                                  : it.goalReview.goalStatus === 'partial'
+                                    ? 'bg-[#FEF3C7] text-[#92400E]'
+                                    : 'bg-[#FFDECF] text-[#9A3412]'
+                              }`}
+                            >
+                              {it.goalReview.goalStatus === 'met'
+                                ? 'Goal Met ✓'
+                                : it.goalReview.goalStatus === 'partial'
+                                  ? 'Partial Goal'
+                                  : 'Goal Missed'}
+                            </span>
+                          )}
+                          {isRejected && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412] whitespace-nowrap">
+                              Rejected
+                            </span>
+                          )}
+                          {isPendingReview && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#D1E6FF] text-[#1E4675] whitespace-nowrap">
+                              Pending review
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </button>
                   );
                 })}
@@ -1113,87 +1207,52 @@ export function StudioCanvas({
                 )}
               </div>
               <div className="p-2.5 border-t border-[#E6DFF3] space-y-1.5">
-                {(() => {
-                  const isPrioritiesActive = rightPanelMode === 'priorities' && rightOpen;
-                  const isChecklistActive = isChecklistDrawerOpen && rightOpen;
+                {(
+                  [
+                    {
+                      mode: 'priorities' as RightPanelMode,
+                      label: 'Choose Metrics',
+                      icon: ListChecks,
+                    },
+                    {
+                      mode: 'inspector' as RightPanelMode,
+                      label: 'Design Inspector',
+                      icon: SlidersHorizontal,
+                    },
+                    {
+                      mode: 'checklist' as RightPanelMode,
+                      label: 'Metrics Score',
+                      icon: ClipboardCheck,
+                    },
+                  ] as const
+                ).map(({ mode, label, icon: Icon }) => {
+                  const isActive = rightPanelMode === mode && rightOpen;
                   return (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextMode: RightPanelMode = isPrioritiesActive ? 'inspector' : 'priorities';
-                          setRightPanelMode(nextMode);
-                          setActiveTab('canvas');
-                          setRightOpen(true);
-                        }}
-                        style={{ minHeight: 34 }}
-                        className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold border transition-colors flex items-center justify-between gap-2 ${
-                          isPrioritiesActive
-                            ? 'bg-[#7052B8] text-white border-[#7052B8] shadow-sm'
-                            : 'bg-[#FBF9FF] text-[#2B2740] border-[#E6DFF3] hover:bg-[#F3EEFF] hover:border-[#CBB9F7]'
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setRightPanelMode(mode);
+                        setActiveTab(mode === 'checklist' ? 'checklist' : 'canvas');
+                        setRightOpen(true);
+                        if (mode === 'checklist') onOpenChecklistTab?.();
+                      }}
+                      style={{ minHeight: 34 }}
+                      className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold border transition-colors flex items-center gap-2 ${
+                        isActive
+                          ? 'bg-[#7052B8] text-white border-[#7052B8] shadow-sm'
+                          : 'bg-[#FBF9FF] text-[#2B2740] border-[#E6DFF3] hover:bg-[#F3EEFF] hover:border-[#CBB9F7]'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isActive ? 'text-white' : 'text-[#7052B8]'
                         }`}
-                      >
-                        <span className="inline-flex items-center gap-1.5 truncate">
-                          <ListChecks
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              isPrioritiesActive ? 'text-white' : 'text-[#7052B8]'
-                            }`}
-                          />
-                          <span>Choose Metrics</span>
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold shrink-0 ${
-                            isPrioritiesActive
-                              ? 'bg-white/20 text-white'
-                              : 'bg-[#F0EAFF] text-[#5F43A3]'
-                          }`}
-                        >
-                          {selectedReadyCount}/{orderedPriorityItems.length}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextIsChecklist = !isChecklistActive;
-                          setRightPanelMode(
-                            nextIsChecklist
-                              ? 'checklist'
-                              : result.iterations.length === 1
-                                ? 'priorities'
-                                : 'inspector'
-                          );
-                          setActiveTab(nextIsChecklist ? 'checklist' : 'canvas');
-                          setRightOpen(true);
-                          if (nextIsChecklist) onOpenChecklistTab?.();
-                        }}
-                        style={{ minHeight: 34 }}
-                        className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold border transition-colors flex items-center justify-between gap-2 ${
-                          isChecklistActive
-                            ? 'bg-[#7052B8] text-white border-[#7052B8] shadow-sm'
-                            : 'bg-[#FBF9FF] text-[#2B2740] border-[#E6DFF3] hover:bg-[#F3EEFF] hover:border-[#CBB9F7]'
-                        }`}
-                      >
-                        <span className="inline-flex items-center gap-1.5 truncate">
-                          <ClipboardCheck
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              isChecklistActive ? 'text-white' : 'text-[#7052B8]'
-                            }`}
-                          />
-                          <span>{isChecklistActive ? 'Close Checklist' : 'Checklist'}</span>
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold shrink-0 ${
-                            isChecklistActive
-                              ? 'bg-white/20 text-white'
-                              : 'bg-[#F0EAFF] text-[#5F43A3]'
-                          }`}
-                        >
-                          {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics}
-                        </span>
-                      </button>
-                    </>
+                      />
+                      <span className="truncate">{label}</span>
+                    </button>
                   );
-                })()}
+                })}
               </div>
             </aside>
 
@@ -1255,11 +1314,9 @@ export function StudioCanvas({
               width:
                 rightPanelMode === 'checklist'
                   ? 'clamp(420px, 50vw, 720px)'
-                  : rightPanelMode === 'priorities'
-                    ? '310px'
-                    : '280px',
+                  : '310px',
             }}
-            className={`absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`cursor-default absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
               rightOpen
                 ? 'translate-x-0 opacity-100'
                 : 'translate-x-full opacity-0 pointer-events-none'
@@ -1268,65 +1325,212 @@ export function StudioCanvas({
               <div className="px-3 py-2 border-b border-[#E6DFF3] flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#2B2740]">
                   {rightPanelMode === 'checklist'
-                    ? `Checklist (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`
+                    ? `Metrics Score (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`
                     : rightPanelMode === 'priorities'
                       ? `Choose Metrics (${orderedPriorityItems.length})`
                       : 'Design Inspector'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setRightOpen(false)}
-                  className="p-1 rounded hover:bg-[#F0EAFF] text-[#5E5A78]"
-                  title="Collapse panel"
-                >
-                  <PanelRightClose className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {rightPanelMode === 'checklist' && metricsScoreFilter === 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setHideNaMetrics((prev) => !prev)}
+                      style={{ minHeight: 24, minWidth: 0 }}
+                      className={`px-2.5 py-0.5 rounded-lg border text-[10px] font-semibold transition-colors cursor-pointer ${
+                        hideNaMetrics
+                          ? 'bg-[#7052B8] text-white border-[#7052B8]'
+                          : 'bg-white text-[#5E5A78] border-[#E6DFF3] hover:border-[#CBB9F7]'
+                      }`}
+                    >
+                      {hideNaMetrics ? 'N/A Hidden' : 'Hide N/A'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setRightOpen(false)}
+                    className="p-1 rounded hover:bg-[#F0EAFF] text-[#5E5A78]"
+                    title="Collapse panel"
+                  >
+                    <PanelRightClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
               {rightPanelMode === 'priorities' ? (
                 <div className="flex flex-col flex-1 min-h-0 text-xs select-text">
                   <div className="p-3 border-b border-[#E6DFF3] space-y-2.5 bg-[#F8F5FF]">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-[11px] text-[#5E5A78] flex items-center gap-1.5">
+                      <div ref={maxRoundsMenuRef} className="relative flex items-center gap-1.5 text-[11px] text-[#5E5A78]">
                         <span>Max rounds</span>
-                        <input
-                          type="number"
-                          min={1}
-                          value={maxIterations}
-                          onChange={(e) => {
-                            const val = Number.parseInt(e.target.value, 10);
-                            if (Number.isFinite(val) && val >= 1) {
-                              onMaxIterationsChange(val);
-                            }
-                          }}
+                        <button
+                          type="button"
+                          aria-label="Max rounds"
+                          aria-haspopup="menu"
+                          aria-expanded={maxRoundsMenuOpen}
                           disabled={isOptimizing}
-                          className="h-6 w-14 px-2 rounded bg-[#F3F0F8] border border-[#CFC4EC] text-[#2B2740] text-[11px] font-mono"
-                        />
-                      </label>
+                          onClick={() => setMaxRoundsMenuOpen((prev) => !prev)}
+                          style={{ minHeight: 26, minWidth: 0 }}
+                          className="h-6.5 px-2.5 rounded-lg bg-white border border-[#CFC4EC] hover:border-[#7052B8] text-[#2B2740] text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          <span>{maxIterations >= 9999 ? 'Unlimited' : maxIterations}</span>
+                          <ChevronDown
+                            className={`w-3 h-3 text-[#5E5A78] transition-transform duration-150 ${
+                              maxRoundsMenuOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                        {maxRoundsMenuOpen && (
+                          <div
+                            role="menu"
+                            className="absolute left-16 top-full mt-1 w-28 rounded-xl bg-white border border-[#E6DFF3] shadow-xl p-1 text-[11px] z-40 space-y-0.5"
+                          >
+                            {[
+                              { value: 2, label: '2' },
+                              { value: 3, label: '3' },
+                              { value: 4, label: '4' },
+                              { value: 5, label: '5' },
+                              { value: 10, label: '10' },
+                              { value: 100, label: '100' },
+                              { value: 9999, label: 'Unlimited' },
+                            ].map((opt) => {
+                              const isSelected = maxIterations === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    onMaxIterationsChange(opt.value);
+                                    setMaxRoundsMenuOpen(false);
+                                  }}
+                                  style={{ minHeight: 26, minWidth: 0 }}
+                                  className={`w-full px-2.5 py-1 rounded-lg text-left flex items-center justify-between font-mono transition-colors ${
+                                    isSelected
+                                      ? 'bg-[#F0EAFF] text-[#5F43A3] font-semibold'
+                                      : 'text-[#2B2740] hover:bg-[#F5F0FF]'
+                                  }`}
+                                >
+                                  <span>{opt.label}</span>
+                                  {isSelected && <Check className="w-3 h-3 text-[#7052B8]" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                       <span className="text-[10px] font-mono text-[#5E5A78]">
                         {selectedReadyCount} selected
                       </span>
                     </div>
                     {onCustomPromptChange && (
                       <div className="space-y-1">
-                        <label
-                          htmlFor="studio-custom-prompt"
-                          className="block text-[10px] font-medium text-[#5E5A78]"
+                        <div
+                          ref={goalTipRef}
+                          onMouseEnter={() => setGoalTipOpen(true)}
+                          onMouseLeave={() => setGoalTipOpen(false)}
+                          className="relative inline-flex items-center gap-1"
                         >
-                          Custom Prompt (optional)
-                        </label>
+                          <label
+                            htmlFor="studio-custom-prompt"
+                            className="block text-[10px] font-medium text-[#5E5A78]"
+                          >
+                            Optimization Goal (optional)
+                          </label>
+                          <button
+                            type="button"
+                            onFocus={() => setGoalTipOpen(true)}
+                            onBlur={(e) => {
+                              if (!goalTipRef.current?.contains(e.relatedTarget as Node)) {
+                                setGoalTipOpen(false);
+                              }
+                            }}
+                            aria-label="Goal writing tips and examples"
+                            aria-expanded={goalTipOpen}
+                            style={{ minHeight: 16, minWidth: 16, padding: 0 }}
+                            className="inline-flex items-center justify-center rounded-full text-[#9B95B0] hover:text-[#5E5A78] transition-colors"
+                          >
+                            <HelpCircle className="w-3 h-3" />
+                          </button>
+                          {goalTipOpen && (
+                            <div className="absolute left-0 top-full pt-1.5 w-64 z-40">
+                              <div className="rounded-xl bg-white border border-[#E6DFF3] shadow-xl p-3 text-[11px] text-[#2B2740] space-y-2">
+                                <div className="font-semibold text-[#2B2740]">
+                                  Tip for Goal Alignment Check
+                                </div>
+                                <p className="text-[10px] text-[#5E5A78] leading-relaxed">
+                                  Specify visible changes (colors, primary CTA, card layout, spacing) so VLM can verify your goal from Before/After screenshots.
+                                </p>
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-semibold text-[#5F43A3]">
+                                    Quick examples (click to fill):
+                                  </div>
+                                  {[
+                                    {
+                                      label: 'Stronger CTA',
+                                      text: 'Make the primary CTA stand out with high contrast, keep brand colors consistent, and improve above-the-fold hierarchy.',
+                                    },
+                                    {
+                                      label: 'Cleaner Cards & Spacing',
+                                      text: 'Align cards in a balanced grid with cleaner spacing and clearer contrast between headings and secondary text.',
+                                    },
+                                    {
+                                      label: 'Form Clarity',
+                                      text: 'Keep form inputs full-width with clear visible labels above each field and a prominent Submit button.',
+                                    },
+                                  ].map((preset) => (
+                                    <button
+                                      key={preset.label}
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
+                                        onCustomPromptChange(preset.text);
+                                        setGoalTipOpen(false);
+                                      }}
+                                      style={{ minHeight: 24, minWidth: 0 }}
+                                      className="w-full text-left px-2 py-1 rounded-lg bg-[#F8F5FF] hover:bg-[#F0EAFF] text-[10px] font-medium text-[#5F43A3] transition-colors"
+                                    >
+                                      + {preset.label}
+                                    </button>
+                                  ))}
+                                  <div className="pt-1 border-t border-[#E6DFF3]">
+                                    <button
+                                      type="button"
+                                      disabled={isGeneratingGoal || isOptimizing}
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => void handleAutoGenerateGoal()}
+                                      style={{ minHeight: 26, minWidth: 0 }}
+                                      className="w-full px-2.5 py-1 rounded-lg bg-[#7052B8] hover:bg-[#5F43A3] text-white text-[10px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                                    >
+                                      {isGeneratingGoal ? (
+                                        <>
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                          <span>Generating goal...</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Sparkles className="w-3 h-3" />
+                                          <span>Auto-generate from page</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                         <textarea
                           id="studio-custom-prompt"
-                          rows={2}
+                          rows={3}
                           value={customPrompt}
                           onChange={(e) => onCustomPromptChange(e.target.value)}
                           disabled={isOptimizing}
-                          placeholder="e.g., Keep brand blue #006ce4, preserve card grid..."
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#F3F0F8] border border-[#CFC4EC] focus:border-[#7052B8] focus:outline-none text-[11px] text-[#2B2740] placeholder:text-[#5E5A78] resize-y disabled:opacity-50"
+                          placeholder="e.g., Make primary CTA stand out, keep brand blue #006ce4, cleaner card spacing..."
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#CFC4EC] focus:border-[#7052B8] focus:outline-none text-[11px] text-[#2B2740] placeholder:text-[#5E5A78] resize-y disabled:opacity-50"
                         />
                       </div>
                     )}
                     <div ref={optimizeMenuRef} className="relative">
-                      <div className="flex w-full h-8 rounded-lg overflow-hidden bg-[#7052B8]">
+                      <div className="flex w-full h-8 rounded-xl overflow-hidden bg-[#7052B8]">
                         <button
                           type="button"
                           onClick={() => {
@@ -1409,7 +1613,7 @@ export function StudioCanvas({
                       )}
                     </div>
                     {selectedReviewCount > 0 && (
-                      <div className="p-2 rounded-lg bg-[#D1E6FF]/60 border border-[#9EC5FA] text-[10px] text-[#1E4675] leading-snug">
+                      <div className="p-2 rounded-lg bg-[#FEF3C7]/75 border border-[#FCD34D] text-[10px] text-[#92400E] leading-snug">
                         {selectedReviewCount} review item(s) require confirmation before fixing.
                       </div>
                     )}
@@ -1535,7 +1739,7 @@ export function StudioCanvas({
                                       ? 'bg-[#F0EAFF] border-[#7052B8]'
                                       : isSelected
                                         ? 'bg-[#FBF9FF] border-[#CFC4EC]'
-                                        : 'bg-[#FBF9FF] border-[#E6DFF3] opacity-75'
+                                        : 'bg-white border-[#E6DFF3]'
                                   }`
                             }`}
                           >
@@ -1546,7 +1750,7 @@ export function StudioCanvas({
                                 disabled={!canSelect || isOptimizing}
                                 onPointerDown={(e) => e.stopPropagation()}
                                 onChange={() => onToggleMetric(item.id)}
-                                className="mt-0.5 rounded border-[#CBB9F7] bg-[#F3F0F8] accent-[#7052B8] cursor-pointer disabled:opacity-40"
+                                className="mt-0.5 rounded border-[#B7A4E8] bg-white accent-[#7052B8] cursor-pointer disabled:opacity-55"
                                 title={
                                   canSelect
                                     ? 'Include in auto-fix'
@@ -1562,15 +1766,15 @@ export function StudioCanvas({
                                 className="flex-1 min-w-0 text-left cursor-inherit"
                                 title="Click to highlight, or drag to reorder"
                               >
-                                <div className="flex items-center justify-between gap-1.5">
-                                  <span className="font-medium text-[11px] text-[#2B2740] truncate">
+                                <div className="flex items-start justify-between gap-1.5">
+                                  <span className="font-medium text-[11px] text-[#2B2740] leading-snug">
                                     #{idx + 1} {item.title}
                                   </span>
-                                  <div className="flex items-center gap-1 shrink-0">
+                                  <div className="flex items-center gap-1 shrink-0 mt-0.5">
                                     <span
-                                      className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
+                                      className={`text-[9px] px-1.5 py-0.5 rounded font-semibold ${
                                         isNeedsReview
-                                          ? 'bg-[#D1E6FF] text-[#1E4675]'
+                                          ? 'bg-[#FEF3C7] text-[#92400E]'
                                           : 'bg-[#FFDECF] text-[#9A3412]'
                                       }`}
                                     >
@@ -1607,7 +1811,8 @@ export function StudioCanvas({
                                     type="button"
                                     data-no-drag="true"
                                     onClick={() => onConfirmNeedsReview(item.id)}
-                                    className="px-2 py-0.5 rounded bg-[#D1E6FF] hover:bg-[#B8D7FF] border border-[#9EC5FA] text-[#1E4675] text-[10px] font-medium"
+                                    style={{ minHeight: 24, minWidth: 0 }}
+                                    className="px-2.5 py-0.5 rounded-lg bg-[#F0EAFF] hover:bg-[#E6DCFF] border border-[#D7C8FA] text-[#5F43A3] text-[10px] font-semibold transition-colors"
                                   >
                                     Confirm for fix
                                   </button>
@@ -1621,35 +1826,130 @@ export function StudioCanvas({
                   </div>
                 </div>
               ) : isChecklistDrawerOpen ? (
-                <div className="p-3.5 space-y-4 overflow-y-auto flex-1 text-xs select-text">
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
-                      <div className="text-[10px] text-[#5E5A78]">Passed</div>
-                      <div className="text-lg font-semibold text-[#7052B8]">
-                        {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics}
+                <div className="p-3.5 space-y-3.5 overflow-y-auto flex-1 text-xs select-text">
+                  <div
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    style={{ gridAutoRows: '1fr' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setMetricsScoreFilter((prev) => (prev === 'pass' ? 'all' : 'pass'))}
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      title="Click to filter passed metrics"
+                      className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
+                        metricsScoreFilter === 'pass'
+                          ? 'bg-[#CDEFE3] border-[#52B794] ring-1 ring-[#52B794] shadow-sm'
+                          : 'bg-[#CDEFE3] border-[#9EDAC4] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                      }`}
+                    >
+                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
+                        {activeSnapshot.summary.totalPassed}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2B2740] truncate">Pass</div>
                       </div>
-                      <div className="text-[10px] text-[#5E5A78]">{activeSnapshot.summary.passRate}%</div>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
-                      <div className="text-[10px] text-[#5E5A78]">Needs Fix</div>
-                      <div className="text-lg font-semibold text-[#B42318]">
+                      <ChevronRight
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#1D5B47] transition-all duration-150 ${
+                          metricsScoreFilter === 'pass'
+                            ? 'opacity-100 translate-x-0.5'
+                            : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMetricsScoreFilter((prev) => (prev === 'fail' ? 'all' : 'fail'))}
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      title="Click to filter failed metrics"
+                      className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
+                        metricsScoreFilter === 'fail'
+                          ? 'bg-[#FFDECF] border-[#E57A5C] ring-1 ring-[#E57A5C] shadow-sm'
+                          : 'bg-[#FFDECF] border-[#F3C6B6] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                      }`}
+                    >
+                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
                         {activeSnapshot.summary.totalFailed}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2B2740] truncate">Needs fix</div>
                       </div>
-                      <div className="text-[10px] text-[#5E5A78]">Click to highlight</div>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3]">
-                      <div className="text-[10px] text-[#5E5A78]">Needs Review</div>
-                      <div className="text-lg font-semibold text-[#1E4675]">
+                      <ChevronRight
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#7D2E1D] transition-all duration-150 ${
+                          metricsScoreFilter === 'fail'
+                            ? 'opacity-100 translate-x-0.5'
+                            : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMetricsScoreFilter((prev) => (prev === 'needsReview' ? 'all' : 'needsReview'))}
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      title="Click to filter metrics needing review"
+                      className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
+                        metricsScoreFilter === 'needsReview'
+                          ? 'bg-[#FEF3C7] border-[#E5A93B] ring-1 ring-[#E5A93B] shadow-sm'
+                          : 'bg-[#FEF3C7] border-[#FCD34D] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                      }`}
+                    >
+                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
                         {activeSnapshot.summary.totalNeedsReview}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2B2740] truncate">Needs review</div>
                       </div>
-                      <div className="text-[10px] text-[#5E5A78]">Manual check</div>
+                      <ChevronRight
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#92400E] transition-all duration-150 ${
+                          metricsScoreFilter === 'needsReview'
+                            ? 'opacity-100 translate-x-0.5'
+                            : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                    <div className="h-full p-3 rounded-2xl bg-white border border-[#E6DFF3] flex items-center gap-2.5">
+                      <span className="text-2xl font-bold text-[#7052B8] leading-none">
+                        {activeSnapshot.summary.passRate}%
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2B2740] truncate">Pass rate</div>
+                        <div className="text-[10px] text-[#5E5A78] truncate">
+                          {activeSnapshot.summary.totalMetrics} applicable
+                        </div>
+                      </div>
                     </div>
                   </div>
+
+                  {metricsScoreFilter !== 'all' && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-[#5E5A78]">
+                      <span>
+                        Filtered:{' '}
+                        {metricsScoreFilter === 'pass'
+                          ? 'Passed'
+                          : metricsScoreFilter === 'fail'
+                            ? 'Needs Fix'
+                            : 'Needs Review'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMetricsScoreFilter('all')}
+                        style={{ minHeight: 20, minWidth: 0 }}
+                        className="px-1.5 py-0.5 rounded bg-[#F0EAFF] text-[#5F43A3] text-[10px] font-semibold hover:bg-[#E6DCFF]"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {(['ux', 'ui'] as const).map((group) => {
                       const groupSummary = group === 'ux' ? activeSnapshot.summary.ux : activeSnapshot.summary.ui;
                       const pillars = activeSnapshot.summary.pillars.filter((p) => p.group === group);
+                      const statusRank: Record<ChecklistStatus, number> = {
+                        pass: 0,
+                        fail: 1,
+                        needsReview: 2,
+                        notApplicable: 3,
+                      };
                       return (
                         <div key={group} className="space-y-2.5">
                           <h3 className="text-xs font-semibold text-[#2B2740] px-0.5">
@@ -1657,8 +1957,16 @@ export function StudioCanvas({
                           </h3>
                           {pillars.map((pillar: ChecklistPillarSummary) => {
                             const pct = pillar.total > 0 ? Math.round((pillar.passed / pillar.total) * 100) : 0;
+                            const visibleItems = [...pillar.items]
+                              .filter((item) => {
+                                if (metricsScoreFilter !== 'all') return item.status === metricsScoreFilter;
+                                if (hideNaMetrics && item.status === 'notApplicable') return false;
+                                return true;
+                              })
+                              .sort((a, b) => statusRank[a.status] - statusRank[b.status]);
+                            if (visibleItems.length === 0) return null;
                             return (
-                              <div key={pillar.id} className="rounded-lg bg-[#FBF9FF] border border-[#E6DFF3] p-2.5 space-y-2">
+                              <div key={pillar.id} className="rounded-xl bg-[#FBF9FF] border border-[#E6DFF3] p-2.5 space-y-2">
                                 <div className="flex items-center justify-between">
                                   <span className="font-medium text-[#2B2740] text-[11px]">{pillar.label}</span>
                                   <span className="text-[10px] font-mono text-[#7052B8]">
@@ -1669,9 +1977,18 @@ export function StudioCanvas({
                                   <div className="h-full bg-[#7052B8]" style={{ width: `${pct}%` }} />
                                 </div>
                                 <div className="space-y-1">
-                                  {pillar.items.map((item) => {
+                                  {visibleItems.map((item) => {
                                     const isHighlighted = highlightedMetricId === item.id;
                                     const isClickable = item.status !== 'notApplicable';
+                                    const cardTone = isHighlighted
+                                      ? 'bg-[#F0EAFF] border-[#7052B8]'
+                                      : item.status === 'fail'
+                                        ? 'bg-[#FFF8F6] border-[#F3C6B6] hover:bg-[#FFDECF]/40'
+                                        : item.status === 'needsReview'
+                                          ? 'bg-[#FFFDF5] border-[#FCD34D]/75 hover:bg-[#FEF3C7]/45'
+                                          : item.status === 'pass'
+                                            ? 'bg-white border-[#E6DFF3] hover:bg-[#F5F0FF]'
+                                            : 'bg-[#FBF9FF] border-transparent opacity-55 cursor-default';
                                     return (
                                       <button
                                         key={item.id}
@@ -1681,13 +1998,7 @@ export function StudioCanvas({
                                           setHighlightedMetricId((prev) => (prev === item.id ? null : item.id));
                                           if (item.id === 'reflow') selectViewportPreset('mobile');
                                         }}
-                                        className={`w-full text-left flex items-start gap-2 p-1.5 rounded border text-[11px] transition-colors ${
-                                          isHighlighted
-                                            ? 'bg-[#F0EAFF] border-[#7052B8]'
-                                            : item.status === 'notApplicable'
-                                              ? 'bg-[#F0EAFF] border-transparent opacity-55 cursor-default'
-                                              : 'bg-[#F0EAFF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
-                                        }`}
+                                        className={`w-full text-left flex items-start gap-2 p-1.5 rounded-lg border text-[11px] transition-colors ${cardTone}`}
                                       >
                                         <ChecklistStatusIcon status={item.status} />
                                         <div className="min-w-0 flex-1">
@@ -1715,136 +2026,340 @@ export function StudioCanvas({
                 </div>
               ) : (
               <div className="p-3 space-y-3 overflow-y-auto flex-1 text-xs">
-                {/* Decision-First Summary */}
-                <div className="p-2.5 rounded-lg bg-[#FBF9FF] border border-[#E6DFF3] space-y-2">
+                {/* Decision-First Summary Header */}
+                <div className="p-2.5 rounded-xl bg-[#FBF9FF] border border-[#E6DFF3] space-y-1">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-[#2B2740]">{activeSnapshot.label}</span>
-                    <span className="font-mono text-[#7052B8]">
+                    <span className="font-mono font-semibold text-[#7052B8]">
                       {activeSnapshot.summary.totalPassed}/{activeSnapshot.summary.totalMetrics} passed
                     </span>
                   </div>
-
-                  {/* Clickable resolved checks styled consistently with Needs Fix / Needs Review */}
-                  {activeSnapshot.resolvedIds.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-[#7052B8] flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#7052B8]" />
-                        Fixed ({activeSnapshot.resolvedIds.length})
-                      </div>
-                      <div className="space-y-1">
-                        {activeSnapshot.resolvedIds.map((id) => {
-                          const item = activeSnapshot.summary.items.find((i) => i.id === id);
-                          const cleanTitle = (item?.title || metricTitleMap.get(id) || id).replace(/\s*\(320px\)$/i, '');
-                          const isHighlighted = highlightedMetricId === id;
-                          return (
-                            <button
-                              key={id}
-                              type="button"
-                              onClick={() => {
-                                setHighlightedMetricId((prev) => (prev === id ? null : id));
-                                if (id === 'reflow') {
-                                  selectViewportPreset('mobile');
-                                }
-                              }}
-                              className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${
-                                isHighlighted
-                                  ? 'bg-[#F0EAFF] border-[#7052B8]'
-                                  : 'bg-white/80 border-[#E6DFF3] hover:bg-[#F3F0F8]'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className="font-medium text-[#2B2740] truncate">{cleanTitle}</span>
-                                {item?.priority && (
-                                  <span className="text-[10px] font-mono text-[#5E5A78] shrink-0">
-                                    {item.priority}
-                                  </span>
-                                )}
-                              </div>
-                              {item?.measuredSummary && (
-                                <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
-                                  {item.measuredSummary}
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {activeSnapshot.vlmReview && (() => {
-                    const vr = activeSnapshot.vlmReview;
-                    const sentences = vr.critique.match(/[^.!?]+[.!?]+/g) || [vr.critique];
-                    let shortTakeaway = sentences[0].trim();
-                    if (sentences[1] && shortTakeaway.length + sentences[1].trim().length + 1 <= 150) {
-                      shortTakeaway = `${shortTakeaway} ${sentences[1].trim()}`;
-                    }
-                    return (
-                      <div
-                        className={`p-2 rounded border text-[11px] space-y-1 ${
-                          vr.verdict === 'approve'
-                            ? 'bg-[#E6DCFF]/60 border-[#7052B8]/30 text-[#2B2740]'
-                            : vr.verdict === 'warn'
-                              ? 'bg-[#D1E6FF]/60 border-[#9EC5FA] text-[#1E4675]'
-                              : vr.verdict === 'reject'
-                                ? 'bg-[#FFDECF]/60 border-rose-500/30 text-[#7D2E1D]'
-                                : 'bg-[#F3F0F8] border-[#CFC4EC] text-[#2B2740]'
-                        }`}
-                      >
-                        <div className="font-medium text-[#2B2740]">
-                          {vr.verdict === 'approve'
-                            ? 'Visual review passed'
-                            : vr.verdict === 'warn'
-                              ? 'Visual review: Needs review'
-                              : vr.verdict === 'reject'
-                                ? 'Visual review failed'
-                                : 'Visual review unavailable'}
-                        </div>
-                        <div className="text-[11px] opacity-90 leading-snug select-text">
-                          {shortTakeaway}
-                        </div>
-                        <details className="pt-0.5">
-                          <summary className="cursor-pointer text-[10px] text-[#5E5A78] hover:text-[#2B2740]">
-                            Review details
-                          </summary>
-                          <div className="mt-1.5 space-y-1 text-[10px] text-[#5E5A78] border-t border-[#E6DFF3] pt-1.5 select-text">
-                            <div className="font-mono">
-                              {vr.visualScore !== undefined
-                                ? `Visual ${vr.visualScore}/5 · ${vr.semanticPass ? 'Semantic OK' : 'Semantic Issue'}`
-                                : 'No VLM score'}
-                              {' · '}
-                              {vr.guardPassed !== false ? 'Guard passed' : 'Guard failed'}
-                              {vr.viewportEvaluated ? ` · ${vr.viewportEvaluated}` : ''}
-                            </div>
-                            <p className="leading-relaxed">{vr.critique}</p>
-                            {activeSnapshot.notes && (
-                              <p className="leading-relaxed text-[#5E5A78]">Patch note: {activeSnapshot.notes}</p>
-                            )}
-                          </div>
-                        </details>
-                      </div>
-                    );
-                  })()}
-
                   {savedApprovalInfo && (
-                    <div className="text-[11px] text-[#7052B8] pt-0.5">
+                    <div className="text-[11px] text-[#7052B8]">
                       Saved: {savedApprovalInfo.label} ({savedApprovalInfo.score})
                     </div>
                   )}
                 </div>
 
-                {/* Split Remaining Issues: Must Fix (Fail) vs Needs Review */}
+                {/* Block 1: Unified AI Review (Goal Alignment + Visual Review in one card) */}
+                {(activeSnapshot.goalReview || activeSnapshot.vlmReview) && (
+                  <div className="rounded-xl border border-[#E6DFF3] bg-white p-3 space-y-2.5 select-text">
+                    {activeSnapshot.goalReview && (() => {
+                      const gr = activeSnapshot.goalReview;
+                      const badgeStyle =
+                        gr.goalStatus === 'met'
+                          ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                          : gr.goalStatus === 'partial'
+                            ? 'bg-[#FEF3C7] text-[#92400E]'
+                            : 'bg-[#FFDECF] text-[#9A3412]';
+                      const statusLabel =
+                        gr.goalStatus === 'met'
+                          ? 'Goal Met ✓'
+                          : gr.goalStatus === 'partial'
+                            ? 'Partial Goal'
+                            : 'Goal Missed';
+                      const checks = [...(gr.goalChecks || [])].sort(
+                        (a, b) => Number(b.met) - Number(a.met)
+                      );
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div
+                              onMouseEnter={() => setGoalAlignmentTipOpen(true)}
+                              onMouseLeave={() => setGoalAlignmentTipOpen(false)}
+                              className="relative inline-flex items-center gap-1"
+                            >
+                              <span className="text-[11px] font-bold text-[#2B2740] whitespace-nowrap">
+                                Goal Alignment
+                              </span>
+                              <button
+                                type="button"
+                                onFocus={() => setGoalAlignmentTipOpen(true)}
+                                onBlur={() => setGoalAlignmentTipOpen(false)}
+                                aria-label="How Goal Alignment works"
+                                aria-expanded={goalAlignmentTipOpen}
+                                style={{ minHeight: 16, minWidth: 16, padding: 0 }}
+                                className="inline-flex items-center justify-center rounded-full text-[#9B95B0] hover:text-[#5E5A78] transition-colors"
+                              >
+                                <HelpCircle className="w-3 h-3" />
+                              </button>
+                              {goalAlignmentTipOpen && (
+                                <div className="absolute left-0 top-full pt-1.5 w-60 z-40">
+                                  <div className="rounded-xl bg-white border border-[#E6DFF3] shadow-xl p-3 text-[10px] text-[#5E5A78] space-y-1.5 leading-relaxed">
+                                    <div className="text-[11px] font-semibold text-[#2B2740]">
+                                      How Goal Alignment works
+                                    </div>
+                                    <p>
+                                      AI compares the before and after screenshots to check how well the updated design supports your <strong className="text-[#2B2740]">Product Goal</strong>, <strong className="text-[#2B2740]">Optimization Goal</strong>, and <strong className="text-[#2B2740]">Brand Theme</strong>. Results appear separately from the 36-metric audit score.
+                                    </p>
+                                    <p>
+                                      Any criterion marked <span className="text-[#B42318] font-semibold">✕</span> is automatically included in the AI&apos;s instructions for the next optimization round.
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 ${badgeStyle}`}>
+                              {statusLabel}
+                            </span>
+                          </div>
+                          {checks.length > 0 ? (
+                            <ul className="space-y-1.5">
+                              {checks.map((chk, idx) => (
+                                <li key={idx} className="flex items-start gap-1.5 text-[11px] leading-snug">
+                                  {chk.met ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#1D5B47] shrink-0 mt-0.5" />
+                                  ) : (
+                                    <XCircle className="w-3.5 h-3.5 text-[#B42318] shrink-0 mt-0.5" />
+                                  )}
+                                  <div className="min-w-0">
+                                    <span className={chk.met ? 'text-[#2B2740]' : 'text-[#7D2E1D] font-medium'}>
+                                      {chk.label}
+                                    </span>
+                                    {chk.note && (
+                                      <div className="text-[10px] text-[#5E5A78] mt-0.5">{chk.note}</div>
+                                    )}
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            gr.missingPoints.length > 0 && (
+                              <ul className="space-y-1.5">
+                                {gr.missingPoints.map((pt, idx) => (
+                                  <li key={idx} className="flex items-start gap-1.5 text-[11px] leading-snug">
+                                    <XCircle className="w-3.5 h-3.5 text-[#B42318] shrink-0 mt-0.5" />
+                                    <span className="text-[#7D2E1D]">{pt}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )
+                          )}
+                          {gr.goalEvidence && (
+                            <details>
+                              <summary className="cursor-pointer text-[10px] text-[#5E5A78] hover:text-[#2B2740]">
+                                Goal summary
+                              </summary>
+                              <p className="mt-1 text-[10px] text-[#5E5A78] leading-relaxed">
+                                {gr.goalEvidence}
+                              </p>
+                            </details>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {activeSnapshot.goalReview && activeSnapshot.vlmReview && (
+                      <div className="border-t border-[#F0EAFF]" />
+                    )}
+
+                    {activeSnapshot.vlmReview && (() => {
+                      const vr = activeSnapshot.vlmReview;
+                      const sentences = vr.critique.match(/[^.!?]+[.!?]+/g) || [vr.critique];
+                      let shortTakeaway = sentences[0].trim();
+                      if (sentences[1] && shortTakeaway.length + sentences[1].trim().length + 1 <= 150) {
+                        shortTakeaway = `${shortTakeaway} ${sentences[1].trim()}`;
+                      }
+                      const vlmBadgeStyle =
+                        vr.verdict === 'approve'
+                          ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                          : vr.verdict === 'warn'
+                            ? 'bg-[#FEF3C7] text-[#92400E]'
+                            : vr.verdict === 'reject'
+                              ? 'bg-[#FFDECF] text-[#9A3412]'
+                              : 'bg-[#F3F0F8] text-[#5E5A78]';
+                      return (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div
+                              onMouseEnter={() => setVisualReviewTipOpen(true)}
+                              onMouseLeave={() => setVisualReviewTipOpen(false)}
+                              className="relative inline-flex items-center gap-1"
+                            >
+                              <span className="text-[11px] font-bold text-[#2B2740]">
+                                {vr.verdict === 'reject' ? 'Visual Failed' : 'Visual Review'}
+                              </span>
+                              <button
+                                type="button"
+                                onFocus={() => setVisualReviewTipOpen(true)}
+                                onBlur={() => setVisualReviewTipOpen(false)}
+                                aria-label="How Visual Review works"
+                                aria-expanded={visualReviewTipOpen}
+                                style={{ minHeight: 16, minWidth: 16, padding: 0 }}
+                                className="inline-flex items-center justify-center rounded-full text-[#9B95B0] hover:text-[#5E5A78] transition-colors"
+                              >
+                                <HelpCircle className="w-3 h-3" />
+                              </button>
+                              {visualReviewTipOpen && (
+                                <div className="absolute left-0 top-full pt-1.5 w-60 z-40">
+                                  <div className="rounded-xl bg-white border border-[#E6DFF3] shadow-xl p-3 text-[10px] text-[#5E5A78] space-y-1.5 leading-relaxed">
+                                    <div className="text-[11px] font-semibold text-[#2B2740]">
+                                      How Visual Review works
+                                    </div>
+                                    <p>
+                                      AI compares the before and after screenshots to check for overlaps, clipped content, broken layouts, and changes to visible labels or brand colors.
+                                    </p>
+                                    <p>
+                                      The system also uses rule-based checks to reject changes that hide content to pass the audit.
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 ${vlmBadgeStyle}`}>
+                              {vr.verdict === 'approve'
+                                ? 'Passed'
+                                : vr.verdict === 'warn'
+                                  ? 'Needs review'
+                                  : vr.verdict === 'reject'
+                                    ? 'Rejected'
+                                    : 'Unavailable'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#2B2740] leading-snug">
+                            {shortTakeaway}
+                          </p>
+                          <details>
+                            <summary className="cursor-pointer text-[10px] text-[#5E5A78] hover:text-[#2B2740]">
+                              Review details
+                            </summary>
+                            <div className="mt-1.5 space-y-2.5 text-[10px] text-[#5E5A78] pt-1.5 border-t border-[#F0EAFF]">
+                              <div className="flex flex-wrap items-center gap-1">
+                                {vr.visualScore !== undefined && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#F0EAFF] text-[#5F43A3] font-semibold">
+                                    Visual {vr.visualScore}/5
+                                  </span>
+                                )}
+                                {vr.semanticPass !== undefined && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded font-semibold ${
+                                      vr.semanticPass
+                                        ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                                        : 'bg-[#FFDECF] text-[#9A3412]'
+                                    }`}
+                                  >
+                                    {vr.semanticPass ? 'Semantic OK' : 'Semantic Issue'}
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-semibold ${
+                                    vr.guardPassed !== false
+                                      ? 'bg-[#F3F0F8] text-[#2B2740]'
+                                      : 'bg-[#FFDECF] text-[#9A3412]'
+                                  }`}
+                                >
+                                  {vr.guardPassed !== false ? 'Guard passed' : 'Guard failed'}
+                                </span>
+                                {vr.viewportEvaluated && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#FBF9FF] border border-[#E6DFF3] font-mono text-[#5E5A78]">
+                                    {vr.viewportEvaluated}
+                                  </span>
+                                )}
+                              </div>
+
+                              {vr.critique.trim() !== shortTakeaway.trim() && (
+                                <div className="space-y-0.5">
+                                  <div className="font-semibold text-[#2B2740]">Full critique</div>
+                                  <p className="leading-relaxed">{vr.critique}</p>
+                                </div>
+                              )}
+
+                              {activeSnapshot.notes &&
+                                !activeSnapshot.notes.startsWith(vr.critique) && (() => {
+                                  const parts = activeSnapshot.notes
+                                    .split(/\s*•\s*/)
+                                    .map((s) => s.trim())
+                                    .filter(Boolean);
+                                  if (parts.length === 0) return null;
+                                  const [summaryLine, ...bulletItems] = parts;
+                                  return (
+                                    <div className="space-y-1">
+                                      <div className="font-semibold text-[#2B2740]">Changes applied</div>
+                                      <p className="leading-relaxed text-[#2B2740]/90">{summaryLine}</p>
+                                      {bulletItems.length > 0 && (
+                                        <ul className="list-disc pl-4 space-y-1 text-[#5E5A78] leading-relaxed">
+                                          {bulletItems.map((pt, idx) => (
+                                            <li key={idx}>{pt}</li>
+                                          ))}
+                                        </ul>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                            </div>
+                          </details>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {/* Block 2: Fixed checks (open by default) */}
+                {activeSnapshot.resolvedIds.length > 0 && (
+                  <details open className="group/fixed space-y-1.5">
+                    <summary className="cursor-pointer list-none text-[11px] font-medium text-[#1D5B47] flex items-center justify-between gap-1">
+                      <span className="inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#1D5B47]" />
+                        Fixed ({activeSnapshot.resolvedIds.length})
+                      </span>
+                      <ChevronDown className="w-3.5 h-3.5 text-[#5E5A78] transition-transform -rotate-90 group-open/fixed:rotate-0" />
+                    </summary>
+                    <div className="space-y-1 pt-1">
+                      {activeSnapshot.resolvedIds.map((id) => {
+                        const item = activeSnapshot.summary.items.find((i) => i.id === id);
+                        const cleanTitle = (item?.title || metricTitleMap.get(id) || id).replace(/\s*\(320px\)$/i, '');
+                        const isHighlighted = highlightedMetricId === id;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => {
+                              setHighlightedMetricId((prev) => (prev === id ? null : id));
+                              if (id === 'reflow') {
+                                selectViewportPreset('mobile');
+                              }
+                            }}
+                            className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${
+                              isHighlighted
+                                ? 'bg-[#F0EAFF] border-[#7052B8]'
+                                : 'bg-white border-[#E6DFF3] hover:bg-[#F3F0F8]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="font-medium text-[#2B2740] truncate">{cleanTitle}</span>
+                              {item?.priority && (
+                                <span className="text-[10px] font-mono text-[#5E5A78] shrink-0">
+                                  {item.priority}
+                                </span>
+                              )}
+                            </div>
+                            {item?.measuredSummary && (
+                              <div className="text-[10px] text-[#5E5A78] mt-0.5 line-clamp-2">
+                                {item.measuredSummary}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </details>
+                )}
+
+                {/* Block 3: Remaining Issues (Must Fix vs Needs Review) */}
                 {remainingIssues.length === 0 ? (
                   <div className="text-[11px] text-[#7052B8]">All applicable metrics passed!</div>
                 ) : (
                   <div className="space-y-3">
                     {failIssues.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-[#9A3412] flex items-center gap-1">
-                          <XCircle className="w-3.5 h-3.5 text-[#B42318]" />
-                          Needs Fix ({failIssues.length})
-                        </div>
-                        <div className="space-y-1">
+                      <details open className="group/fix space-y-1.5">
+                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#9A3412] flex items-center justify-between gap-1">
+                          <span className="inline-flex items-center gap-1">
+                            <XCircle className="w-3.5 h-3.5 text-[#B42318]" />
+                            Needs Fix ({failIssues.length})
+                          </span>
+                          <ChevronDown className="w-3.5 h-3.5 text-[#5E5A78] transition-transform -rotate-90 group-open/fix:rotate-0" />
+                        </summary>
+                        <div className="space-y-1 pt-1">
                           {failIssues.map((item) => {
                             const isActive = highlightedMetricId === item.id;
                             return (
@@ -1870,16 +2385,19 @@ export function StudioCanvas({
                             );
                           })}
                         </div>
-                      </div>
+                      </details>
                     )}
 
                     {reviewIssues.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-[#1E4675] flex items-center gap-1">
-                          <AlertTriangle className="w-3.5 h-3.5 text-[#1E4675]" />
-                          Needs Review ({reviewIssues.length})
-                        </div>
-                        <div className="space-y-1">
+                      <details open className="group/review space-y-1.5">
+                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#92400E] flex items-center justify-between gap-1">
+                          <span className="inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" />
+                            Needs Review ({reviewIssues.length})
+                          </span>
+                          <ChevronDown className="w-3.5 h-3.5 text-[#5E5A78] transition-transform -rotate-90 group-open/review:rotate-0" />
+                        </summary>
+                        <div className="space-y-1 pt-1">
                           {reviewIssues.map((item) => {
                             const isActive = highlightedMetricId === item.id;
                             return (
@@ -1905,7 +2423,7 @@ export function StudioCanvas({
                             );
                           })}
                         </div>
-                      </div>
+                      </details>
                     )}
                   </div>
                 )}
@@ -1926,7 +2444,6 @@ export function StudioCanvas({
                   </div>
                 )}
 
-                {/* Technical JSON Patch collapsed by default */}
                 {activeSnapshot.appliedPatch && (
                   <details className="pt-1 border-t border-[#E6DFF3]">
                     <summary className="cursor-pointer text-[11px] text-[#5E5A78] hover:text-[#2B2740]">
@@ -1999,7 +2516,7 @@ export function StudioCanvas({
                 onClick={onBackToInput}
                 className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[11px] font-medium text-[#2B2740] transition-colors"
               >
-                Batch Overview
+                Summary
               </button>
             )}
             <button

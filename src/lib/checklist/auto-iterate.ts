@@ -2,7 +2,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import * as cheerio from 'cheerio';
 import { z } from 'zod';
 import { runFullChecklistAudit } from './dom-evaluators';
-import { runVlmJudge } from './vlm-judge';
+import { runVlmGoalJudge, runVlmJudge } from './vlm-judge';
 export { buildBatchAuditReport } from './aggregator';
 import type {
   AuditContextInput,
@@ -674,6 +674,7 @@ export async function runAutoIterationLoop(input: {
   let lastFailedAttempt:
     | { notes: string; patch?: ChecklistJsonPatch; regressedIds: string[] }
     | undefined;
+  let pendingGoalGaps: string[] = [];
 
   const baseStats = countTargetStatus(baseline.summary);
   if (baseStats.targetTotal === 0 || baseStats.targetPassed === baseStats.targetTotal) {
@@ -690,10 +691,23 @@ export async function runAutoIterationLoop(input: {
   for (let step = 1; step <= maxIterations; step++) {
     const baseIdx = bestIdx;
     const base = iterations[baseIdx];
+    const effectiveContext =
+      pendingGoalGaps.length > 0
+        ? {
+            ...input.context,
+            customPrompt: [
+              input.context?.customPrompt,
+              `Address remaining goal gaps from previous round: ${pendingGoalGaps.join('; ')}`,
+            ]
+              .filter(Boolean)
+              .join(' | '),
+          }
+        : input.context;
+
     const fixed = await generatePatchWithLlm(
       base.html,
       base.summary.priorityList,
-      input.context,
+      effectiveContext,
       input.prioritizedMetricIds,
       step,
       lastFailedAttempt
@@ -729,19 +743,26 @@ export async function runAutoIterationLoop(input: {
       (resolvedIds.includes('reflow') || Boolean(input.prioritizedMetricIds?.includes('reflow'))) &&
       Boolean(bestMobile320ScreenshotBase64 && evaluated.mobile320ScreenshotBase64);
 
-    const vlmReview = gate1Accepted
-      ? await runVlmJudge({
-        beforeScreenshotBase64: useMobile320Evidence
-          ? bestMobile320ScreenshotBase64
-          : bestScreenshotBase64,
-        afterScreenshotBase64: useMobile320Evidence
-          ? evaluated.mobile320ScreenshotBase64
-          : evaluated.screenshotBase64,
-        viewportEvaluated: useMobile320Evidence ? '320x640' : '1280x800',
-        appliedPatch: fixed.patch,
-        context: input.context,
-      })
-      : undefined;
+    const [vlmReview, goalReview] = gate1Accepted
+      ? await Promise.all([
+          runVlmJudge({
+            beforeScreenshotBase64: useMobile320Evidence
+              ? bestMobile320ScreenshotBase64
+              : bestScreenshotBase64,
+            afterScreenshotBase64: useMobile320Evidence
+              ? evaluated.mobile320ScreenshotBase64
+              : evaluated.screenshotBase64,
+            viewportEvaluated: useMobile320Evidence ? '320x640' : '1280x800',
+            appliedPatch: fixed.patch,
+            context: input.context,
+          }),
+          runVlmGoalJudge({
+            beforeScreenshotBase64: bestScreenshotBase64,
+            afterScreenshotBase64: evaluated.screenshotBase64,
+            context: input.context,
+          }),
+        ])
+      : [undefined, undefined];
 
     const accepted = gate1Accepted && vlmReview?.verdict !== 'reject';
     const failureNotes = desktopOverflowRegressed
@@ -770,6 +791,7 @@ export async function runAutoIterationLoop(input: {
       notes: accepted ? fixed.notes : failureNotes,
       appliedPatch: fixed.patch,
       vlmReview,
+      goalReview,
       usage: fixed.usage,
     };
     iterations.push(snapshot);
@@ -780,6 +802,8 @@ export async function runAutoIterationLoop(input: {
       bestMobile320ScreenshotBase64 = evaluated.mobile320ScreenshotBase64;
       staleCount = 0;
       lastFailedAttempt = undefined;
+      pendingGoalGaps =
+        goalReview && goalReview.goalStatus !== 'met' ? goalReview.missingPoints : [];
     } else {
       staleCount++;
       lastFailedAttempt = {

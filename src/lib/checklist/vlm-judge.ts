@@ -1,12 +1,26 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
-import type { AuditContextInput, ChecklistJsonPatch, VlmReviewSummary } from './types';
+import type { AuditContextInput, ChecklistJsonPatch, GoalAlignmentReview, VlmReviewSummary } from './types';
 
 const VlmVerdictSchema = z.object({
   verdict: z.enum(['approve', 'warn', 'reject']),
   visualScore: z.number().min(1).max(5),
   semanticPass: z.boolean(),
   critique: z.string().min(1).max(400),
+});
+
+const GoalCheckItemSchema = z.object({
+  label: z.string().min(1).max(240),
+  met: z.boolean(),
+  note: z.string().max(300).nullish(),
+});
+
+const GoalJudgeSchema = z.object({
+  goalStatus: z.enum(['met', 'partial', 'missed']),
+  goalScore: z.number().min(1).max(5).nullish(),
+  goalChecks: z.array(GoalCheckItemSchema).min(1).max(8),
+  goalEvidence: z.string().min(1).max(800),
+  missingPoints: z.array(z.string().min(1).max(300)).max(8).default([]),
 });
 
 const GENERIC_PLACEHOLDER_LABEL_RE = /^(image|img|photo|picture|icon|logo|graphic|button|btn|link|click here|untitled)$/i;
@@ -69,7 +83,8 @@ function extractJsonObject(text: string): unknown | null {
 function buildJudgePrompt(
   patch: ChecklistJsonPatch,
   viewportEvaluated: '1280x800' | '320x640',
-  context?: AuditContextInput
+  context?: AuditContextInput,
+  changeSummary?: string
 ): string {
   const contextText = [
     context?.productGoal ? `Product Goal: ${context.productGoal}` : '',
@@ -79,16 +94,21 @@ function buildJudgePrompt(
     .filter(Boolean)
     .join(' | ');
 
+  const hasPatchDetails =
+    (patch.cssAdditions?.length || 0) > 0 || (patch.attributePatches?.length || 0) > 0;
+  const patchSection =
+    !hasPatchDetails && changeSummary?.trim()
+      ? `Applied Redesign Summary:\n- Full HTML/CSS redesign applied: ${changeSummary.trim()}`
+      : `Applied Patch Summary:\n- CSS rules added: ${(patch.cssAdditions || []).slice(0, 8).join(' | ') || 'none'}\n- Attribute updates: ${JSON.stringify((patch.attributePatches || []).slice(0, 8))}`;
+
   return `You are a Senior Design QA Judge reviewing a before/after UI optimization at ${viewportEvaluated} viewport.
-Compare Image 1 (BEFORE) and Image 2 (AFTER) along with the applied patch.
+Compare Image 1 (BEFORE) and Image 2 (AFTER) along with the applied changes.
 ${contextText ? `Context: ${contextText}` : ''}
 
-Applied Patch Summary:
-- CSS rules added: ${(patch.cssAdditions || []).slice(0, 8).join(' | ') || 'none'}
-- Attribute updates: ${JSON.stringify((patch.attributePatches || []).slice(0, 8))}
+${patchSection}
 
 Evaluate TWO dimensions:
-1. Semantic Accuracy (semanticPass): Do any new alt / aria-label / semantic updates make sense for the actual UI elements?
+1. Semantic Accuracy (semanticPass): Do any new alt / aria-label / visible label / semantic updates make sense for the actual UI elements?
 2. Visual Integrity (visualScore 1-5): At ${viewportEvaluated}, does the layout remain clean, non-overlapping, unclipped, and faithful to the brand palette?
 
 Return ONLY valid JSON:
@@ -101,49 +121,18 @@ Return ONLY valid JSON:
 Use "reject" ONLY if the patch visibly broke the layout, clipped/obscured content, ruined brand colors, or added clearly wrong/nonsensical labels.`;
 }
 
-/**
- * Layer 2 Multimodal VLM Judge: evaluates visual integrity & semantic quality
- * of Before vs After screenshots after passing Layer 1 deterministic checks.
- * Never fabricates VLM scores when no multimodal VLM response is obtained.
- */
-export async function runVlmJudge(input: {
-  beforeScreenshotBase64?: string;
-  afterScreenshotBase64?: string;
-  viewportEvaluated?: '1280x800' | '320x640';
-  appliedPatch: ChecklistJsonPatch;
-  context?: AuditContextInput;
-}): Promise<VlmReviewSummary> {
-  const viewportEvaluated = input.viewportEvaluated || '1280x800';
-  const guard = runDeterministicPatchAntiGamingGuard(input.appliedPatch);
-  if (!guard.passed) {
-    return {
-      verdict: 'reject',
-      guardPassed: false,
-      viewportEvaluated,
-      critique: guard.reason || 'Patch rejected by deterministic anti-gaming guard.',
-      provider: 'deterministic-guard',
-    };
-  }
-
-  const { beforeScreenshotBase64, afterScreenshotBase64 } = input;
-  if (!beforeScreenshotBase64 || !afterScreenshotBase64) {
-    return {
-      verdict: 'unavailable',
-      guardPassed: true,
-      viewportEvaluated,
-      critique: 'Deterministic guard passed. Visual review unavailable (screenshots not captured).',
-      provider: 'deterministic-guard',
-    };
-  }
-
-  const prompt = buildJudgePrompt(input.appliedPatch, viewportEvaluated, input.context);
-
+async function callMultimodalVisionJson(
+  prompt: string,
+  beforeScreenshotBase64: string,
+  afterScreenshotBase64: string
+): Promise<{ raw: unknown; provider: 'openai-vision' | 'gemini-vision'; model: string } | null> {
   const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
   const cpeBase =
     (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
     'https://gateway.ai.cpe.kmutt.ac.th/v1';
   const vlmModel =
     (process.env.VLM_MODEL || process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
+
   if (cpeKey && cpeBase && vlmModel) {
     try {
       const endpoint = cpeBase.endsWith('/chat/completions')
@@ -176,20 +165,12 @@ export async function runVlmJudge(input: {
         const json = await response.json();
         const rawText = json?.choices?.[0]?.message?.content;
         if (typeof rawText === 'string') {
-          const parsed = VlmVerdictSchema.safeParse(extractJsonObject(rawText));
-          if (parsed.success) {
-            return {
-              ...parsed.data,
-              guardPassed: true,
-              viewportEvaluated,
-              provider: 'openai-vision',
-              model: vlmModel,
-            };
-          }
+          const obj = extractJsonObject(rawText);
+          if (obj) return { raw: obj, provider: 'openai-vision', model: vlmModel };
         }
       }
     } catch {
-      // Fall through to Gemini or unavailable state
+      // Fall through to Gemini or null
     }
   }
 
@@ -215,18 +196,69 @@ export async function runVlmJudge(input: {
           responseMimeType: 'application/json',
         },
       });
-      const parsed = VlmVerdictSchema.safeParse(extractJsonObject(res.response.text()));
-      if (parsed.success) {
-        return {
-          ...parsed.data,
-          guardPassed: true,
-          viewportEvaluated,
-          provider: 'gemini-vision',
-          model: modelName,
-        };
-      }
+      const obj = extractJsonObject(res.response.text());
+      if (obj) return { raw: obj, provider: 'gemini-vision', model: modelName };
     } catch {
-      // Fall through to unavailable state
+      // Fall through to null
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Layer 2 Multimodal VLM Judge: evaluates visual integrity & semantic quality
+ * of Before vs After screenshots after passing Layer 1 deterministic checks.
+ * Never fabricates VLM scores when no multimodal VLM response is obtained.
+ */
+export async function runVlmJudge(input: {
+  beforeScreenshotBase64?: string;
+  afterScreenshotBase64?: string;
+  viewportEvaluated?: '1280x800' | '320x640';
+  appliedPatch: ChecklistJsonPatch;
+  changeSummary?: string;
+  context?: AuditContextInput;
+}): Promise<VlmReviewSummary> {
+  const viewportEvaluated = input.viewportEvaluated || '1280x800';
+  const guard = runDeterministicPatchAntiGamingGuard(input.appliedPatch);
+  if (!guard.passed) {
+    return {
+      verdict: 'reject',
+      guardPassed: false,
+      viewportEvaluated,
+      critique: guard.reason || 'Patch rejected by deterministic anti-gaming guard.',
+      provider: 'deterministic-guard',
+    };
+  }
+
+  const { beforeScreenshotBase64, afterScreenshotBase64 } = input;
+  if (!beforeScreenshotBase64 || !afterScreenshotBase64) {
+    return {
+      verdict: 'unavailable',
+      guardPassed: true,
+      viewportEvaluated,
+      critique: 'Deterministic guard passed. Visual review unavailable (screenshots not captured).',
+      provider: 'deterministic-guard',
+    };
+  }
+
+  const prompt = buildJudgePrompt(
+    input.appliedPatch,
+    viewportEvaluated,
+    input.context,
+    input.changeSummary
+  );
+  const res = await callMultimodalVisionJson(prompt, beforeScreenshotBase64, afterScreenshotBase64);
+  if (res) {
+    const parsed = VlmVerdictSchema.safeParse(res.raw);
+    if (parsed.success) {
+      return {
+        ...parsed.data,
+        guardPassed: true,
+        viewportEvaluated,
+        provider: res.provider,
+        model: res.model,
+      };
     }
   }
 
@@ -236,5 +268,88 @@ export async function runVlmJudge(input: {
     viewportEvaluated,
     critique: 'Deterministic guard passed. Visual review unavailable (no multimodal VLM response).',
     provider: 'deterministic-guard',
+  };
+}
+
+/**
+ * Evaluates whether the redesigned UI visually achieves the user's Product Goal
+ * and Optimization Goal independently of the 36-metric checklist score.
+ */
+export async function runVlmGoalJudge(input: {
+  beforeScreenshotBase64?: string;
+  afterScreenshotBase64?: string;
+  context?: AuditContextInput;
+}): Promise<GoalAlignmentReview | undefined> {
+  const productGoal = input.context?.productGoal?.trim();
+  const optimizationGoal = input.context?.customPrompt?.trim();
+  const theme = input.context?.theme?.trim();
+  const targetAudience = input.context?.targetAudience?.trim();
+
+  if (!productGoal && !optimizationGoal && !theme) return undefined;
+  if (!input.beforeScreenshotBase64 || !input.afterScreenshotBase64) return undefined;
+
+  const goalLines = [
+    productGoal ? `- Product Goal: ${productGoal}` : '',
+    optimizationGoal ? `- Optimization Goal: ${optimizationGoal}` : '',
+    theme ? `- Brand / Theme: ${theme}` : '',
+    targetAudience ? `- Target Audience: ${targetAudience}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const prompt = `You are a Senior Product Designer evaluating whether an AI-generated UI redesign actually achieved the user's stated goals.
+Compare Image 1 (BEFORE) and Image 2 (AFTER).
+
+User Goals:
+${goalLines}
+
+Evaluate ONLY goal alignment (separate from accessibility checklist rules):
+- Break the user's stated goals into 2 to 6 concrete visual checklist items ("goalChecks"), each with:
+  - "label": short requirement (max 10 words, e.g. "Primary CTA uses high-contrast brand blue")
+  - "met": true if clearly achieved in AFTER, false otherwise
+  - "note": optional brief visual observation (max 15 words)
+- "goalStatus": "met" if all checks are met, "partial" if some are met, or "missed" if none are met.
+- "goalEvidence": 1-2 concise sentences citing specific visual evidence in AFTER.
+- "missingPoints": short actionable list of unmet items (empty [] if all met).
+
+Return ONLY valid JSON:
+{
+  "goalStatus": "met" | "partial" | "missed",
+  "goalChecks": [
+    { "label": "...", "met": true, "note": "..." },
+    { "label": "...", "met": false, "note": "..." }
+  ],
+  "goalEvidence": "...",
+  "missingPoints": ["..."]
+}`;
+
+  const res = await callMultimodalVisionJson(
+    prompt,
+    input.beforeScreenshotBase64,
+    input.afterScreenshotBase64
+  );
+  if (!res) return undefined;
+
+  const parsed = GoalJudgeSchema.safeParse(res.raw);
+  if (!parsed.success) return undefined;
+
+  const checks = parsed.data.goalChecks.map((c) => ({
+    label: c.label,
+    met: c.met,
+    note: c.note || undefined,
+  }));
+  const metCount = checks.filter((c) => c.met).length;
+  const computedStatus: GoalAlignmentReview['goalStatus'] =
+    metCount === checks.length ? 'met' : metCount > 0 ? 'partial' : 'missed';
+  const unmetLabels = checks.filter((c) => !c.met).map((c) => (c.note ? `${c.label} (${c.note})` : c.label));
+
+  return {
+    goalStatus: computedStatus,
+    goalScore: parsed.data.goalScore ?? Math.max(1, Math.round((metCount / checks.length) * 5)),
+    goalChecks: checks,
+    goalEvidence: parsed.data.goalEvidence,
+    missingPoints: unmetLabels.length > 0 ? unmetLabels : parsed.data.missingPoints,
+    provider: res.provider,
+    model: res.model,
   };
 }
