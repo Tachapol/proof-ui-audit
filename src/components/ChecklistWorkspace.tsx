@@ -27,6 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { buildBatchAuditReport } from '@/lib/checklist/aggregator';
+import { buildPilotFixturesBundle } from '@/fixtures/pilot-static-html';
 import {
   FigmaReviewCanvas,
   type CanvasCompareMode,
@@ -177,7 +178,9 @@ export function ChecklistWorkspace({
   const [selectedPage, setSelectedPage] = useState<string>('untitled.html');
   const [htmlInput, setHtmlInput] = useState<string>('');
   const [usingExample, setUsingExample] = useState<boolean>(false);
+  const [isPastingHtml, setIsPastingHtml] = useState<boolean>(false);
   const [isDetectingContext, setIsDetectingContext] = useState<boolean>(false);
+  const pasteTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [uploadedProject, setUploadedProject] = useState<{
     name: string;
     files: Record<string, string>;
@@ -923,6 +926,7 @@ export function ChecklistWorkspace({
     const firstPage = htmlPages[0];
     const bundled = bundleUploadedHtml(firstPage, files);
     setUsingExample(false);
+    setIsPastingHtml(false);
     setUploadedProject({ name: rootFolderName, files, htmlPages });
     setSelectedPage(firstPage);
     setHtmlInput(bundled);
@@ -937,6 +941,7 @@ export function ChecklistWorkspace({
 
   const loadBookingExample = async () => {
     setUploadedProject(null);
+    setIsPastingHtml(false);
     setUsingExample(true);
     const defaultPage = baselinePages[0] || 'index.html';
     setSelectedPage(defaultPage);
@@ -958,9 +963,26 @@ export function ChecklistWorkspace({
     }
   };
 
+  const loadPilotFixtures = () => {
+    const bundle = buildPilotFixturesBundle();
+    const firstPage = bundle.htmlPages[0];
+    setUsingExample(false);
+    setIsPastingHtml(false);
+    setUploadedProject(bundle);
+    setSelectedPage(firstPage);
+    setHtmlInput(bundle.files[firstPage]);
+    setBaselineViewMode('preview');
+    setResult(null);
+    setBatchReport(null);
+    setPriorityOrder([]);
+    setReviewedMetricIds(new Set());
+    setError('');
+  };
+
   const clearWorkspaceInput = () => {
     setUploadedProject(null);
     setUsingExample(false);
+    setIsPastingHtml(false);
     setSelectedPage('untitled.html');
     setHtmlInput('');
     setResult(null);
@@ -1197,18 +1219,31 @@ export function ChecklistWorkspace({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-white">Input &amp; Context</span>
-                {baselinePages.length > 0 && !usingExample && !uploadedProject && !htmlInput.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => void loadBookingExample()}
-                    className="!min-h-0 !min-w-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#1e1e1e] border border-white/[0.08] hover:bg-[#383838] text-[11px] text-[#b4b4b4] hover:text-white transition-colors"
-                    title="Load sample Booking pages"
-                  >
-                    <Sparkles className="w-3 h-3 text-[#10a37f]" />
-                    Example: Booking
-                  </button>
+                {!usingExample && !uploadedProject && !htmlInput.trim() && !isPastingHtml && (
+                  <>
+                    {baselinePages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void loadBookingExample()}
+                        className="!min-h-0 !min-w-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#1e1e1e] border border-white/[0.08] hover:bg-[#383838] text-[11px] text-[#b4b4b4] hover:text-white transition-colors"
+                        title="Load sample Booking pages"
+                      >
+                        <Sparkles className="w-3 h-3 text-[#10a37f]" />
+                        Example: Booking
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={loadPilotFixtures}
+                      className="!min-h-0 !min-w-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#1e1e1e] border border-white/[0.08] hover:bg-[#383838] text-[11px] text-[#b4b4b4] hover:text-white transition-colors"
+                      title="Load all 12 Pilot Fixtures (UI-01 to UI-12)"
+                    >
+                      <Layers className="w-3 h-3 text-[#10a37f]" />
+                      Pilot Fixtures (UI-01–12)
+                    </button>
+                  </>
                 )}
-                {(uploadedProject || usingExample || htmlInput.trim().length > 0) && (
+                {(uploadedProject || usingExample || isPastingHtml || htmlInput.trim().length > 0) && (
                   <button
                     type="button"
                     onClick={clearWorkspaceInput}
@@ -1223,7 +1258,7 @@ export function ChecklistWorkspace({
             </div>
 
             {/* Upload Source Code Section (hidden once files/example/HTML are loaded) */}
-            {!uploadedProject && !usingExample && !htmlInput.trim() && (
+            {!uploadedProject && !usingExample && !isPastingHtml && !htmlInput.trim() && (
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1250,7 +1285,14 @@ export function ChecklistWorkspace({
                       or{' '}
                       <button
                         type="button"
-                        onClick={() => setBaselineViewMode('code')}
+                        onClick={() => {
+                          setIsPastingHtml(true);
+                          setBaselineViewMode('code');
+                          window.setTimeout(() => {
+                            pasteTextareaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            pasteTextareaRef.current?.focus();
+                          }, 50);
+                        }}
                         className="!min-h-0 !min-w-0 underline text-[#9b9b9b] hover:text-white transition-colors"
                       >
                         Paste HTML
@@ -1458,7 +1500,7 @@ export function ChecklistWorkspace({
               </div>
             </div>
 
-            {(htmlInput.trim() || baselineViewMode === 'code') && (
+            {(htmlInput.trim() || isPastingHtml || baselineViewMode === 'code') && (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1595,6 +1637,7 @@ export function ChecklistWorkspace({
                   </div>
                 ) : (
                   <textarea
+                    ref={pasteTextareaRef}
                     value={htmlInput}
                     onChange={(e) => setHtmlInput(e.target.value)}
                     rows={18}

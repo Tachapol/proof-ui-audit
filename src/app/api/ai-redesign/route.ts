@@ -5,7 +5,7 @@ import { runFreeformAiRedesign } from '@/lib/checklist/freeform-redesign';
 export const maxDuration = 300;
 
 const FreeformRedesignRequestSchema = z.object({
-  html: z.string().min(20).max(500_000),
+  html: z.string().min(20).max(5_000_000),
   context: z
     .object({
       productGoal: z.string().max(500).optional(),

@@ -57,16 +57,21 @@ function extractJsonFromResponse(text: string): unknown | null {
 }
 
 /**
- * Strips only heavy inline <script> bodies; keeps CSS intact so the LLM
- * can inspect exact class names, widths, and colors causing reflow or contrast fails.
+ * Strips heavy inline <script> bodies and inline base64 data URLs; keeps HTML/CSS intact
+ * so the LLM can inspect exact class names, widths, and colors across the full page.
  */
 function prepareHtmlForPrompt(html: string): string {
-  const withoutScripts = html.replace(
-    /<script\b[^>]*>[\s\S]*?<\/script>/gi,
-    '<script>/* [script preserved] */</script>'
-  );
-  return withoutScripts.length > 35_000
-    ? withoutScripts.slice(0, 35_000) + '\n<!-- [truncated] -->'
+  const withoutScripts = html
+    .replace(
+      /<script\b[^>]*>[\s\S]*?<\/script>/gi,
+      '<script>/* [script preserved] */</script>'
+    )
+    .replace(
+      /(data:image\/[a-zA-Z0-9.+-]+;base64,)[A-Za-z0-9+/=]+/gi,
+      '$1[omitted]'
+    );
+  return withoutScripts.length > 120_000
+    ? withoutScripts.slice(0, 120_000) + '\n<!-- [truncated] -->'
     : withoutScripts;
 }
 
@@ -449,12 +454,11 @@ async function generatePatchWithLlm(
     prioritizedMetricIds
   );
 
-  // Focus on top 6 issues; include needsReview only when explicitly confirmed by designer
-  const focusedIssues = (
+  // Send all selected/prioritized issues in priority order; include needsReview only when explicitly confirmed by designer
+  const focusedIssues =
     prioritizedMetricIds && prioritizedMetricIds.length > 0
       ? worksheet.issues
-      : worksheet.issues.filter((i) => i.status === 'fail')
-  ).slice(0, 6);
+      : worksheet.issues.filter((i) => i.status === 'fail');
   if (focusedIssues.length === 0) {
     const emptyPatch: ChecklistJsonPatch = { cssAdditions: [], attributePatches: [], notes: 'No failing issues to patch.' };
     return { html, patch: emptyPatch, mode: 'deterministic-fallback', notes: 'No failing metrics to patch.' };
