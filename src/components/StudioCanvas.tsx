@@ -54,7 +54,7 @@ const PRESET_DIMENSIONS: Record<CanvasViewportPreset, { width: number; height: n
 };
 
 function ChecklistStatusIcon({ status }: { status: ChecklistStatus }) {
-  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#1D5B47] shrink-0" />;
+  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#103E2E] shrink-0" />;
   if (status === 'fail') return <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />;
   if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />;
   return <MinusCircle className="w-4 h-4 text-[#9B95B0] shrink-0" />;
@@ -339,6 +339,60 @@ export function StudioCanvas({
 
   const [leftOpen, setLeftOpen] = useState<boolean>(true);
   const [rightOpen, setRightOpen] = useState<boolean>(true);
+  const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(310);
+  const rightDrawerWidthRef = useRef<number>(310);
+  const [isResizingRight, setIsResizingRight] = useState<boolean>(false);
+
+  const getRightDrawerMaxWidth = () => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const metricsScoreMax = Math.min(720, Math.max(420, Math.round(vw * 0.5)));
+    return Math.round(310 + (metricsScoreMax - 310) * 0.5);
+  };
+
+  const handleRightResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (rightPanelMode === 'checklist') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const target = e.currentTarget;
+    try {
+      target.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable
+    }
+    const startX = e.clientX;
+    const startWidth = rightDrawerWidthRef.current;
+    const maxWidth = getRightDrawerMaxWidth();
+    setIsResizingRight(true);
+
+    let rafId: number | null = null;
+    let latestWidth = startWidth;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = startX - moveEvent.clientX;
+      latestWidth = Math.max(310, Math.min(maxWidth, Math.round(startWidth + delta)));
+      rightDrawerWidthRef.current = latestWidth;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          setRightDrawerWidth(latestWidth);
+        });
+      }
+    };
+    const onUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      setRightDrawerWidth(latestWidth);
+      setIsResizingRight(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
   const [highlightedMetricId, setHighlightedMetricId] = useState<string | null>(null);
   const [showOnboardingTip, setShowOnboardingTip] = useState<boolean>(false);
   const [optimizeElapsedSec, setOptimizeElapsedSec] = useState<number>(0);
@@ -481,7 +535,10 @@ export function StudioCanvas({
       const leftPad = leftOpen ? 264 : 16;
       const viewportW = typeof window !== 'undefined' ? window.innerWidth : el.clientWidth;
       const checklistW = Math.min(720, Math.max(420, Math.round(viewportW * 0.5)));
-      const rightPad = rightOpen ? (isChecklistDrawerOpen ? checklistW + 24 : 334) : 16;
+      const activeRightW = isChecklistDrawerOpen
+        ? checklistW
+        : Math.min(checklistW, rightDrawerWidthRef.current);
+      const rightPad = rightOpen ? activeRightW + 24 : 16;
       const availW = Math.max(240, el.clientWidth - leftPad - rightPad);
       const availH = Math.max(360, el.clientHeight - 36);
 
@@ -878,7 +935,7 @@ export function StudioCanvas({
               setShowApproveBanner(true);
             }}
             className={`inline-flex items-center gap-1 h-7 px-3 rounded-xl text-[11px] font-semibold transition-colors ${approvedIter === activeSnapshot.iteration
-              ? 'bg-[#CDEFE3] text-[#1D5B47] border border-[#9FE2CA]'
+              ? 'bg-[#87E5B3] text-[#103E2E] border border-[#45B87D]'
               : 'bg-[#7052B8] hover:bg-[#5F43A3] text-white'
               }`}
           >
@@ -928,7 +985,9 @@ export function StudioCanvas({
               transformOrigin: 'top left',
             }}
             className={`absolute top-0 left-0 flex items-start gap-10 ${
-              isPanning || isSliding || isResizing
+              isResizingRight ? 'pointer-events-none' : ''
+            } ${
+              isPanning || isSliding || isResizing || isResizingRight
                 ? 'transition-none'
                 : 'transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
             }`}
@@ -1132,10 +1191,10 @@ export function StudioCanvas({
                         <span className="font-medium text-[#2B2740] whitespace-nowrap">{it.label}</span>
                         <span
                           className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded shrink-0 ${it.summary.passRate >= 80
-                            ? 'text-[#1D5B47] bg-[#CDEFE3]'
+                            ? 'text-[#103E2E] bg-[#87E5B3]'
                             : it.summary.passRate >= 60
-                              ? 'text-[#92400E] bg-[#FEF3C7]'
-                              : 'text-[#9A3412] bg-[#FFDECF]'
+                              ? 'text-[#783F04] bg-[#FEEAA7]'
+                              : 'text-[#7C2B1B] bg-[#FED7C3]'
                             }`}
                         >
                           {it.summary.passRate}%
@@ -1158,7 +1217,7 @@ export function StudioCanvas({
                             </span>
                           )}
                           {isRecommended && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#CDEFE3] text-[#1D5B47] font-medium whitespace-nowrap">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#87E5B3] text-[#103E2E] font-medium whitespace-nowrap">
                               Recommended
                             </span>
                           )}
@@ -1166,10 +1225,10 @@ export function StudioCanvas({
                             <span
                               className={`text-[10px] px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${
                                 it.goalReview.goalStatus === 'met'
-                                  ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                                  ? 'bg-[#87E5B3] text-[#103E2E]'
                                   : it.goalReview.goalStatus === 'partial'
-                                    ? 'bg-[#FEF3C7] text-[#92400E]'
-                                    : 'bg-[#FFDECF] text-[#9A3412]'
+                                    ? 'bg-[#FEEAA7] text-[#783F04]'
+                                    : 'bg-[#FED7C3] text-[#7C2B1B]'
                               }`}
                             >
                               {it.goalReview.goalStatus === 'met'
@@ -1180,7 +1239,7 @@ export function StudioCanvas({
                             </span>
                           )}
                           {isRejected && approvedIter !== it.iteration && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412] whitespace-nowrap">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FED7C3] text-[#7C2B1B] whitespace-nowrap">
                               Rejected
                             </span>
                           )}
@@ -1314,14 +1373,35 @@ export function StudioCanvas({
               width:
                 rightPanelMode === 'checklist'
                   ? 'clamp(420px, 50vw, 720px)'
-                  : '310px',
+                  : `${rightDrawerWidth}px`,
             }}
-            className={`cursor-default absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`cursor-default absolute top-3 right-3 bottom-3 z-30 rounded-xl bg-white/95 backdrop-blur border border-[#CFC4EC] shadow-2xl flex flex-col overflow-hidden ${
+              isResizingRight
+                ? 'transition-none select-none'
+                : 'transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            } ${
               rightOpen
                 ? 'translate-x-0 opacity-100'
                 : 'translate-x-full opacity-0 pointer-events-none'
             }`}
           >
+              {rightPanelMode !== 'checklist' && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize panel width"
+                  title="Drag to resize (double-click to toggle max/default)"
+                  onPointerDown={handleRightResizeStart}
+                  onDoubleClick={() => {
+                    const next = rightDrawerWidthRef.current > 320 ? 310 : getRightDrawerMaxWidth();
+                    rightDrawerWidthRef.current = next;
+                    setRightDrawerWidth(next);
+                  }}
+                  className="group/resize absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize z-40 flex items-center justify-center hover:bg-[#7052B8]/10 transition-colors"
+                >
+                  <div className="w-0.5 h-8 rounded-full bg-transparent group-hover/resize:bg-[#7052B8]/65 transition-colors" />
+                </div>
+              )}
               <div className="px-3 py-2 border-b border-[#E6DFF3] flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#2B2740]">
                   {rightPanelMode === 'checklist'
@@ -1613,7 +1693,7 @@ export function StudioCanvas({
                       )}
                     </div>
                     {selectedReviewCount > 0 && (
-                      <div className="p-2 rounded-lg bg-[#FEF3C7]/75 border border-[#FCD34D] text-[10px] text-[#92400E] leading-snug">
+                      <div className="p-2 rounded-lg bg-[#FEEAA7]/75 border border-[#E6AE35] text-[10px] text-[#783F04] leading-snug">
                         {selectedReviewCount} review item(s) require confirmation before fixing.
                       </div>
                     )}
@@ -1774,8 +1854,8 @@ export function StudioCanvas({
                                     <span
                                       className={`text-[9px] px-1.5 py-0.5 rounded font-semibold ${
                                         isNeedsReview
-                                          ? 'bg-[#FEF3C7] text-[#92400E]'
-                                          : 'bg-[#FFDECF] text-[#9A3412]'
+                                          ? 'bg-[#FEEAA7] text-[#783F04]'
+                                          : 'bg-[#FED7C3] text-[#7C2B1B]'
                                       }`}
                                     >
                                       {isNeedsReview ? 'Review' : 'Fail'}
@@ -1838,18 +1918,18 @@ export function StudioCanvas({
                       title="Click to filter passed metrics"
                       className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
                         metricsScoreFilter === 'pass'
-                          ? 'bg-[#CDEFE3] border-[#52B794] ring-1 ring-[#52B794] shadow-sm'
-                          : 'bg-[#CDEFE3] border-[#9EDAC4] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                          ? 'bg-[#87E5B3] border-[#45B87D] ring-1 ring-[#45B87D] shadow-sm'
+                          : 'bg-[#87E5B3] border-[#45B87D] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
                       }`}
                     >
-                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
+                      <span className="text-2xl font-bold text-[#103E2E] leading-none">
                         {activeSnapshot.summary.totalPassed}
                       </span>
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#2B2740] truncate">Pass</div>
+                        <div className="text-xs font-semibold text-[#103E2E] truncate">Pass</div>
                       </div>
                       <ChevronRight
-                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#1D5B47] transition-all duration-150 ${
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#103E2E] transition-all duration-150 ${
                           metricsScoreFilter === 'pass'
                             ? 'opacity-100 translate-x-0.5'
                             : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
@@ -1863,18 +1943,18 @@ export function StudioCanvas({
                       title="Click to filter failed metrics"
                       className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
                         metricsScoreFilter === 'fail'
-                          ? 'bg-[#FFDECF] border-[#E57A5C] ring-1 ring-[#E57A5C] shadow-sm'
-                          : 'bg-[#FFDECF] border-[#F3C6B6] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                          ? 'bg-[#FED7C3] border-[#E88B68] ring-1 ring-[#E88B68] shadow-sm'
+                          : 'bg-[#FED7C3] border-[#E88B68] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
                       }`}
                     >
-                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
+                      <span className="text-2xl font-bold text-[#B83B24] leading-none">
                         {activeSnapshot.summary.totalFailed}
                       </span>
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#2B2740] truncate">Needs fix</div>
+                        <div className="text-xs font-semibold text-[#B83B24] truncate">Needs fix</div>
                       </div>
                       <ChevronRight
-                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#7D2E1D] transition-all duration-150 ${
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#7C2B1B] transition-all duration-150 ${
                           metricsScoreFilter === 'fail'
                             ? 'opacity-100 translate-x-0.5'
                             : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
@@ -1888,18 +1968,18 @@ export function StudioCanvas({
                       title="Click to filter metrics needing review"
                       className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
                         metricsScoreFilter === 'needsReview'
-                          ? 'bg-[#FEF3C7] border-[#E5A93B] ring-1 ring-[#E5A93B] shadow-sm'
-                          : 'bg-[#FEF3C7] border-[#FCD34D] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                          ? 'bg-[#FEEAA7] border-[#E6AE35] ring-1 ring-[#E6AE35] shadow-sm'
+                          : 'bg-[#FEEAA7] border-[#E6AE35] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
                       }`}
                     >
-                      <span className="text-2xl font-bold text-[#2B2740] leading-none">
+                      <span className="text-2xl font-bold text-[#C27803] leading-none">
                         {activeSnapshot.summary.totalNeedsReview}
                       </span>
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#2B2740] truncate">Needs review</div>
+                        <div className="text-xs font-semibold text-[#C27803] truncate">Needs review</div>
                       </div>
                       <ChevronRight
-                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#92400E] transition-all duration-150 ${
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#783F04] transition-all duration-150 ${
                           metricsScoreFilter === 'needsReview'
                             ? 'opacity-100 translate-x-0.5'
                             : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
@@ -1983,9 +2063,9 @@ export function StudioCanvas({
                                     const cardTone = isHighlighted
                                       ? 'bg-[#F0EAFF] border-[#7052B8]'
                                       : item.status === 'fail'
-                                        ? 'bg-[#FFF8F6] border-[#F3C6B6] hover:bg-[#FFDECF]/40'
+                                        ? 'bg-[#FFF8F6] border-[#E88B68] hover:bg-[#FED7C3]/40'
                                         : item.status === 'needsReview'
-                                          ? 'bg-[#FFFDF5] border-[#FCD34D]/75 hover:bg-[#FEF3C7]/45'
+                                          ? 'bg-[#FFFDF5] border-[#E6AE35]/75 hover:bg-[#FEEAA7]/45'
                                           : item.status === 'pass'
                                             ? 'bg-white border-[#E6DFF3] hover:bg-[#F5F0FF]'
                                             : 'bg-[#FBF9FF] border-transparent opacity-55 cursor-default';
@@ -2048,10 +2128,10 @@ export function StudioCanvas({
                       const gr = activeSnapshot.goalReview;
                       const badgeStyle =
                         gr.goalStatus === 'met'
-                          ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                          ? 'bg-[#87E5B3] text-[#103E2E]'
                           : gr.goalStatus === 'partial'
-                            ? 'bg-[#FEF3C7] text-[#92400E]'
-                            : 'bg-[#FFDECF] text-[#9A3412]';
+                            ? 'bg-[#FEEAA7] text-[#783F04]'
+                            : 'bg-[#FED7C3] text-[#7C2B1B]';
                       const statusLabel =
                         gr.goalStatus === 'met'
                           ? 'Goal Met ✓'
@@ -2108,12 +2188,12 @@ export function StudioCanvas({
                               {checks.map((chk, idx) => (
                                 <li key={idx} className="flex items-start gap-1.5 text-[11px] leading-snug">
                                   {chk.met ? (
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#1D5B47] shrink-0 mt-0.5" />
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E] shrink-0 mt-0.5" />
                                   ) : (
                                     <XCircle className="w-3.5 h-3.5 text-[#B42318] shrink-0 mt-0.5" />
                                   )}
                                   <div className="min-w-0">
-                                    <span className={chk.met ? 'text-[#2B2740]' : 'text-[#7D2E1D] font-medium'}>
+                                    <span className={chk.met ? 'text-[#2B2740]' : 'text-[#7C2B1B] font-medium'}>
                                       {chk.label}
                                     </span>
                                     {chk.note && (
@@ -2129,7 +2209,7 @@ export function StudioCanvas({
                                 {gr.missingPoints.map((pt, idx) => (
                                   <li key={idx} className="flex items-start gap-1.5 text-[11px] leading-snug">
                                     <XCircle className="w-3.5 h-3.5 text-[#B42318] shrink-0 mt-0.5" />
-                                    <span className="text-[#7D2E1D]">{pt}</span>
+                                    <span className="text-[#7C2B1B]">{pt}</span>
                                   </li>
                                 ))}
                               </ul>
@@ -2162,11 +2242,11 @@ export function StudioCanvas({
                       }
                       const vlmBadgeStyle =
                         vr.verdict === 'approve'
-                          ? 'bg-[#CDEFE3] text-[#1D5B47]'
+                          ? 'bg-[#87E5B3] text-[#103E2E]'
                           : vr.verdict === 'warn'
-                            ? 'bg-[#FEF3C7] text-[#92400E]'
+                            ? 'bg-[#FEEAA7] text-[#783F04]'
                             : vr.verdict === 'reject'
-                              ? 'bg-[#FFDECF] text-[#9A3412]'
+                              ? 'bg-[#FED7C3] text-[#7C2B1B]'
                               : 'bg-[#F3F0F8] text-[#5E5A78]';
                       return (
                         <div className="space-y-1.5">
@@ -2234,8 +2314,8 @@ export function StudioCanvas({
                                   <span
                                     className={`px-1.5 py-0.5 rounded font-semibold ${
                                       vr.semanticPass
-                                        ? 'bg-[#CDEFE3] text-[#1D5B47]'
-                                        : 'bg-[#FFDECF] text-[#9A3412]'
+                                        ? 'bg-[#87E5B3] text-[#103E2E]'
+                                        : 'bg-[#FED7C3] text-[#7C2B1B]'
                                     }`}
                                   >
                                     {vr.semanticPass ? 'Semantic OK' : 'Semantic Issue'}
@@ -2245,7 +2325,7 @@ export function StudioCanvas({
                                   className={`px-1.5 py-0.5 rounded font-semibold ${
                                     vr.guardPassed !== false
                                       ? 'bg-[#F3F0F8] text-[#2B2740]'
-                                      : 'bg-[#FFDECF] text-[#9A3412]'
+                                      : 'bg-[#FED7C3] text-[#7C2B1B]'
                                   }`}
                                 >
                                   {vr.guardPassed !== false ? 'Guard passed' : 'Guard failed'}
@@ -2297,9 +2377,9 @@ export function StudioCanvas({
                 {/* Block 2: Fixed checks (open by default) */}
                 {activeSnapshot.resolvedIds.length > 0 && (
                   <details open className="group/fixed space-y-1.5">
-                    <summary className="cursor-pointer list-none text-[11px] font-medium text-[#1D5B47] flex items-center justify-between gap-1">
+                    <summary className="cursor-pointer list-none text-[11px] font-medium text-[#103E2E] flex items-center justify-between gap-1">
                       <span className="inline-flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#1D5B47]" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E]" />
                         Fixed ({activeSnapshot.resolvedIds.length})
                       </span>
                       <ChevronDown className="w-3.5 h-3.5 text-[#5E5A78] transition-transform -rotate-90 group-open/fixed:rotate-0" />
@@ -2352,7 +2432,7 @@ export function StudioCanvas({
                   <div className="space-y-3">
                     {failIssues.length > 0 && (
                       <details open className="group/fix space-y-1.5">
-                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#9A3412] flex items-center justify-between gap-1">
+                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#7C2B1B] flex items-center justify-between gap-1">
                           <span className="inline-flex items-center gap-1">
                             <XCircle className="w-3.5 h-3.5 text-[#B42318]" />
                             Needs Fix ({failIssues.length})
@@ -2390,7 +2470,7 @@ export function StudioCanvas({
 
                     {reviewIssues.length > 0 && (
                       <details open className="group/review space-y-1.5">
-                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#92400E] flex items-center justify-between gap-1">
+                        <summary className="cursor-pointer list-none text-[11px] font-medium text-[#783F04] flex items-center justify-between gap-1">
                           <span className="inline-flex items-center gap-1">
                             <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" />
                             Needs Review ({reviewIssues.length})
@@ -2461,14 +2541,14 @@ export function StudioCanvas({
 
         {/* Error Toast in Studio */}
         {error && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-[#FFDECF] border border-rose-500/50 shadow-2xl text-xs text-[#7D2E1D] max-w-[90vw]">
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-[#FED7C3] border border-rose-500/50 shadow-2xl text-xs text-[#7C2B1B] max-w-[90vw]">
             <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />
             <span className="truncate">{error}</span>
             {onClearError && (
               <button
                 type="button"
                 onClick={onClearError}
-                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#9A3412] hover:text-[#2B2740] hover:bg-[#F0EAFF] shrink-0"
+                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#7C2B1B] hover:text-[#2B2740] hover:bg-[#F0EAFF] shrink-0"
                 aria-label="Dismiss error"
               >
                 <X className="w-3 h-3" />
@@ -2489,16 +2569,9 @@ export function StudioCanvas({
                 &middot; {batchApprovedCount}/{batchTotalCount} pages
               </span>
             )}
-            <div className="h-3.5 w-px bg-[#E6DFF3] mx-0.5" />
-            {onDownloadHtml && (
-              <button
-                type="button"
-                onClick={onDownloadHtml}
-                className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-[#F0EAFF] hover:bg-[#E6DCFF] text-[11px] font-medium text-[#2B2740] transition-colors"
-              >
-                <Download className="w-3 h-3" />
-                Download HTML
-              </button>
+            {((nextBatchPage && onNextBatchPage) ||
+              (typeof batchTotalCount === 'number' && batchTotalCount > 1)) && (
+              <div className="h-3.5 w-px bg-[#E6DFF3] mx-0.5" />
             )}
             {nextBatchPage && onNextBatchPage && (
               <button

@@ -1779,7 +1779,7 @@ export function ChecklistWorkspace({
 
         <div className="flex items-center gap-3">
           <div
-            className="w-9 h-9 rounded-full bg-[#CDEFE3] text-[#2B2740] font-semibold text-xs grid place-items-center shrink-0"
+            className="w-9 h-9 rounded-full bg-[#87E5B3] text-[#2B2740] font-semibold text-xs grid place-items-center shrink-0"
             title="Designer Workspace"
           >
             DS
@@ -1950,7 +1950,7 @@ export function ChecklistWorkspace({
                     </div>
                     <div className="px-3.5 pt-4 pb-[18px] flex flex-col gap-2.5">
                       <div className="relative h-2 w-[55%] bg-[#E6DCFF] rounded">
-                        <span className="absolute left-[62%] -top-1 w-4 h-4 rounded-full bg-[#FFDECF] text-[#2B2740] text-[9px] font-bold grid place-items-center">
+                        <span className="absolute left-[62%] -top-1 w-4 h-4 rounded-full bg-[#FED7C3] text-[#2B2740] text-[9px] font-bold grid place-items-center">
                           1
                         </span>
                       </div>
@@ -1964,7 +1964,7 @@ export function ChecklistWorkspace({
                         <div className="flex flex-col gap-2">
                           <div className="bg-[#F6F2FF] rounded-md min-h-[42px]" />
                           <div className="relative h-[18px] bg-[#7052B8] rounded">
-                            <span className="absolute -left-2 -top-2.5 w-4 h-4 rounded-full bg-[#CDEFE3] text-[#2B2740] text-[9px] font-bold grid place-items-center">
+                            <span className="absolute -left-2 -top-2.5 w-4 h-4 rounded-full bg-[#87E5B3] text-[#2B2740] text-[9px] font-bold grid place-items-center">
                               3
                             </span>
                           </div>
@@ -2008,13 +2008,13 @@ export function ChecklistWorkspace({
                                 type="button"
                                 onClick={() => setHomeFolder('trash')}
                                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${homeFolder === 'trash'
-                                  ? 'bg-[#FFDECF] text-[#9A3412]'
+                                  ? 'bg-[#FED7C3] text-[#7C2B1B]'
                                   : 'text-[#5E5A78] hover:bg-[#FAF7FF]'
                                   }`}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                                 <span>Trash</span>
-                                <span className="px-1.5 py-0.5 rounded-full bg-white text-[#9A3412] text-[11px] font-semibold">
+                                <span className="px-1.5 py-0.5 rounded-full bg-white text-[#7C2B1B] text-[11px] font-semibold">
                                   {trashedProjects.length}
                                 </span>
                               </button>
@@ -2025,7 +2025,7 @@ export function ChecklistWorkspace({
                               <button
                                 type="button"
                                 onClick={emptyTrash}
-                                className="h-9 px-3 rounded-xl border border-[#F3C6B6] bg-[#FFF5F0] hover:bg-[#FFDECF] text-[#B42318] text-xs font-semibold transition-colors shrink-0"
+                                className="h-9 px-3 rounded-xl border border-[#E88B68] bg-[#FFF5F0] hover:bg-[#FED7C3] text-[#B42318] text-xs font-semibold transition-colors shrink-0"
                               >
                                 Empty trash
                               </button>
@@ -2124,8 +2124,8 @@ export function ChecklistWorkspace({
                                       {bestSnap && (
                                         <span
                                           className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${bestSnap.summary.passRate >= 80
-                                            ? 'bg-[#CDEFE3] text-[#1D5B47]'
-                                            : 'bg-[#FFDECF] text-[#9A3412]'
+                                            ? 'bg-[#87E5B3] text-[#103E2E]'
+                                            : 'bg-[#FED7C3] text-[#7C2B1B]'
                                             }`}
                                         >
                                           {bestSnap.summary.passRate}%
@@ -2137,7 +2137,7 @@ export function ChecklistWorkspace({
                                       {proj.pinned && (
                                         <span
                                           title="Pinned to top"
-                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold"
+                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#FEEAA7] text-[#783F04] text-[10px] font-semibold"
                                         >
                                           <Pin className="w-2.5 h-2.5" />
                                         </span>
@@ -2205,7 +2205,7 @@ export function ChecklistWorkspace({
                                                 setOpenMenuProjectId(null);
                                                 permanentlyDeleteProject(proj.id);
                                               }}
-                                              className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#B42318] hover:bg-[#FFDECF]/60 transition-colors"
+                                              className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#B42318] hover:bg-[#FED7C3]/60 transition-colors"
                                             >
                                               <Trash2 className="w-3.5 h-3.5" />
                                               <span>Delete permanently</span>
@@ -2272,7 +2272,7 @@ export function ChecklistWorkspace({
                                               }}
                                               className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#2B2740] hover:bg-[#F5F0FF] transition-colors"
                                             >
-                                              <CheckCircle2 className="w-3.5 h-3.5 text-[#1D5B47]" />
+                                              <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E]" />
                                               <span>{isApproved ? 'Unapprove' : 'Mark as Approved'}</span>
                                             </button>
                                             <div className="my-1 border-t border-[#F0EAFF]" />
@@ -2324,7 +2324,7 @@ export function ChecklistWorkspace({
                                                 setOpenMenuProjectId(null);
                                                 moveProjectToTrash(proj.id);
                                               }}
-                                              className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#B42318] hover:bg-[#FFDECF]/60 transition-colors"
+                                              className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#B42318] hover:bg-[#FED7C3]/60 transition-colors"
                                             >
                                               <Trash2 className="w-3.5 h-3.5" />
                                               <span>Move to trash</span>
@@ -2845,7 +2845,7 @@ export function ChecklistWorkspace({
                           Approved ({activeSnapshot.summary.passRate}%)
                         </span>
                       ) : hasOptimizationRuns ? (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-semibold">
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#FEEAA7] border border-[#E6AE35] text-[#783F04] font-semibold">
                           Draft ({activeSnapshot.summary.passRate}%)
                         </span>
                       ) : null}
@@ -2959,31 +2959,31 @@ export function ChecklistWorkspace({
                 </div>
 
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="rounded-2xl bg-[#CDEFE3] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#2B2740] leading-none">
+                  <div className="rounded-2xl bg-[#87E5B3] border border-[#45B87D] p-4 flex items-center gap-3.5">
+                    <span className="text-3xl font-bold text-[#103E2E] leading-none">
                       {activeSnapshot.summary.totalPassed}
                     </span>
                     <div>
-                      <div className="text-sm font-semibold text-[#2B2740]">Pass</div>
-                      <div className="text-xs text-[#1D5B47]">Verified checks</div>
+                      <div className="text-sm font-semibold text-[#103E2E]">Pass</div>
+                      <div className="text-xs font-medium text-[#165B43]">Verified checks</div>
                     </div>
                   </div>
-                  <div className="rounded-2xl bg-[#FFDECF] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#2B2740] leading-none">
+                  <div className="rounded-2xl bg-[#FED7C3] border border-[#E88B68] p-4 flex items-center gap-3.5">
+                    <span className="text-3xl font-bold text-[#B83B24] leading-none">
                       {activeSnapshot.summary.totalFailed}
                     </span>
                     <div>
-                      <div className="text-sm font-semibold text-[#2B2740]">Candidate fail</div>
-                      <div className="text-xs text-[#7D2E1D]">Needs fix</div>
+                      <div className="text-sm font-semibold text-[#B83B24]">Candidate fail</div>
+                      <div className="text-xs font-medium text-[#7C2B1B]">Needs fix</div>
                     </div>
                   </div>
-                  <div className="rounded-2xl bg-[#FEF3C7] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#2B2740] leading-none">
+                  <div className="rounded-2xl bg-[#FEEAA7] border border-[#E6AE35] p-4 flex items-center gap-3.5">
+                    <span className="text-3xl font-bold text-[#C27803] leading-none">
                       {activeSnapshot.summary.totalNeedsReview}
                     </span>
                     <div>
-                      <div className="text-sm font-semibold text-[#2B2740]">Needs review</div>
-                      <div className="text-xs text-[#92400E]">Designer judgment</div>
+                      <div className="text-sm font-semibold text-[#C27803]">Needs review</div>
+                      <div className="text-xs font-medium text-[#783F04]">Designer judgment</div>
                     </div>
                   </div>
                   <div className="rounded-2xl bg-white border border-[#E6DFF3] p-4 flex items-center gap-3.5">
@@ -3056,12 +3056,12 @@ export function ChecklistWorkspace({
                                     </span>
                                   )}
                                   {hasDraftRuns && (
-                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] font-sans font-semibold">
+                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FEEAA7] border border-[#E6AE35] text-[#783F04] font-sans font-semibold">
                                       Draft ({p.summary.passRate}%)
                                     </span>
                                   )}
                                   {isWorst && !approvedInfo && !hasDraftRuns && (
-                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FFDECF] text-[#9A3412] font-sans">
+                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FED7C3] text-[#7C2B1B] font-sans">
                                       Worst
                                     </span>
                                   )}
@@ -3091,7 +3091,7 @@ export function ChecklistWorkspace({
                                       {p.summary.ui.passed}/{p.summary.ui.total}
                                     </td>
                                     <td className="px-3 py-2 text-[#B42318] font-medium">{p.summary.totalFailed}</td>
-                                    <td className="px-3 py-2 text-[#92400E] font-medium">{p.summary.totalNeedsReview}</td>
+                                    <td className="px-3 py-2 text-[#783F04] font-medium">{p.summary.totalNeedsReview}</td>
                                   </>
                                 )}
                                 <td className="px-3 py-1.5 text-right">
@@ -3160,17 +3160,17 @@ export function ChecklistWorkspace({
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                             {failCount > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#FFDECF]/80 text-[#9A3412] font-semibold">
+                              <span className="px-2 py-0.5 rounded-full bg-[#FED7C3]/80 text-[#7C2B1B] font-semibold">
                                 {failCount} fail
                               </span>
                             )}
                             {reviewCount > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#FEF3C7] text-[#92400E] font-semibold">
+                              <span className="px-2 py-0.5 rounded-full bg-[#FEEAA7] text-[#783F04] font-semibold">
                                 {reviewCount} review
                               </span>
                             )}
                             {failCount === 0 && reviewCount === 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#CDEFE3] text-[#1D5B47] font-semibold">
+                              <span className="px-2 py-0.5 rounded-full bg-[#87E5B3] text-[#103E2E] font-semibold">
                                 All clear
                               </span>
                             )}
