@@ -2,6 +2,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import * as cheerio from 'cheerio';
 import { z } from 'zod';
 import { runFullChecklistAudit } from './dom-evaluators';
+import { fetchWithRateLimitRetry } from './rate-limit';
 import { runVlmGoalJudge, runVlmJudge } from './vlm-judge';
 export { buildBatchAuditReport } from './aggregator';
 import type {
@@ -318,27 +319,30 @@ async function requestOpenAICompatibleJsonPatch(
   model: string,
   prompt: string
 ): Promise<{ patch: ChecklistJsonPatch; model: string; usage?: IterationUsage }> {
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      max_tokens: 4096,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You are a senior UX/UI & Accessibility engineer. Return ONLY a valid JSON object matching { "cssAdditions": string[], "attributePatches": [{ "selector": string, "setAttributes": Record<string, string> }], "tagRenames"?: [{ "selector": string, "newTag": "h2"|"h3" }], "wrapMain"?: boolean, "notes": string }. Never rewrite full HTML.',
-        },
-        { role: 'user', content: prompt },
-      ],
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
+  const response = await fetchWithRateLimitRetry(
+    `${baseUrl.replace(/\/$/, '')}/chat/completions`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        max_tokens: 4096,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a senior UX/UI & Accessibility engineer. Return ONLY a valid JSON object matching { "cssAdditions": string[], "attributePatches": [{ "selector": string, "setAttributes": Record<string, string> }], "tagRenames"?: [{ "selector": string, "newTag": "h2"|"h3" }], "wrapMain"?: boolean, "notes": string }. Never rewrite full HTML.',
+          },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal: AbortSignal.timeout(60000),
+    }
+  );
 
   if (!response.ok) throw new Error(`LLM API HTTP ${response.status}`);
   const body = await response.json();

@@ -7,6 +7,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ArrowUpDown,
   BarChart3,
   Check,
   CheckCircle2,
@@ -41,6 +42,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { buildBatchAuditReport } from '@/lib/checklist/aggregator';
+import { formatPageDisplayTitle, formatProjectDisplayName } from '@/lib/checklist/page-title';
+import { idbLoadRecentProjects, idbSaveRecentProjects } from '@/lib/checklist/project-storage';
+import { fetchWithRateLimitRetry, sleep } from '@/lib/checklist/rate-limit';
 import { buildPilotFixturesBundle } from '@/fixtures/pilot-static-html';
 import {
   StudioCanvas,
@@ -71,6 +75,8 @@ interface SavedProjectRecord {
   batchApprovals?: Record<string, { label: string; score: string; passRate: number }>;
   approvedIter: number | null;
   productGoal: string;
+  brandKeywords?: string;
+  themeColors?: Array<{ hex: string; role: string }>;
   targetAudience: string;
   additionalContext: string;
 }
@@ -356,11 +362,16 @@ export function ChecklistWorkspace({
 
   // Step 5 & 6: Loop & Approval
   const [maxIterations, setMaxIterations] = useState<number>(3);
-  const [loadingPhase, setLoadingPhase] = useState<'idle' | 'audit' | 'batch' | 'iterate' | 'redesign'>('idle');
+  const [loadingPhase, setLoadingPhase] = useState<'idle' | 'audit' | 'batch' | 'batch-optimize' | 'iterate' | 'redesign'>('idle');
   const [error, setError] = useState<string>('');
   const [result, setResult] = useState<AutoIterationResult | null>(null);
   const [batchReport, setBatchReport] = useState<BatchAuditReport | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ current: number; total: number; currentPage: string } | null>(null);
+  const [batchOptimizeProgress, setBatchOptimizeProgress] = useState<{ current: number; total: number; currentPage: string } | null>(null);
+  const [summaryScope, setSummaryScope] = useState<'overall' | 'page'>('overall');
+  const [showBatchRedesignTrigger, setShowBatchRedesignTrigger] = useState<boolean>(false);
+  const batchOptimizeAbortRef = useRef<AbortController | null>(null);
+  const batchOptimizeCancelRef = useRef<boolean>(false);
   const [selectedIter, setSelectedIter] = useState<number>(0);
   const [previewCompare, setPreviewCompare] = useState<'active' | 'split'>('split');
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile375' | 'mobile320'>('desktop');
@@ -373,6 +384,10 @@ export function ChecklistWorkspace({
   const [batchApprovals, setBatchApprovals] = useState<
     Record<string, { label: string; score: string; passRate: number }>
   >({});
+  const [batchSortKey, setBatchSortKey] = useState<
+    'page' | 'passRate' | 'ux' | 'ui' | 'failed' | 'review'
+  >('passRate');
+  const [batchSortDir, setBatchSortDir] = useState<'asc' | 'desc'>('asc');
   const [copied, setCopied] = useState<boolean>(false);
   const activeProjectIdRef = useRef<string | null>(null);
   const hasRestoredSessionRef = useRef<boolean>(false);
@@ -427,6 +442,8 @@ export function ChecklistWorkspace({
             setBatchApprovals(proj.batchApprovals || {});
             setApprovedIter(proj.approvedIter);
             setProductGoal(proj.productGoal || '');
+            setBrandKeywords(proj.brandKeywords || '');
+            setThemeColors(Array.isArray(proj.themeColors) ? proj.themeColors : []);
             setTargetAudience(proj.targetAudience || '');
             setAdditionalContext(proj.additionalContext || '');
             const best = proj.approvedIter ?? proj.result.bestIteration ?? 0;
@@ -473,6 +490,37 @@ export function ChecklistWorkspace({
     } finally {
       hasRestoredSessionRef.current = true;
     }
+
+    // Load full un-truncated project history from IndexedDB (breaks 5MB localStorage cap)
+    void idbLoadRecentProjects<SavedProjectRecord>(RECENT_PROJECTS_STORAGE_KEY).then(
+      (idbProjects) => {
+        if (idbProjects.length === 0) return;
+        setRecentProjects(idbProjects);
+        try {
+          const sessionRaw = window.sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+          if (!sessionRaw) return;
+          const session = JSON.parse(sessionRaw) as {
+            activeStage?: 'home' | 'input' | 'audit' | 'optimize';
+            projectId?: string | null;
+          };
+          if (
+            (session.activeStage === 'audit' || session.activeStage === 'optimize') &&
+            session.projectId
+          ) {
+            const proj = idbProjects.find((p) => p.id === session.projectId && !p.trashedAt);
+            if (proj?.batchReport) {
+              setBatchReport((prev) =>
+                prev && prev.pages.length >= proj.batchReport!.pages.length
+                  ? prev
+                  : proj.batchReport || null
+              );
+            }
+          }
+        } catch {
+          // Ignore session parse errors
+        }
+      }
+    );
   }, []);
 
   useEffect(() => {
@@ -1044,6 +1092,148 @@ export function ChecklistWorkspace({
     }
   };
 
+  const runOptimizeAllPages = async () => {
+    if (!batchReport || loadingPhase !== 'idle') return;
+    const targets = batchReport.pages.filter(
+      (p) => !p.error && !batchApprovals[p.page] && p.summary.totalFailed > 0
+    );
+    if (targets.length === 0) {
+      setHomeToast({ message: 'All pages are already passing or approved.' });
+      return;
+    }
+
+    batchOptimizeCancelRef.current = false;
+    setLoadingPhase('batch-optimize');
+    setError('');
+    const auditCtx = buildAuditContext();
+    let updatedPages = [...batchReport.pages];
+    let completedCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (batchOptimizeCancelRef.current) break;
+        const pageEntry = targets[i];
+        setBatchOptimizeProgress({
+          current: i + 1,
+          total: targets.length,
+          currentPage: pageEntry.page,
+        });
+
+        const controller = new AbortController();
+        batchOptimizeAbortRef.current = controller;
+
+        try {
+          const pageHtml =
+            pageEntry.result.iterations[0]?.html || (await loadPageHtml(pageEntry.page));
+          const focusMetrics = pageEntry.summary.priorityList
+            .filter((item) => item.status === 'fail')
+            .map((item) => ({
+              id: item.id,
+              title: item.title,
+              priority: item.priority,
+              measuredSummary: item.measuredSummary,
+              recommendation: item.recommendation,
+              samples: item.samples,
+            }));
+
+          const res = await fetchWithRateLimitRetry(
+            '/api/ai-redesign',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                html: pageHtml,
+                context: auditCtx,
+                focusMetrics,
+                maxIterations,
+                startIterationNumber: 1,
+                stream: false,
+              }),
+              signal: controller.signal,
+            },
+            { maxRetries: 2, baseDelayMs: 3000 }
+          );
+
+          const data = await res.json();
+          if (!res.ok || !data.success || !Array.isArray(data.iterations)) {
+            throw new Error(data.error || `Full redesign failed for ${pageEntry.page}`);
+          }
+
+          const baseSnapshot: IterationSnapshot = pageEntry.result.iterations[0] || {
+            iteration: 0,
+            label: 'Baseline',
+            summary: data.baselineSummary,
+            html: pageHtml,
+            deltaFromBase: 0,
+            deltaFromBaseline: 0,
+            resolvedIds: [],
+            regressedIds: [],
+            fixerMode: 'baseline',
+            notes: 'Initial audited snapshot',
+          };
+          const generated: IterationSnapshot[] = data.iterations;
+          const rawBest =
+            typeof data.bestIterationIndex === 'number' && data.bestIterationIndex >= 0
+              ? 1 + data.bestIterationIndex
+              : 0;
+          const bestSnap =
+            rawBest > 0 ? generated[rawBest - 1] || baseSnapshot : baseSnapshot;
+          const nextResult: AutoIterationResult = {
+            bestIteration: rawBest,
+            stopReason:
+              data.stopReason ||
+              (bestSnap.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations'),
+            iterations: [baseSnapshot, ...generated],
+            feedback: pageEntry.result.feedback,
+          };
+
+          updatedPages = updatedPages.map((p) =>
+            p.page === pageEntry.page
+              ? {
+                ...p,
+                result: nextResult,
+                summary: bestSnap.summary,
+                feedback: nextResult.feedback ?? p.feedback,
+              }
+              : p
+          );
+          setBatchReport(buildBatchAuditReport(batchReport.projectName, updatedPages));
+
+          if (pageEntry.page === selectedPage) {
+            setResult(nextResult);
+            setSelectedIter(rawBest);
+          }
+          completedCount++;
+        } catch (err) {
+          if (batchOptimizeCancelRef.current) break;
+          setError(
+            err instanceof Error
+              ? `${pageEntry.page}: ${err.message}`
+              : `Full redesign failed on ${pageEntry.page}`
+          );
+        } finally {
+          batchOptimizeAbortRef.current = null;
+        }
+
+        // Polite inter-page cooldown to avoid gateway rate limits
+        if (i < targets.length - 1 && !batchOptimizeCancelRef.current) {
+          await sleep(1500);
+        }
+      }
+
+      if (completedCount > 0) {
+        setHomeToast({
+          message: batchOptimizeCancelRef.current
+            ? `Stopped after optimizing ${completedCount}/${targets.length} page(s).`
+            : `Optimized ${completedCount} page(s) as Draft.`,
+        });
+      }
+    } finally {
+      setBatchOptimizeProgress(null);
+      setLoadingPhase('idle');
+    }
+  };
+
   const selectBatchPageForOptimize = async (pageEntry: BatchPageAuditResult, openStudio = true) => {
     if (pageEntry.error) return;
     setError('');
@@ -1055,12 +1245,17 @@ export function ChecklistWorkspace({
       if (openStudio) {
         setActiveStage('optimize');
         setOptimizeTab('compare');
+      } else {
+        setSummaryScope('page');
       }
       return;
     }
     try {
       const pageHtml = pageEntry.result.iterations[0]?.html || (await loadPageHtml(pageEntry.page));
       applyAuditResultToWorkspace(pageEntry.page, pageHtml, pageEntry.result, openStudio);
+      if (!openStudio) {
+        setSummaryScope('page');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to load ${pageEntry.page}`);
     }
@@ -1124,26 +1319,70 @@ export function ChecklistWorkspace({
         batchApprovals: Object.keys(batchApprovals).length > 0 ? batchApprovals : existing?.batchApprovals,
         approvedIter,
         productGoal,
+        brandKeywords,
+        themeColors,
         targetAudience,
         additionalContext,
       };
+      const compactBatchReport = (
+        report: BatchAuditReport | null | undefined,
+        stripHtml: boolean
+      ): BatchAuditReport | undefined => {
+        if (!report) return undefined;
+        return {
+          ...report,
+          pages: report.pages.map((p) => {
+            const bestIdx = p.result.bestIteration ?? 0;
+            return {
+              ...p,
+              result: {
+                ...p.result,
+                iterations: p.result.iterations.map((it) => ({
+                  ...it,
+                  html:
+                    stripHtml || (it.iteration !== 0 && it.iteration !== bestIdx)
+                      ? ''
+                      : it.html,
+                })),
+              },
+            };
+          }),
+        };
+      };
+
       const filtered = prev.filter((p) => p.id !== projectId);
       const next = [record, ...filtered].slice(0, 12);
+      void idbSaveRecentProjects(next);
       try {
         window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(next));
       } catch {
-        // Trim further or omit heavy batchReport if storage quota is tight
+        // Trim older entries first, keeping current project's batchReport intact
         try {
           const compact = next.slice(0, 4).map((item, idx) =>
-            idx === 0 ? item : { ...item, batchReport: undefined }
+            idx === 0
+              ? { ...item, batchReport: compactBatchReport(item.batchReport, false) }
+              : { ...item, batchReport: undefined }
           );
           window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(compact));
         } catch {
+          // Strip heavy HTML inside batchReport pages while preserving table scores & statuses
           try {
-            const minimal = next.slice(0, 4).map((item) => ({ ...item, batchReport: undefined }));
-            window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(minimal));
+            const summaryOnlyBatch = next.slice(0, 3).map((item, idx) =>
+              idx === 0
+                ? { ...item, batchReport: compactBatchReport(item.batchReport, true) }
+                : { ...item, batchReport: undefined }
+            );
+            window.localStorage.setItem(
+              RECENT_PROJECTS_STORAGE_KEY,
+              JSON.stringify(summaryOnlyBatch)
+            );
           } catch {
-            // Ignore quota errors
+            try {
+              const minimal = next.slice(0, 4).map((item) => ({ ...item, batchReport: undefined }));
+              window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(minimal));
+            } catch {
+              // Ignore quota errors
+            }
           }
         }
       }
@@ -1160,6 +1399,8 @@ export function ChecklistWorkspace({
     usingExample,
     baselinePages.length,
     productGoal,
+    brandKeywords,
+    themeColors,
     targetAudience,
     additionalContext,
   ]);
@@ -1176,6 +1417,8 @@ export function ChecklistWorkspace({
     setBatchApprovals(proj.batchApprovals || {});
     setApprovedIter(proj.approvedIter);
     setProductGoal(proj.productGoal || '');
+    setBrandKeywords(proj.brandKeywords || '');
+    setThemeColors(Array.isArray(proj.themeColors) ? proj.themeColors : []);
     setTargetAudience(proj.targetAudience || '');
     setAdditionalContext(proj.additionalContext || '');
     const best = proj.approvedIter ?? proj.result.bestIteration ?? 0;
@@ -1200,6 +1443,7 @@ export function ChecklistWorkspace({
   };
 
   const persistRecentProjects = (next: SavedProjectRecord[]) => {
+    void idbSaveRecentProjects(next);
     try {
       window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(next));
     } catch {
@@ -1779,7 +2023,7 @@ export function ChecklistWorkspace({
 
         <div className="flex items-center gap-3">
           <div
-            className="w-9 h-9 rounded-full bg-[#87E5B3] text-[#2B2740] font-semibold text-xs grid place-items-center shrink-0"
+            className="w-9 h-9 rounded-full bg-[#BCEFD5] text-[#2B2740] font-semibold text-xs grid place-items-center shrink-0"
             title="Designer Workspace"
           >
             DS
@@ -1790,7 +2034,7 @@ export function ChecklistWorkspace({
       <div className="flex-1 min-h-0 flex">
         {/* Collapsible Left Pastel Sidebar (proofui-main style) */}
         <aside
-          className={`flex-none bg-[#F0EAFF] border-r border-[#E6DFF3] flex flex-col gap-2.5 transition-all duration-200 ${sidebarCollapsed ? 'w-[68px] px-2.5 py-5 items-center' : 'w-[228px] px-4 py-5'
+          className={`relative z-40 flex-none bg-[#F0EAFF] border-r border-[#E6DFF3] flex flex-col gap-2.5 transition-all duration-200 ${sidebarCollapsed ? 'w-[68px] px-2.5 py-5 items-center' : 'w-[228px] px-4 py-5'
             }`}
         >
           <div
@@ -1805,14 +2049,22 @@ export function ChecklistWorkspace({
             <button
               type="button"
               onClick={() => setSidebarCollapsed((v) => !v)}
-              className="w-8 h-8 rounded-xl border border-[#E6DFF3] bg-white hover:bg-[#F8F5FF] text-[#5E5A78] hover:text-[#2B2740] grid place-items-center transition-colors shrink-0"
-              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              className="relative group w-8 h-8 rounded-xl border border-[#E6DFF3] bg-white hover:bg-[#F8F5FF] text-[#5E5A78] hover:text-[#2B2740] grid place-items-center transition-colors shrink-0"
+              title={sidebarCollapsed ? undefined : 'Collapse sidebar'}
               aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             >
               {sidebarCollapsed ? (
                 <PanelLeftOpen className="w-4 h-4" />
               ) : (
                 <PanelLeftClose className="w-4 h-4" />
+              )}
+              {sidebarCollapsed && (
+                <span
+                  role="tooltip"
+                  className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1 rounded-lg bg-[#2B2740] text-white text-xs font-medium whitespace-nowrap shadow-lg opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 z-50"
+                >
+                  Expand sidebar
+                </span>
               )}
             </button>
           </div>
@@ -1821,18 +2073,27 @@ export function ChecklistWorkspace({
             <button
               type="button"
               onClick={() => setActiveStage('home')}
-              className={`flex items-center gap-3 rounded-2xl transition-colors text-left ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
+              className={`relative group flex items-center gap-3 rounded-2xl transition-colors text-left ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
                 } ${activeStage === 'home'
                   ? 'bg-white font-semibold text-[#2B2740] shadow-sm'
                   : 'text-[#2B2740] hover:bg-white/60'
                 }`}
-              title="Home"
+              title={sidebarCollapsed ? undefined : 'Home'}
             >
               <Home
                 className={`w-4 h-4 shrink-0 ${activeStage === 'home' ? 'text-[#7052B8]' : 'text-[#5E5A78]'
                   }`}
               />
-              {!sidebarCollapsed && <span className="text-sm truncate">Home</span>}
+              {!sidebarCollapsed ? (
+                <span className="text-sm truncate">Home</span>
+              ) : (
+                <span
+                  role="tooltip"
+                  className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1 rounded-lg bg-[#2B2740] text-white text-xs font-medium whitespace-nowrap shadow-lg opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 z-50"
+                >
+                  Home
+                </span>
+              )}
             </button>
 
             <div className="border-t border-[#DCD2F5] pt-3 flex flex-col gap-1.5">
@@ -1845,54 +2106,81 @@ export function ChecklistWorkspace({
               <button
                 type="button"
                 onClick={() => setActiveStage('input')}
-                className={`flex items-center gap-3 rounded-2xl transition-colors text-left ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
+                className={`relative group flex items-center gap-3 rounded-2xl transition-colors text-left ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
                   } ${activeStage === 'input'
                     ? 'bg-white font-semibold text-[#2B2740] shadow-sm'
                     : 'text-[#2B2740] hover:bg-white/60'
                   }`}
-                title="Setup"
+                title={sidebarCollapsed ? undefined : 'Setup'}
               >
                 <FolderUp
                   className={`w-4 h-4 shrink-0 ${activeStage === 'input' ? 'text-[#7052B8]' : 'text-[#5E5A78]'
                     }`}
                 />
-                {!sidebarCollapsed && <span className="text-sm truncate">Setup</span>}
+                {!sidebarCollapsed ? (
+                  <span className="text-sm truncate">Setup</span>
+                ) : (
+                  <span
+                    role="tooltip"
+                    className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1 rounded-lg bg-[#2B2740] text-white text-xs font-medium whitespace-nowrap shadow-lg opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 z-50"
+                  >
+                    Setup
+                  </span>
+                )}
               </button>
 
               <button
                 type="button"
                 disabled={!result}
                 onClick={() => result && setActiveStage('audit')}
-                className={`flex items-center gap-3 rounded-2xl transition-colors text-left disabled:opacity-45 disabled:cursor-not-allowed ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
+                className={`relative group flex items-center gap-3 rounded-2xl transition-colors text-left disabled:opacity-45 disabled:cursor-not-allowed ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
                   } ${activeStage === 'audit'
                     ? 'bg-white font-semibold text-[#2B2740] shadow-sm'
                     : 'text-[#2B2740] hover:bg-white/60'
                   }`}
-                title="Summary"
+                title={sidebarCollapsed ? undefined : 'Summary'}
               >
                 <BarChart3
                   className={`w-4 h-4 shrink-0 ${activeStage === 'audit' ? 'text-[#7052B8]' : 'text-[#5E5A78]'
                     }`}
                 />
-                {!sidebarCollapsed && <span className="text-sm truncate">Summary</span>}
+                {!sidebarCollapsed ? (
+                  <span className="text-sm truncate">Summary</span>
+                ) : (
+                  <span
+                    role="tooltip"
+                    className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1 rounded-lg bg-[#2B2740] text-white text-xs font-medium whitespace-nowrap shadow-lg opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 z-50"
+                  >
+                    Summary
+                  </span>
+                )}
               </button>
 
               <button
                 type="button"
                 disabled={!result}
                 onClick={() => result && setActiveStage('optimize')}
-                className={`flex items-center gap-3 rounded-2xl transition-colors text-left disabled:opacity-45 disabled:cursor-not-allowed ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
+                className={`relative group flex items-center gap-3 rounded-2xl transition-colors text-left disabled:opacity-45 disabled:cursor-not-allowed ${sidebarCollapsed ? 'w-11 h-11 justify-center mx-auto' : 'min-h-[48px] px-3.5 w-full'
                   } ${activeStage === 'optimize'
                     ? 'bg-white font-semibold text-[#2B2740] shadow-sm'
                     : 'text-[#2B2740] hover:bg-white/60'
                   }`}
-                title="Studio (Before & After)"
+                title={sidebarCollapsed ? undefined : 'Studio (Before & After)'}
               >
                 <Layers
                   className={`w-4 h-4 shrink-0 ${activeStage === 'optimize' ? 'text-[#7052B8]' : 'text-[#5E5A78]'
                     }`}
                 />
-                {!sidebarCollapsed && <span className="text-sm truncate">Studio</span>}
+                {!sidebarCollapsed ? (
+                  <span className="text-sm truncate">Studio</span>
+                ) : (
+                  <span
+                    role="tooltip"
+                    className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1 rounded-lg bg-[#2B2740] text-white text-xs font-medium whitespace-nowrap shadow-lg opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 z-50"
+                  >
+                    Studio
+                  </span>
+                )}
               </button>
             </div>
           </nav>
@@ -1912,9 +2200,6 @@ export function ChecklistWorkspace({
               <div className="space-y-6">
                 <section className="rounded-[18px] bg-[#EEE8FF] p-7 md:px-10 md:py-9 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-8">
                   <div className="flex flex-col gap-3.5 max-w-[480px]">
-                    <span className="text-xs font-semibold tracking-[0.04em] uppercase text-[#7052B8]">
-                      Accessibility, with context
-                    </span>
                     <h1 className="text-3xl md:text-[40px] font-bold leading-[1.15] tracking-[-0.01em] text-[#2B2740]">
                       Audit your UI
                       <br />
@@ -1964,7 +2249,7 @@ export function ChecklistWorkspace({
                         <div className="flex flex-col gap-2">
                           <div className="bg-[#F6F2FF] rounded-md min-h-[42px]" />
                           <div className="relative h-[18px] bg-[#7052B8] rounded">
-                            <span className="absolute -left-2 -top-2.5 w-4 h-4 rounded-full bg-[#87E5B3] text-[#2B2740] text-[9px] font-bold grid place-items-center">
+                            <span className="absolute -left-2 -top-2.5 w-4 h-4 rounded-full bg-[#BCEFD5] text-[#2B2740] text-[9px] font-bold grid place-items-center">
                               3
                             </span>
                           </div>
@@ -2117,14 +2402,14 @@ export function ChecklistWorkspace({
                                       />
                                     ) : (
                                       <div className="font-semibold text-xs text-[#2B2740] truncate pr-6">
-                                        {proj.name}
+                                        {formatProjectDisplayName(proj.name)}
                                       </div>
                                     )}
                                     <div className="flex flex-wrap items-center gap-1.5">
                                       {bestSnap && (
                                         <span
                                           className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${bestSnap.summary.passRate >= 80
-                                            ? 'bg-[#87E5B3] text-[#103E2E]'
+                                            ? 'bg-[#BCEFD5] text-[#0E6B47]'
                                             : 'bg-[#FED7C3] text-[#7C2B1B]'
                                             }`}
                                         >
@@ -2272,7 +2557,7 @@ export function ChecklistWorkspace({
                                               }}
                                               className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[#2B2740] hover:bg-[#F5F0FF] transition-colors"
                                             >
-                                              <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E]" />
+                                              <CheckCircle2 className="w-3.5 h-3.5 text-[#0E6B47]" />
                                               <span>{isApproved ? 'Unapprove' : 'Mark as Approved'}</span>
                                             </button>
                                             <div className="my-1 border-t border-[#F0EAFF]" />
@@ -2665,9 +2950,11 @@ export function ChecklistWorkspace({
                               type="button"
                               title={uploadedProject ? uploadedProject.name : baselineDir}
                               onClick={() => setPageMenuOpen((v) => !v)}
-                              className="!min-h-0 !min-w-0 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#5F43A3] hover:border-[#CBB9F7] text-[11px] font-mono text-[#2B2740] transition-colors"
+                              className="!min-h-0 !min-w-0 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#5F43A3] hover:text-white hover:border-[#CBB9F7] text-[11px] font-medium text-[#2B2740] transition-colors"
                             >
-                              <span className="truncate max-w-[180px]">{selectedPage}</span>
+                              <span className="truncate max-w-[180px]" title={selectedPage}>
+                                {formatPageDisplayTitle(selectedPage, htmlInput)}
+                              </span>
                               <ChevronDown
                                 className={`w-3 h-3 text-[#5E5A78] transition-transform duration-150 ${pageMenuOpen ? 'rotate-180' : ''
                                   }`}
@@ -2704,12 +2991,14 @@ export function ChecklistWorkspace({
                                           setError('Failed to load baseline page');
                                         }
                                       }}
-                                      className={`!min-h-0 !min-w-0 w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[11px] font-mono transition-colors ${isSelected
+                                      className={`!min-h-0 !min-w-0 w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[11px] transition-colors ${isSelected
                                         ? 'bg-[#5B5470] text-white font-medium'
                                         : 'text-[#2B2740] hover:bg-[#F0EAFF] hover:text-[#2B2740]'
                                         }`}
                                     >
-                                      <span className="truncate">{p}</span>
+                                      <span className="truncate" title={p}>
+                                        {formatPageDisplayTitle(p)}
+                                      </span>
                                       {isSelected && <Check className="w-3 h-3 text-[#7052B8] shrink-0" />}
                                     </button>
                                   );
@@ -2839,7 +3128,17 @@ export function ChecklistWorkspace({
                   <div>
                     <div className="text-xs text-[#5E5A78]">Project Summary &amp; Report</div>
                     <div className="flex flex-wrap items-center gap-2 mt-0.5">
-                      <h1 className="text-xl font-bold text-[#2B2740] font-mono">{selectedPage}</h1>
+                      <span className="relative group/pagetitle inline-flex items-center">
+                        <h1 className="text-xl font-bold text-[#2B2740]">
+                          {formatPageDisplayTitle(selectedPage, htmlInput)}
+                        </h1>
+                        <span
+                          role="tooltip"
+                          className="pointer-events-none absolute left-0 top-full mt-1 px-2 py-0.5 rounded-md bg-[#2B2740] text-white font-mono text-[11px] font-normal whitespace-nowrap shadow-lg opacity-0 group-hover/pagetitle:opacity-100 transition-opacity duration-150 z-30"
+                        >
+                          {selectedPage}
+                        </span>
+                      </span>
                       {approvedIter !== null ? (
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#7052B8] text-white font-semibold">
                           Approved ({activeSnapshot.summary.passRate}%)
@@ -2958,46 +3257,114 @@ export function ChecklistWorkspace({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="rounded-2xl bg-[#87E5B3] border border-[#45B87D] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#103E2E] leading-none">
-                      {activeSnapshot.summary.totalPassed}
-                    </span>
-                    <div>
-                      <div className="text-sm font-semibold text-[#103E2E]">Pass</div>
-                      <div className="text-xs font-medium text-[#165B43]">Verified checks</div>
-                    </div>
-                  </div>
-                  <div className="rounded-2xl bg-[#FED7C3] border border-[#E88B68] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#B83B24] leading-none">
-                      {activeSnapshot.summary.totalFailed}
-                    </span>
-                    <div>
-                      <div className="text-sm font-semibold text-[#B83B24]">Candidate fail</div>
-                      <div className="text-xs font-medium text-[#7C2B1B]">Needs fix</div>
-                    </div>
-                  </div>
-                  <div className="rounded-2xl bg-[#FEEAA7] border border-[#E6AE35] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#C27803] leading-none">
-                      {activeSnapshot.summary.totalNeedsReview}
-                    </span>
-                    <div>
-                      <div className="text-sm font-semibold text-[#C27803]">Needs review</div>
-                      <div className="text-xs font-medium text-[#783F04]">Designer judgment</div>
-                    </div>
-                  </div>
-                  <div className="rounded-2xl bg-white border border-[#E6DFF3] p-4 flex items-center gap-3.5">
-                    <span className="text-3xl font-bold text-[#7052B8] leading-none">
-                      {activeSnapshot.summary.passRate}%
-                    </span>
-                    <div>
-                      <div className="text-sm font-semibold text-[#2B2740]">Pass rate</div>
-                      <div className="text-xs text-[#5E5A78]">
-                        {activeSnapshot.summary.totalMetrics} applicable
+                {(() => {
+                  const hasMultiPage = Boolean(batchReport && batchReport.completedPages > 1);
+                  const isOverall = hasMultiPage && summaryScope === 'overall';
+                  const tilePassed = isOverall
+                    ? batchReport!.aggregate.totalPassed
+                    : activeSnapshot.summary.totalPassed;
+                  const tileFailed = isOverall
+                    ? batchReport!.aggregate.totalFailed
+                    : activeSnapshot.summary.totalFailed;
+                  const tileReview = isOverall
+                    ? batchReport!.aggregate.totalNeedsReview
+                    : activeSnapshot.summary.totalNeedsReview;
+                  const tileRate = isOverall
+                    ? batchReport!.aggregate.avgPassRate
+                    : activeSnapshot.summary.passRate;
+                  const tileTotal = isOverall
+                    ? tilePassed + tileFailed + tileReview
+                    : activeSnapshot.summary.totalMetrics;
+                  return (
+                    <div className="space-y-2.5">
+                      {hasMultiPage && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="inline-flex items-center rounded-full bg-[#F3F0F8] p-0.5 border border-[#E6DFF3] gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setSummaryScope('overall')}
+                              style={{ minHeight: 0, minWidth: 0 }}
+                              className={`h-7 px-3 rounded-full text-xs font-semibold transition-colors cursor-pointer ${summaryScope === 'overall'
+                                  ? 'bg-[#7052B8] text-white shadow-sm'
+                                  : 'text-[#5E5A78] hover:text-[#2B2740]'
+                                }`}
+                            >
+                              Overall ({batchReport!.completedPages} pages)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSummaryScope('page')}
+                              style={{ minHeight: 0, minWidth: 0 }}
+                              className={`h-7 px-3 rounded-full text-xs font-semibold transition-colors cursor-pointer truncate max-w-[240px] ${summaryScope === 'page'
+                                  ? 'bg-[#7052B8] text-white shadow-sm'
+                                  : 'text-[#5E5A78] hover:text-[#2B2740]'
+                                }`}
+                            >
+                              Selected: {formatPageDisplayTitle(selectedPage, htmlInput)}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div className="rounded-2xl bg-[#BCEFD5] border border-[#48B884] p-4 flex items-center gap-3.5">
+                          <span className="text-3xl font-bold text-[#0E6B47] leading-none">
+                            {isOverall
+                              ? `${tileTotal > 0 ? Math.round((tilePassed / tileTotal) * 100) : 0}%`
+                              : tilePassed}
+                          </span>
+                          <div>
+                            <div className="text-sm font-semibold text-[#0E6B47]">Pass</div>
+                            <div className="text-xs font-medium text-[#115239]">
+                              {isOverall ? `${tilePassed} / ${tileTotal} checks` : 'Verified checks'}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="rounded-2xl bg-[#FED7C3] border border-[#E88B68] p-4 flex items-center gap-3.5">
+                          <span className="text-3xl font-bold text-[#B83B24] leading-none">
+                            {isOverall
+                              ? `${tileTotal > 0 ? Math.round((tileFailed / tileTotal) * 100) : 0}%`
+                              : tileFailed}
+                          </span>
+                          <div>
+                            <div className="text-sm font-semibold text-[#B83B24]">Candidate fail</div>
+                            <div className="text-xs font-medium text-[#7C2B1B]">
+                              {isOverall ? `${tileFailed} / ${tileTotal} checks` : 'Needs fix'}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="rounded-2xl bg-[#FEEAA7] border border-[#E6AE35] p-4 flex items-center gap-3.5">
+                          <span className="text-3xl font-bold text-[#C27803] leading-none">
+                            {isOverall
+                              ? `${tileTotal > 0 ? Math.round((tileReview / tileTotal) * 100) : 0}%`
+                              : tileReview}
+                          </span>
+                          <div>
+                            <div className="text-sm font-semibold text-[#C27803]">Needs review</div>
+                            <div className="text-xs font-medium text-[#783F04]">
+                              {isOverall ? `${tileReview} / ${tileTotal} checks` : 'Designer judgment'}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="rounded-2xl bg-white border border-[#E6DFF3] p-4 flex items-center gap-3.5">
+                          <span className="text-3xl font-bold text-[#7052B8] leading-none">
+                            {tileRate}%
+                          </span>
+                          <div>
+                            <div className="text-sm font-semibold text-[#2B2740]">
+                              {isOverall ? 'Overall avg' : 'Pass rate'}
+                            </div>
+                            <div className="text-xs text-[#5E5A78]">
+                              {isOverall
+                                ? `Across ${batchReport!.completedPages} pages`
+                                : `${tileTotal} applicable`}
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Compact Scrollable Batch Audit Table (click a row to inspect that page's summary) */}
                 {batchReport && (
@@ -3005,7 +3372,10 @@ export function ChecklistWorkspace({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <Layers className="w-4 h-4 text-[#7052B8]" />
-                        <h2 className="text-sm font-bold text-[#2B2740]">
+                        <h2
+                          onDoubleClick={() => setShowBatchRedesignTrigger((v) => !v)}
+                          className="text-sm font-bold text-[#2B2740] select-none"
+                        >
                           Pages Overview
                         </h2>
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F0EAFF] text-[#5F43A3] font-semibold">
@@ -3017,102 +3387,246 @@ export function ChecklistWorkspace({
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] text-[#5E5A78]">
-                        Click any row to preview summary above
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {loadingPhase === 'batch-optimize' && batchOptimizeProgress ? (
+                          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F0EAFF] border border-[#CBB9F7] text-[11px] text-[#5F43A3] font-medium">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>
+                              Redesigning {batchOptimizeProgress.current}/{batchOptimizeProgress.total}:{' '}
+                              {formatPageDisplayTitle(batchOptimizeProgress.currentPage)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                batchOptimizeCancelRef.current = true;
+                                batchOptimizeAbortRef.current?.abort();
+                              }}
+                              style={{ minHeight: 0, minWidth: 0 }}
+                              className="px-2 py-0.5 rounded-full bg-white border border-[#CBB9F7] text-[10px] font-semibold text-[#B42318] hover:bg-[#FED7C3]"
+                            >
+                              Stop
+                            </button>
+                          </div>
+                        ) : showBatchRedesignTrigger ? (
+                          (() => {
+                            const pendingCount = batchReport.pages.filter(
+                              (p) => !p.error && !batchApprovals[p.page] && p.summary.totalFailed > 0
+                            ).length;
+                            if (pendingCount === 0) {
+                              return (
+                                <span className="text-[11px] text-[#5E5A78]">
+                                  Click any row to preview summary above
+                                </span>
+                              );
+                            }
+                            return (
+                              <button
+                                type="button"
+                                disabled={loadingPhase !== 'idle'}
+                                onClick={() => void runOptimizeAllPages()}
+                                style={{ minHeight: 28, minWidth: 0 }}
+                                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-xl bg-[#7052B8] hover:bg-[#5F43A3] text-white text-[11px] font-semibold transition-colors disabled:opacity-50"
+                                title="Run Full Redesign across all unapproved pages with failing checks"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span>Full Redesign All ({pendingCount})</span>
+                              </button>
+                            );
+                          })()
+                        ) : (
+                          <span className="text-[11px] text-[#5E5A78]">
+                            Click any row to preview summary above
+                          </span>
+                        )}
+                      </div>
                     </div>
+
+                    {error && (
+                      <div className="px-3 py-2 rounded-xl bg-[#FED7C3] border border-[#E88B68] text-xs text-[#7C2B1B] flex items-center justify-between gap-2">
+                        <span>{error}</span>
+                        <button
+                          type="button"
+                          onClick={() => setError('')}
+                          style={{ minHeight: 0, minWidth: 0 }}
+                          className="text-[#7C2B1B] hover:text-[#2B2740] font-semibold"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
 
                     <div className="max-h-[280px] overflow-y-auto overflow-x-auto rounded-xl border border-[#E6DFF3]">
                       <table className="w-full text-left text-xs">
                         <thead className="sticky top-0 z-10 bg-[#FBF9FF] text-[#5E5A78] border-b border-[#E6DFF3]">
                           <tr>
-                            <th className="px-3 py-2 font-medium">Page</th>
-                            <th className="px-3 py-2 font-medium">Pass Rate</th>
-                            <th className="px-3 py-2 font-medium">UX</th>
-                            <th className="px-3 py-2 font-medium">UI</th>
-                            <th className="px-3 py-2 font-medium">Failed</th>
-                            <th className="px-3 py-2 font-medium">Review</th>
+                            {(
+                              [
+                                { key: 'page', label: 'Page', defaultDir: 'asc' },
+                                { key: 'passRate', label: 'Pass Rate', defaultDir: 'asc' },
+                                { key: 'ux', label: 'UX', defaultDir: 'asc' },
+                                { key: 'ui', label: 'UI', defaultDir: 'asc' },
+                                { key: 'failed', label: 'Failed', defaultDir: 'desc' },
+                                { key: 'review', label: 'Review', defaultDir: 'desc' },
+                              ] as const
+                            ).map((col) => {
+                              const isActive = batchSortKey === col.key;
+                              return (
+                                <th key={col.key} className="px-3 py-2 font-medium">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (batchSortKey === col.key) {
+                                        setBatchSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+                                      } else {
+                                        setBatchSortKey(col.key);
+                                        setBatchSortDir(col.defaultDir);
+                                      }
+                                    }}
+                                    style={{ minHeight: 0, minWidth: 0 }}
+                                    className={`inline-flex items-center gap-1 cursor-pointer transition-colors ${isActive
+                                      ? 'text-[#5F43A3] font-semibold'
+                                      : 'text-[#5E5A78] hover:text-[#2B2740]'
+                                      }`}
+                                  >
+                                    <span>{col.label}</span>
+                                    {isActive ? (
+                                      batchSortDir === 'asc' ? (
+                                        <ArrowUp className="w-3 h-3" />
+                                      ) : (
+                                        <ArrowDown className="w-3 h-3" />
+                                      )
+                                    ) : (
+                                      <ArrowUpDown className="w-3 h-3 opacity-40" />
+                                    )}
+                                  </button>
+                                </th>
+                              );
+                            })}
                             <th className="px-3 py-2 font-medium text-right">Action</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#E6DFF3]">
-                          {batchReport.pages.map((p) => {
-                            const isCurrent = p.page === selectedPage;
-                            const isWorst = p.page === batchReport.aggregate.worstPage;
-                            const approvedInfo = batchApprovals[p.page];
-                            const hasDraftRuns = !approvedInfo && p.result.iterations.length > 1;
-                            return (
-                              <tr
-                                key={p.page}
-                                onClick={() => !p.error && void selectBatchPageForOptimize(p, false)}
-                                className={`transition-colors ${p.error ? '' : 'cursor-pointer'
-                                  } ${isCurrent ? 'bg-[#F0EAFF]/75' : 'hover:bg-[#FBF9FF]'}`}
-                              >
-                                <td className="px-3 py-2 font-mono text-[#2B2740]">
-                                  <span>{p.page}</span>
-                                  {approvedInfo && (
-                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#7052B8] text-white font-sans font-semibold">
-                                      Approved ({approvedInfo.passRate}%)
+                          {[...batchReport.pages]
+                            .sort((a, b) => {
+                              if (a.error && !b.error) return 1;
+                              if (!a.error && b.error) return -1;
+                              const dir = batchSortDir === 'asc' ? 1 : -1;
+                              if (batchSortKey === 'page') {
+                                return a.page.localeCompare(b.page) * dir;
+                              }
+                              if (batchSortKey === 'passRate') {
+                                const aRate = batchApprovals[a.page]?.passRate ?? a.summary.passRate;
+                                const bRate = batchApprovals[b.page]?.passRate ?? b.summary.passRate;
+                                return (aRate - bRate) * dir || a.page.localeCompare(b.page);
+                              }
+                              if (batchSortKey === 'ux') {
+                                const aUx = a.summary.ux.passed / Math.max(1, a.summary.ux.total);
+                                const bUx = b.summary.ux.passed / Math.max(1, b.summary.ux.total);
+                                return (aUx - bUx) * dir || a.page.localeCompare(b.page);
+                              }
+                              if (batchSortKey === 'ui') {
+                                const aUi = a.summary.ui.passed / Math.max(1, a.summary.ui.total);
+                                const bUi = b.summary.ui.passed / Math.max(1, b.summary.ui.total);
+                                return (aUi - bUi) * dir || a.page.localeCompare(b.page);
+                              }
+                              if (batchSortKey === 'failed') {
+                                return (
+                                  (a.summary.totalFailed - b.summary.totalFailed) * dir ||
+                                  a.page.localeCompare(b.page)
+                                );
+                              }
+                              return (
+                                (a.summary.totalNeedsReview - b.summary.totalNeedsReview) * dir ||
+                                a.page.localeCompare(b.page)
+                              );
+                            })
+                            .map((p) => {
+                              const isCurrent = p.page === selectedPage;
+                              const isWorst = p.page === batchReport.aggregate.worstPage;
+                              const approvedInfo = batchApprovals[p.page];
+                              const hasDraftRuns = !approvedInfo && p.result.iterations.length > 1;
+                              return (
+                                <tr
+                                  key={p.page}
+                                  onClick={() => !p.error && void selectBatchPageForOptimize(p, false)}
+                                  className={`transition-colors ${p.error ? '' : 'cursor-pointer'
+                                    } ${isCurrent ? 'bg-[#F0EAFF]/75' : 'hover:bg-[#FBF9FF]'}`}
+                                >
+                                  <td className="px-3 py-2 font-medium text-[#2B2740]">
+                                    <span className="relative group/pagename inline-block">
+                                      <span>
+                                        {formatPageDisplayTitle(p.page, p.result.iterations[0]?.html)}
+                                      </span>
+                                      <span
+                                        role="tooltip"
+                                        className="pointer-events-none absolute left-0 top-full mt-1 px-2 py-0.5 rounded-md bg-[#2B2740] text-white font-mono text-[10px] font-normal whitespace-nowrap shadow-lg opacity-0 group-hover/pagename:opacity-100 transition-opacity duration-150 z-30"
+                                      >
+                                        {p.page}
+                                      </span>
                                     </span>
-                                  )}
-                                  {hasDraftRuns && (
-                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FEEAA7] border border-[#E6AE35] text-[#783F04] font-sans font-semibold">
-                                      Draft ({p.summary.passRate}%)
-                                    </span>
-                                  )}
-                                  {isWorst && !approvedInfo && !hasDraftRuns && (
-                                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FED7C3] text-[#7C2B1B] font-sans">
-                                      Worst
-                                    </span>
-                                  )}
-                                </td>
-                                {p.error ? (
-                                  <td colSpan={5} className="px-3 py-2 text-[#B42318]">
-                                    {p.error}
+                                    {approvedInfo && (
+                                      <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#7052B8] text-white font-sans font-semibold">
+                                        Approved ({approvedInfo.passRate}%)
+                                      </span>
+                                    )}
+                                    {hasDraftRuns && (
+                                      <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FEEAA7] border border-[#E6AE35] text-[#783F04] font-sans font-semibold">
+                                        Draft ({p.summary.passRate}%)
+                                      </span>
+                                    )}
+                                    {isWorst && !approvedInfo && !hasDraftRuns && (
+                                      <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[#FED7C3] text-[#7C2B1B] font-sans">
+                                        Worst
+                                      </span>
+                                    )}
                                   </td>
-                                ) : (
-                                  <>
-                                    <td className="px-3 py-2 font-semibold text-[#2B2740]">
-                                      {approvedInfo ? (
-                                        <span>
-                                          <span className="text-[#7052B8]">{approvedInfo.passRate}%</span>
-                                          <span className="ml-1 text-[10px] font-normal text-[#5E5A78]">
-                                            (was {p.summary.passRate}%)
+                                  {p.error ? (
+                                    <td colSpan={5} className="px-3 py-2 text-[#B42318]">
+                                      {p.error}
+                                    </td>
+                                  ) : (
+                                    <>
+                                      <td className="px-3 py-2 font-semibold text-[#2B2740]">
+                                        {approvedInfo ? (
+                                          <span>
+                                            <span className="text-[#7052B8]">{approvedInfo.passRate}%</span>
+                                            <span className="ml-1 text-[10px] font-normal text-[#5E5A78]">
+                                              (was {p.summary.passRate}%)
+                                            </span>
                                           </span>
-                                        </span>
-                                      ) : (
-                                        `${p.summary.passRate}%`
-                                      )}
-                                    </td>
-                                    <td className="px-3 py-2 text-[#2B2740]">
-                                      {p.summary.ux.passed}/{p.summary.ux.total}
-                                    </td>
-                                    <td className="px-3 py-2 text-[#2B2740]">
-                                      {p.summary.ui.passed}/{p.summary.ui.total}
-                                    </td>
-                                    <td className="px-3 py-2 text-[#B42318] font-medium">{p.summary.totalFailed}</td>
-                                    <td className="px-3 py-2 text-[#783F04] font-medium">{p.summary.totalNeedsReview}</td>
-                                  </>
-                                )}
-                                <td className="px-3 py-1.5 text-right">
-                                  {isCurrent ? (
-                                    <button
-                                      type="button"
-                                      disabled={Boolean(p.error)}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void selectBatchPageForOptimize(p, true);
-                                      }}
-                                      style={{ minHeight: 28, minWidth: 0 }}
-                                      className="inline-flex items-center h-7 px-3 rounded-xl text-[11px] font-medium bg-[#7052B8] hover:bg-[#5F43A3] text-white transition-colors disabled:opacity-40"
-                                    >
-                                      Open Studio &rarr;
-                                    </button>
-                                  ) : null}
-                                </td>
-                              </tr>
-                            );
-                          })}
+                                        ) : (
+                                          `${p.summary.passRate}%`
+                                        )}
+                                      </td>
+                                      <td className="px-3 py-2 text-[#2B2740]">
+                                        {p.summary.ux.passed}/{p.summary.ux.total}
+                                      </td>
+                                      <td className="px-3 py-2 text-[#2B2740]">
+                                        {p.summary.ui.passed}/{p.summary.ui.total}
+                                      </td>
+                                      <td className="px-3 py-2 text-[#B42318] font-medium">{p.summary.totalFailed}</td>
+                                      <td className="px-3 py-2 text-[#783F04] font-medium">{p.summary.totalNeedsReview}</td>
+                                    </>
+                                  )}
+                                  <td className="px-3 py-1.5 text-right">
+                                    {isCurrent ? (
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(p.error)}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void selectBatchPageForOptimize(p, true);
+                                        }}
+                                        style={{ minHeight: 28, minWidth: 0 }}
+                                        className="inline-flex items-center h-7 px-3 rounded-xl text-[11px] font-medium bg-[#7052B8] hover:bg-[#5F43A3] text-white transition-colors disabled:opacity-40"
+                                      >
+                                        Open Studio &rarr;
+                                      </button>
+                                    ) : null}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                         </tbody>
                       </table>
                     </div>
@@ -3170,7 +3684,7 @@ export function ChecklistWorkspace({
                               </span>
                             )}
                             {failCount === 0 && reviewCount === 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#87E5B3] text-[#103E2E] font-semibold">
+                              <span className="px-2 py-0.5 rounded-full bg-[#BCEFD5] text-[#0E6B47] font-semibold">
                                 All clear
                               </span>
                             )}

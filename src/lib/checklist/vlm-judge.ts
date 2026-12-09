@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
+import { fetchWithRateLimitRetry } from './rate-limit';
 import type { AuditContextInput, ChecklistJsonPatch, GoalAlignmentReview, VlmReviewSummary } from './types';
 
 const VlmVerdictSchema = z.object({
@@ -138,7 +139,7 @@ async function callMultimodalVisionJson(
       const endpoint = cpeBase.endsWith('/chat/completions')
         ? cpeBase
         : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
-      const response = await fetch(endpoint, {
+      const response = await fetchWithRateLimitRetry(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

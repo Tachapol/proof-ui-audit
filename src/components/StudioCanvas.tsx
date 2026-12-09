@@ -42,6 +42,7 @@ import type {
   ChecklistStatus,
   IterationSnapshot,
 } from '@/lib/checklist/types';
+import { formatPageDisplayTitle } from '@/lib/checklist/page-title';
 
 export type CanvasViewportPreset = 'desktop' | 'tablet' | 'mobile';
 export type CanvasCompareMode = 'split' | 'slider' | 'after';
@@ -54,7 +55,7 @@ const PRESET_DIMENSIONS: Record<CanvasViewportPreset, { width: number; height: n
 };
 
 function ChecklistStatusIcon({ status }: { status: ChecklistStatus }) {
-  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#103E2E] shrink-0" />;
+  if (status === 'pass') return <CheckCircle2 className="w-4 h-4 text-[#0E6B47] shrink-0" />;
   if (status === 'fail') return <XCircle className="w-4 h-4 text-[#B42318] shrink-0" />;
   if (status === 'needsReview') return <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />;
   return <MinusCircle className="w-4 h-4 text-[#9B95B0] shrink-0" />;
@@ -806,9 +807,17 @@ export function StudioCanvas({
             <ArrowLeft className="w-3 h-3" />
             <span>Summary</span>
           </button>
-          <span className="text-[11px] font-mono text-[#5E5A78] truncate max-w-[160px]" title={selectedPage}>
-            {selectedPage}
-          </span>
+          <div className="relative group/studiopage">
+            <span className="block text-xs font-medium text-[#2B2740] truncate max-w-[200px]">
+              {formatPageDisplayTitle(selectedPage, activeSnapshot.html)}
+            </span>
+            <span
+              role="tooltip"
+              className="pointer-events-none absolute left-0 top-full mt-1.5 px-2 py-0.5 rounded-md bg-[#2B2740] text-white font-mono text-[10px] whitespace-nowrap shadow-lg opacity-0 group-hover/studiopage:opacity-100 transition-opacity duration-150 z-40"
+            >
+              {selectedPage}
+            </span>
+          </div>
         </div>
 
         {/* Center Controls: Desktop / Tablet / Mobile Pill + Compare (always visible on Canvas) */}
@@ -935,7 +944,7 @@ export function StudioCanvas({
               setShowApproveBanner(true);
             }}
             className={`inline-flex items-center gap-1 h-7 px-3 rounded-xl text-[11px] font-semibold transition-colors ${approvedIter === activeSnapshot.iteration
-              ? 'bg-[#87E5B3] text-[#103E2E] border border-[#45B87D]'
+              ? 'bg-[#BCEFD5] text-[#0E6B47] border border-[#48B884]'
               : 'bg-[#7052B8] hover:bg-[#5F43A3] text-white'
               }`}
           >
@@ -1174,7 +1183,8 @@ export function StudioCanvas({
                     it.vlmReview?.verdict === 'reject' ||
                     Boolean(it.notes?.includes('Desktop layout now overflows at 1280px.')) ||
                     Boolean(it.notes?.startsWith('Gate '));
-                  const isRecommended = result.bestIteration === it.iteration && !isRejected;
+                  const isRecommended =
+                    it.iteration > 0 && result.bestIteration === it.iteration && !isRejected;
                   const isPendingReview =
                     isOptimizing && it.iteration > 0 && !isRecommended && !isRejected;
                   return (
@@ -1191,7 +1201,7 @@ export function StudioCanvas({
                         <span className="font-medium text-[#2B2740] whitespace-nowrap">{it.label}</span>
                         <span
                           className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded shrink-0 ${it.summary.passRate >= 80
-                            ? 'text-[#103E2E] bg-[#87E5B3]'
+                            ? 'text-[#0E6B47] bg-[#BCEFD5]'
                             : it.summary.passRate >= 60
                               ? 'text-[#783F04] bg-[#FEEAA7]'
                               : 'text-[#7C2B1B] bg-[#FED7C3]'
@@ -1217,7 +1227,7 @@ export function StudioCanvas({
                             </span>
                           )}
                           {isRecommended && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#87E5B3] text-[#103E2E] font-medium whitespace-nowrap">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#BCEFD5] text-[#0E6B47] font-medium whitespace-nowrap">
                               Recommended
                             </span>
                           )}
@@ -1225,7 +1235,7 @@ export function StudioCanvas({
                             <span
                               className={`text-[10px] px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${
                                 it.goalReview.goalStatus === 'met'
-                                  ? 'bg-[#87E5B3] text-[#103E2E]'
+                                  ? 'bg-[#BCEFD5] text-[#0E6B47]'
                                   : it.goalReview.goalStatus === 'partial'
                                     ? 'bg-[#FEEAA7] text-[#783F04]'
                                     : 'bg-[#FED7C3] text-[#7C2B1B]'
@@ -1824,6 +1834,18 @@ export function StudioCanvas({
                             }`}
                           >
                             <div className="flex items-start gap-2">
+                              <span
+                                className={`mt-0.5 text-[#5E5A78] shrink-0 ${
+                                  isOptimizing
+                                    ? 'opacity-30'
+                                    : isDragging
+                                      ? 'text-[#7052B8]'
+                                      : 'hover:text-[#2B2740]'
+                                }`}
+                                title="Drag anywhere on card to reorder priority"
+                              >
+                                <GripVertical className="w-3.5 h-3.5" />
+                              </span>
                               <input
                                 type="checkbox"
                                 checked={isSelected}
@@ -1869,21 +1891,9 @@ export function StudioCanvas({
                                   {item.measuredSummary}
                                 </div>
                               </button>
-                              <span
-                                className={`mt-0.5 text-[#5E5A78] shrink-0 ${
-                                  isOptimizing
-                                    ? 'opacity-30'
-                                    : isDragging
-                                      ? 'text-[#7052B8]'
-                                      : 'hover:text-[#2B2740]'
-                                }`}
-                                title="Drag anywhere on card to reorder priority"
-                              >
-                                <GripVertical className="w-3.5 h-3.5" />
-                              </span>
                             </div>
                             {isNeedsReview && (
-                              <div className="mt-1.5 pl-5 flex items-center justify-between gap-2">
+                              <div className="mt-1.5 pl-10 flex items-center justify-between gap-2">
                                 {isReviewed ? (
                                   <span className="text-[10px] text-[#7052B8]">Confirmed for fix</span>
                                 ) : (
@@ -1918,18 +1928,18 @@ export function StudioCanvas({
                       title="Click to filter passed metrics"
                       className={`group cursor-pointer h-full text-left p-3 rounded-2xl border flex items-center gap-2.5 transition-all duration-150 ${
                         metricsScoreFilter === 'pass'
-                          ? 'bg-[#87E5B3] border-[#45B87D] ring-1 ring-[#45B87D] shadow-sm'
-                          : 'bg-[#87E5B3] border-[#45B87D] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
+                          ? 'bg-[#BCEFD5] border-[#48B884] ring-1 ring-[#48B884] shadow-sm'
+                          : 'bg-[#BCEFD5] border-[#48B884] hover:-translate-y-0.5 hover:shadow-sm hover:brightness-95 active:translate-y-0'
                       }`}
                     >
-                      <span className="text-2xl font-bold text-[#103E2E] leading-none">
+                      <span className="text-2xl font-bold text-[#0E6B47] leading-none">
                         {activeSnapshot.summary.totalPassed}
                       </span>
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#103E2E] truncate">Pass</div>
+                        <div className="text-xs font-semibold text-[#0E6B47] truncate">Pass</div>
                       </div>
                       <ChevronRight
-                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#103E2E] transition-all duration-150 ${
+                        className={`ml-auto w-3.5 h-3.5 shrink-0 text-[#0E6B47] transition-all duration-150 ${
                           metricsScoreFilter === 'pass'
                             ? 'opacity-100 translate-x-0.5'
                             : 'opacity-45 group-hover:opacity-90 group-hover:translate-x-0.5'
@@ -2128,7 +2138,7 @@ export function StudioCanvas({
                       const gr = activeSnapshot.goalReview;
                       const badgeStyle =
                         gr.goalStatus === 'met'
-                          ? 'bg-[#87E5B3] text-[#103E2E]'
+                          ? 'bg-[#BCEFD5] text-[#0E6B47]'
                           : gr.goalStatus === 'partial'
                             ? 'bg-[#FEEAA7] text-[#783F04]'
                             : 'bg-[#FED7C3] text-[#7C2B1B]';
@@ -2188,7 +2198,7 @@ export function StudioCanvas({
                               {checks.map((chk, idx) => (
                                 <li key={idx} className="flex items-start gap-1.5 text-[11px] leading-snug">
                                   {chk.met ? (
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E] shrink-0 mt-0.5" />
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#0E6B47] shrink-0 mt-0.5" />
                                   ) : (
                                     <XCircle className="w-3.5 h-3.5 text-[#B42318] shrink-0 mt-0.5" />
                                   )}
@@ -2242,7 +2252,7 @@ export function StudioCanvas({
                       }
                       const vlmBadgeStyle =
                         vr.verdict === 'approve'
-                          ? 'bg-[#87E5B3] text-[#103E2E]'
+                          ? 'bg-[#BCEFD5] text-[#0E6B47]'
                           : vr.verdict === 'warn'
                             ? 'bg-[#FEEAA7] text-[#783F04]'
                             : vr.verdict === 'reject'
@@ -2314,7 +2324,7 @@ export function StudioCanvas({
                                   <span
                                     className={`px-1.5 py-0.5 rounded font-semibold ${
                                       vr.semanticPass
-                                        ? 'bg-[#87E5B3] text-[#103E2E]'
+                                        ? 'bg-[#BCEFD5] text-[#0E6B47]'
                                         : 'bg-[#FED7C3] text-[#7C2B1B]'
                                     }`}
                                   >
@@ -2377,9 +2387,9 @@ export function StudioCanvas({
                 {/* Block 2: Fixed checks (open by default) */}
                 {activeSnapshot.resolvedIds.length > 0 && (
                   <details open className="group/fixed space-y-1.5">
-                    <summary className="cursor-pointer list-none text-[11px] font-medium text-[#103E2E] flex items-center justify-between gap-1">
+                    <summary className="cursor-pointer list-none text-[11px] font-medium text-[#0E6B47] flex items-center justify-between gap-1">
                       <span className="inline-flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#103E2E]" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#0E6B47]" />
                         Fixed ({activeSnapshot.resolvedIds.length})
                       </span>
                       <ChevronDown className="w-3.5 h-3.5 text-[#5E5A78] transition-transform -rotate-90 group-open/fixed:rotate-0" />
@@ -2579,7 +2589,7 @@ export function StudioCanvas({
                 onClick={onNextBatchPage}
                 className="inline-flex items-center gap-1 h-6 px-3 rounded-full bg-[#7052B8] hover:bg-[#5F43A3] text-[11px] font-medium text-white transition-colors"
               >
-                Next: {nextBatchPage.page}
+                Next: {formatPageDisplayTitle(nextBatchPage.page)}
                 <ArrowRight className="w-3 h-3" />
               </button>
             )}

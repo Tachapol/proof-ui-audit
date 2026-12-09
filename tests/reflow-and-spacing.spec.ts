@@ -38,8 +38,8 @@ test.describe('Phase 3: Reflow & Text Spacing Correctness Suite', () => {
     expect(failGroup!.representative.wcagCriterion).toBe('WCAG 2.2 SC 1.4.10 Reflow');
     expect(
       failGroup!.occurrences.some((occ) => occ.selector.includes('#reflow-fail-banner')) ||
-        failGroup!.representative.selector.includes('#reflow-fail-banner') ||
-        JSON.stringify(failGroup!.representative.measured).includes('#reflow-fail-banner')
+      failGroup!.representative.selector.includes('#reflow-fail-banner') ||
+      JSON.stringify(failGroup!.representative.measured).includes('#reflow-fail-banner')
     ).toBe(true);
   });
 
