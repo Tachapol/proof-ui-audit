@@ -1,0 +1,49 @@
+{
+  "fixtureId": "ecommerce-bench",
+  "version": "1.0.0",
+  "brandName": "Loom & Clay",
+  "canonicalSource": "src/fixtures/ecommerce-bench/builder.ts",
+  "runnableBasePath": "/fixtures/ecommerce-bench",
+  "staticBundleDir": "artifacts/fixtures/ecommerce-bench-v1",
+  "separateGroundTruthPath": "docs/research/ecommerce-bench-ground-truth.json",
+  "frozenAt": "2026-12-16T18:18:16.698Z",
+  "pages": [
+    {
+      "id": "home",
+      "filename": "index.html",
+      "title": "Loom & Clay — Handcrafted Stoneware Home",
+      "bytes": 43881,
+      "sha256": "b5d9b8a3e780782be4a121f0446e53a9e68a4dbad56b7cf1e2137033b4bddffa"
+    },
+    {
+      "id": "products",
+      "filename": "products.html",
+      "title": "Shop Stoneware Collection — Loom & Clay",
+      "bytes": 48320,
+      "sha256": "62a1435e0cf609b01d4926fb0e4733df7c4c303d110c29f9639bf0161c7cdbc0"
+    },
+    {
+      "id": "product-detail",
+      "filename": "product-detail.html",
+      "title": "Kiln-Glazed Stoneware Mug — Loom & Clay",
+      "bytes": 40768,
+      "sha256": "4d6c7daf338ed28b737fc8ab2fc720a55fa51250065db4574cf66d92f24d1e7f"
+    },
+    {
+      "id": "cart",
+      "filename": "cart.html",
+      "title": "Your Shopping Cart — Loom & Clay",
+      "bytes": 39942,
+      "sha256": "d4ec3f9f2120f15f7c59fd776ffe873e167eb133337c18d3317a566f468ef64b"
+    },
+    {
+      "id": "checkout",
+      "filename": "checkout.html",
+      "title": "Simulated Checkout — Loom & Clay",
+      "bytes": 41644,
+      "sha256": "28113eb5d921fde0c3dcd5b6aba7108c203389ef8e961cf321144ee66d3a2678"
+    }
+  ],
+  "bundleSha256": "5308720da5104c3eae2002ab90286e216c851e4e0e86e4c8b7b9ad02695f07de",
+  "groundTruthSha256": "e8fe6325987070e1d32624f07a559682d3c7f9b9cf412730a882db8c4d59c836"
+}

@@ -11,9 +11,11 @@ describe('Audit API - HTML Code Snippet & Pre-Deployment Audit', () => {
       <button id="action-btn" style="width: 18px; height: 18px; background: #2563eb; color: #ffffff;">Go</button>
     </div>`;
 
-    const req = new Request('http://localhost:3123/api/audit', {
+    // This direct handler call does not pass through Next's HTTP server to set Host.
+    const auditOrigin = new URL(process.env.PROOFUI_TEST_AUDIT_ORIGIN ?? 'http://localhost:3123');
+    const req = new Request(new URL('/api/audit', auditOrigin), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Host: auditOrigin.host },
       body: JSON.stringify({
         html: sampleHtml,
         productContext: {
