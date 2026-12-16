@@ -1,0 +1,212 @@
+.workspaceRoot {
+  --pm-canvas: #f3f0f8;
+  --pm-surface: #ffffff;
+  --pm-surface-subtle: #f5f3f9;
+  --pm-border: #e5dfef;
+  --pm-border-strong: #cfc4ec;
+  --pm-ink: #1f1b2e;
+  --pm-ink-secondary: #5e5a78;
+  --pm-ink-muted: #7c7694;
+  --pm-accent: #7052b8;
+  --pm-accent-hover: #5f43a3;
+  --pm-segmented-active: #5b5470;
+  background-color: var(--pm-canvas);
+  color: var(--pm-ink);
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 1023px) {
+  .workspaceRoot {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+}
+
+.skipLink {
+  position: absolute;
+  inset-inline-start: -9999px;
+  inset-block-start: 6px;
+  z-index: 80;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--pm-accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skipLink:focus-visible {
+  inset-inline-start: 12px;
+  outline: 2px solid #1f1b2e !important;
+  outline-offset: 2px !important;
+}
+
+/* Restore crisp focus indicator over global button:focus-visible outline suppression */
+.workspaceRoot button:focus-visible,
+.workspaceRoot a:focus-visible,
+.workspaceRoot select:focus-visible,
+.workspaceRoot [role="separator"]:focus-visible,
+.workspaceRoot [tabindex="0"]:focus-visible {
+  outline: 2px solid #7052b8 !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 1px #ffffff !important;
+}
+
+.dotGridCanvas {
+  background-color: #f3f0f8;
+  background-image: radial-gradient(#dbd3ea 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.scrollRegion {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+/* Restrained desktop studio tabs: neutral hover + crisp 2px bottom accent indicator */
+.tabList {
+  display: flex;
+  flex: 0 0 auto;
+  height: 36px;
+  border-block-end: 1px solid var(--pm-border);
+  background: #ffffff;
+  padding-inline: 12px;
+  gap: 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabList::-webkit-scrollbar {
+  display: none;
+}
+
+.tabButton {
+  position: relative;
+  flex: none;
+  height: 36px;
+  padding-inline: 2px;
+  background: transparent;
+  border: none;
+  color: var(--pm-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tabButton:hover {
+  color: var(--pm-ink);
+}
+
+.tabButton[aria-selected="true"] {
+  color: var(--pm-accent);
+  font-weight: 600;
+}
+
+.tabButton[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  border-block-end: 2px solid var(--pm-accent);
+}
+
+.nodeCard {
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
+}
+
+.nodeCard:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px -10px rgba(31, 27, 46, 0.24);
+}
+
+.splitterHandle {
+  width: 7px;
+  flex: 0 0 7px;
+  cursor: col-resize;
+  background: transparent;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.splitterHandle::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 3px;
+  width: 1px;
+  background: var(--pm-border);
+  transition: background-color 0.12s ease, width 0.12s ease;
+}
+
+.splitterHandle:hover::before,
+.splitterHandle[data-dragging="true"]::before {
+  width: 2px;
+  background: var(--pm-accent);
+}
+
+.journeyDash {
+  stroke-dasharray: 6 4;
+  animation: journeyFlow 1.2s linear infinite;
+}
+
+@keyframes journeyFlow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.toolbarProgressBar {
+  animation: indeterminateBar 1.3s ease-in-out infinite;
+}
+
+@keyframes indeterminateBar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.skeletonBlock {
+  background: linear-gradient(90deg, #efebf7 25%, #e4ddf2 50%, #efebf7 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nodeCard,
+  .journeyDash,
+  .toolbarProgressBar,
+  .skeletonBlock {
+    transition: none;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .tabButton[aria-selected="true"]::after {
+    border-block-end-color: Highlight;
+  }
+}

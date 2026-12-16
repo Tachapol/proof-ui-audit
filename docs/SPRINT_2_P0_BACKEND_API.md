@@ -57,3 +57,11 @@ By default, state is stored under `.proofui-data/projects`. Set `PROOFUI_PROJECT
 ## Run the regression suite on an isolated port
 
 The legacy snippet audit test launches real Chromium and needs a server running from the same worktree so both processes share sandbox snippets. Start the built server on an unused loopback port, for example with `npm run start -- --port 3139 --hostname 127.0.0.1`. From the same worktree, run `PROOFUI_TEST_AUDIT_ORIGIN=http://127.0.0.1:3139 npm run test`. The test uses that origin to set the request's Host header.
+
+## Project Map frontend
+
+Open `/project-map` to import HTML files, or open `/project-map?project={projectId}` to reopen a project. The file picker imports at the root and uses each filename as its route. Select `index.html` as one of the files to make it the graph entry, or the first file becomes the entry. Call the import API directly for bundles that need custom route paths.
+
+The workspace polls the persisted job after a reload and shows the most recent successful evidence for each page. A failed or cancelled job can be retried as a new audit of the same revision. The Issues tab shows project findings only when the API supplies those records. It displays checklist evidence separately, with explicit states for checks that were not evaluated or were not applicable. P0 does not produce cluster, design intent, or journey evaluations, and imported pages without a thumbnail use a route placeholder.
+
+To verify the frontend on an already-running worker, use `PROOFUI_E2E_ORIGIN=http://127.0.0.1:3139 npm run test:e2e -- tests/project-map.spec.ts`. Give the server a separate `PROOFUI_PROJECT_DATA_DIR` for the run because the test imports and audits real projects.
