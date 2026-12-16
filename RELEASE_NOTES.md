@@ -1,3 +1,32 @@
+# Release Notes — ProofUI Semester 1 Milestone (`v1.0-semester1`)
+
+> **Human-in-the-Loop UX/UI Audit, Optimization & Multi-Layer Verification Workspace**  
+> *End-of-Semester 1 milestone finalizing the full Home → Setup → Summary → Studio → Export workflow, calibration fixtures, safety guards, and AI observability.*
+
+## Highlights in `v1.0-semester1`
+
+### 1. End-to-End Designer Workspace (`/`)
+- **Home Project Dashboard**: Live HTML thumbnails, 3-tier pass-rate badges (`>= 80%` green, `60–79%` yellow, `< 60%` red) reflecting `Approved → Best → Baseline` (and Overall pass rate for multi-page sites), pin/rename/search actions, and IndexedDB + `localStorage` persistence.
+- **Context-Aware Input & Multi-Page Summary**: Folder/file upload or HTML paste, AI `Auto-generate context`, input locking during active audits, **Overall vs Selected Page** metrics, **Pages Overview** sorted worst-first, and Markdown/JSON/HTML report export.
+- **Interactive Studio**: `Split` / `Slider` / `After` preview modes, outline-only element highlighting without background overrides, auto-scroll to highlighted elements, automatic `320px` Mobile Reflow viewport switching & restore, **Choose Metrics** synced to `activeSnapshot` with `Needs Review` confirmation gating and drag-and-drop ordering, **Design Inspector** (**Goal Alignment**, **Visual Review**, **Gate 1 Check** rejection details), **Metrics Score** 36-metric UX/UI breakdown (`Hide N/A`), and multi-round iteration continuation (`Iteration 1, 2, 3...`) with stale-request cancellation on project/page switches.
+
+### 2. Controlled AI Optimization & Deterministic Safeguards
+- **Two Optimization Modes**: **Targeted Patch** (Cheerio JSON Patch with Gate 1 incremental progress checks and feedback-guided retries) and **Full Redesign** (self-contained HTML/CSS rewrites with strict early stopping).
+- **Redesign Guards (`redesign-guards.ts`)**: Masks `<svg>` logos, long SVGs, and `data:image` / `data:font` / `data:application` base64 & inline SVG URIs before LLM calls (**Asset Lock**), enforces `prepareRedesignSourceHtml(..., 80000)` so `<body>` content survives oversized `<head>` styles, enforces **Light/Dark Surface Polarity Lock**, and rejects excessive copy/control/form/heading removal via deterministic **Content-Loss Guard**.
+- **Rate-Limit Resilience (`rate-limit.ts`)**: Bounded exponential backoff + jitter + `Retry-After` handling with retry telemetry and automatic model fallback (`gpt-6-luna` → `qwen3.8-27b` → `gemini-2.5-flash`).
+
+### 3. Calibration Fixtures & AI Observability
+- **Controlled Fixtures Catalog (`/fixtures`)**: Side-by-side comparison cards for `UI-01` through `UI-12` (Defect vs Reference) across Contrast, Target Size, Reflow, and Text Spacing.
+- **AI Status & Telemetry Dashboard (`/ai` & `/api/ai/status`)**: Live model health probes (`Check Now`), masked gateway/retry configuration overview, reliability/token/cost cards, and filterable `.proofui-data/ai-logs.json` request logs.
+
+### 4. Verification Snapshot (Semester 1 Sign-off)
+- **TypeScript (`npm run typecheck`)**: `0 errors`
+- **ESLint (`npm run lint`)**: `0 errors`
+- **Vitest Suite (`npm test`)**: **331 / 331 tests passed** across **38 test files**
+- **Playwright E2E (`tests/`)**: **30 / 30 tests** across **7 aligned spec files**
+
+---
+
 # Release Notes — ProofUI Audit PoC v1.0.0 (`proofui-audit-poc-v1`)
 
 > **Evidence-Based UX/UI Optimization with Designer-in-the-Loop Validation**  

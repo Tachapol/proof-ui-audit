@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
 import { validateAndNormalizeAuditUrl } from '@/lib/audit/url-validator';
+import { appendAiLog, classifyAiErrorOutcome } from '@/lib/checklist/ai-telemetry';
 import { ProductContext, EMPTY_PRODUCT_CONTEXT } from '@/lib/schema/product-context';
 import { FIXTURES } from '@/fixtures/fixture-registry';
 
@@ -114,9 +115,12 @@ async function detectContextWithAi(
   ].join('\n');
 
   const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase =
+  let cpeBase =
     (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
     'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  if (cpeKey?.startsWith('xpl_') && cpeBase === 'https://gateway.ai.cpe.kmutt.ac.th/v1') {
+    cpeBase = 'https://api.experientiallabs.ai/v1';
+  }
   const primaryModel =
     (process.env.CPE_MODEL || process.env.LLM_MODEL || process.env.VLM_MODEL)?.trim() || 'gpt-6-luna';
 
@@ -127,6 +131,8 @@ async function detectContextWithAi(
     const candidates = primaryModel === 'qwen3.8-27b' ? [primaryModel] : [primaryModel, 'qwen3.8-27b'];
 
     for (const modelId of candidates) {
+      const startedAt = Date.now();
+      const fallbackUsed = modelId !== primaryModel;
       try {
         const response = await fetch(endpoint, {
           method: 'POST',
@@ -138,16 +144,37 @@ async function detectContextWithAi(
             model: modelId,
             temperature: 0.1,
             max_tokens: 1000,
+            ...(/^qwen/i.test(modelId) ? { chat_template_kwargs: { enable_thinking: false } } : {}),
             messages: [{ role: 'user', content: prompt }],
           }),
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(25_000),
         });
         if (response.ok) {
           const json = await response.json();
           const rawText = json?.choices?.[0]?.message?.content;
+          const usage = json?.usage;
+          const promptTokens = usage ? Number(usage.prompt_tokens || 0) : undefined;
+          const completionTokens = usage ? Number(usage.completion_tokens || 0) : undefined;
+          const totalTokens = usage ? Number(usage.total_tokens || 0) : undefined;
+          const costUsd = typeof usage?.cost === 'number' ? usage.cost : undefined;
+
           if (typeof rawText === 'string') {
             const parsed = AiDetectedContextSchema.safeParse(extractJsonObject(rawText));
             if (parsed.success) {
+              await appendAiLog({
+                task: 'Context Detect',
+                provider: 'openai-compatible',
+                model: modelId,
+                primaryModel,
+                fallbackUsed,
+                status: response.status,
+                outcome: 'ok',
+                latencyMs: Date.now() - startedAt,
+                promptTokens,
+                completionTokens,
+                totalTokens,
+                costUsd,
+              });
               const colors = parsed.data.themeColors.map((c) => ({
                 hex: normalizeHex6(c.hex) || c.hex.toUpperCase(),
                 role: c.role,
@@ -162,18 +189,57 @@ async function detectContextWithAi(
               };
             }
           }
+          await appendAiLog({
+            task: 'Context Detect',
+            provider: 'openai-compatible',
+            model: modelId,
+            primaryModel,
+            fallbackUsed,
+            status: response.status,
+            outcome: 'error',
+            latencyMs: Date.now() - startedAt,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            costUsd,
+            note: 'Invalid or empty context JSON',
+          });
+        } else {
+          await appendAiLog({
+            task: 'Context Detect',
+            provider: 'openai-compatible',
+            model: modelId,
+            primaryModel,
+            fallbackUsed,
+            status: response.status,
+            outcome: classifyAiErrorOutcome(response.status),
+            latencyMs: Date.now() - startedAt,
+            note: `HTTP ${response.status}`,
+          });
         }
-      } catch {
-        // Fall through to next candidate or Gemini
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await appendAiLog({
+          task: 'Context Detect',
+          provider: 'openai-compatible',
+          model: modelId,
+          primaryModel,
+          fallbackUsed,
+          status: null,
+          outcome: classifyAiErrorOutcome(null, message),
+          latencyMs: Date.now() - startedAt,
+          note: message.slice(0, 140),
+        });
       }
     }
   }
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
+    const startedAt = Date.now();
+    const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
     try {
       const genAI = new GoogleGenerativeAI(geminiKey);
-      const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
       const model = genAI.getGenerativeModel({ model: modelName });
       const res = await model.generateContent({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -185,6 +251,16 @@ async function detectContextWithAi(
       });
       const parsed = AiDetectedContextSchema.safeParse(extractJsonObject(res.response.text()));
       if (parsed.success) {
+        await appendAiLog({
+          task: 'Context Detect',
+          provider: 'gemini',
+          model: modelName,
+          primaryModel,
+          fallbackUsed: true,
+          status: 200,
+          outcome: 'ok',
+          latencyMs: Date.now() - startedAt,
+        });
         const colors = parsed.data.themeColors.map((c) => ({
           hex: normalizeHex6(c.hex) || c.hex.toUpperCase(),
           role: c.role,
@@ -198,8 +274,30 @@ async function detectContextWithAi(
           additionalContext: parsed.data.additionalContext,
         };
       }
-    } catch {
-      // Fall back to heuristic
+      await appendAiLog({
+        task: 'Context Detect',
+        provider: 'gemini',
+        model: modelName,
+        primaryModel,
+        fallbackUsed: true,
+        status: 200,
+        outcome: 'error',
+        latencyMs: Date.now() - startedAt,
+        note: 'Invalid Gemini context JSON',
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await appendAiLog({
+        task: 'Context Detect',
+        provider: 'gemini',
+        model: modelName,
+        primaryModel,
+        fallbackUsed: true,
+        status: null,
+        outcome: classifyAiErrorOutcome(null, message),
+        latencyMs: Date.now() - startedAt,
+        note: message.slice(0, 140),
+      });
     }
   }
 

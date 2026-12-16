@@ -4,6 +4,8 @@ import {
   applyDeterministicChecklistFixes,
   applyJsonPatchToHtml,
   buildFeedbackWorksheet,
+  diffSummaries,
+  evaluateGate1Acceptance,
 } from '../auto-iterate';
 import { runDeterministicPatchAntiGamingGuard, runVlmJudge } from '../vlm-judge';
 import type { UXIssue } from '@/lib/schema/ux-issue';
@@ -254,5 +256,93 @@ describe('36-Metric UX/UI Checklist Aggregator & Patching', () => {
     expect(unavailableVerdict.guardPassed).toBe(true);
     expect(unavailableVerdict.visualScore).toBeUndefined();
     expect(unavailableVerdict.semanticPass).toBeUndefined();
+  });
+
+  it('diffSummaries only flags pass -> fail as regressions and ignores pass -> needsReview or notApplicable', () => {
+    const prev = buildChecklistSummary([], {
+      'focus-visible': { id: 'focus-visible', status: 'fail', measuredSummary: '2 fails', affectedCount: 2, samples: [], recommendation: '' },
+      'interactive-label': { id: 'interactive-label', status: 'pass', measuredSummary: 'ok', affectedCount: 0, samples: [], recommendation: '' },
+      'status-not-color-only': { id: 'status-not-color-only', status: 'pass', measuredSummary: 'ok', affectedCount: 0, samples: [], recommendation: '' },
+      'image-alt': { id: 'image-alt', status: 'pass', measuredSummary: 'ok', affectedCount: 0, samples: [], recommendation: '' },
+    });
+
+    const next = buildChecklistSummary([], {
+      'focus-visible': { id: 'focus-visible', status: 'pass', measuredSummary: 'ok', affectedCount: 0, samples: [], recommendation: '' },
+      'interactive-label': { id: 'interactive-label', status: 'needsReview', measuredSummary: '1 review', affectedCount: 1, samples: [], recommendation: '' },
+      'status-not-color-only': { id: 'status-not-color-only', status: 'notApplicable', measuredSummary: 'N/A', affectedCount: 0, samples: [], recommendation: '' },
+      'image-alt': { id: 'image-alt', status: 'fail', measuredSummary: '1 fail', affectedCount: 1, samples: [], recommendation: '' },
+    });
+
+    const diff = diffSummaries(prev, next);
+    expect(diff.resolvedIds).toContain('focus-visible');
+    expect(diff.regressedIds).toEqual(['image-alt']);
+    expect(diff.regressedIds).not.toContain('interactive-label');
+    expect(diff.regressedIds).not.toContain('status-not-color-only');
+  });
+
+  it('evaluateGate1Acceptance accepts incremental target progress and rejects hard failures', () => {
+    const incremental = evaluateGate1Acceptance({
+      regressedIds: [],
+      navAccessibleAt320: true,
+      desktopOverflowRegressed: false,
+      bestTargetPassed: 0,
+      evalTargetPassed: 0,
+      bestTargetFailed: 2,
+      evalTargetFailed: 2,
+      bestTargetAffectedCount: 14,
+      evalTargetAffectedCount: 2,
+      targetTotal: 2,
+      bestTotalPassed: 16,
+      evalTotalPassed: 16,
+    });
+    expect(incremental).toEqual({ gate1Accepted: true, objectiveMet: true });
+
+    const failReduced = evaluateGate1Acceptance({
+      regressedIds: [],
+      navAccessibleAt320: true,
+      desktopOverflowRegressed: false,
+      bestTargetPassed: 0,
+      evalTargetPassed: 0,
+      bestTargetFailed: 2,
+      evalTargetFailed: 1,
+      bestTargetAffectedCount: 5,
+      evalTargetAffectedCount: 5,
+      targetTotal: 2,
+      bestTotalPassed: 16,
+      evalTotalPassed: 16,
+    });
+    expect(failReduced).toEqual({ gate1Accepted: true, objectiveMet: true });
+
+    const regressed = evaluateGate1Acceptance({
+      regressedIds: ['image-alt'],
+      navAccessibleAt320: true,
+      desktopOverflowRegressed: false,
+      bestTargetPassed: 0,
+      evalTargetPassed: 1,
+      bestTargetFailed: 2,
+      evalTargetFailed: 1,
+      bestTargetAffectedCount: 14,
+      evalTargetAffectedCount: 2,
+      targetTotal: 2,
+      bestTotalPassed: 16,
+      evalTotalPassed: 17,
+    });
+    expect(regressed).toEqual({ gate1Accepted: false, objectiveMet: true });
+
+    const noProgress = evaluateGate1Acceptance({
+      regressedIds: [],
+      navAccessibleAt320: true,
+      desktopOverflowRegressed: false,
+      bestTargetPassed: 1,
+      evalTargetPassed: 1,
+      bestTargetFailed: 1,
+      evalTargetFailed: 1,
+      bestTargetAffectedCount: 3,
+      evalTargetAffectedCount: 3,
+      targetTotal: 2,
+      bestTotalPassed: 17,
+      evalTotalPassed: 17,
+    });
+    expect(noProgress).toEqual({ gate1Accepted: false, objectiveMet: false });
   });
 });

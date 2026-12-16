@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
+import { appendAiLog, classifyAiErrorOutcome } from './ai-telemetry';
 import { fetchWithRateLimitRetry } from './rate-limit';
 import type { AuditContextInput, ChecklistJsonPatch, GoalAlignmentReview, VlmReviewSummary } from './types';
 
@@ -125,61 +126,141 @@ Use "reject" ONLY if the patch visibly broke the layout, clipped/obscured conten
 async function callMultimodalVisionJson(
   prompt: string,
   beforeScreenshotBase64: string,
-  afterScreenshotBase64: string
+  afterScreenshotBase64: string,
+  task: 'Visual Review' | 'Goal Alignment'
 ): Promise<{ raw: unknown; provider: 'openai-vision' | 'gemini-vision'; model: string } | null> {
   const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase =
+  let cpeBase =
     (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
     'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  if (cpeKey?.startsWith('xpl_') && cpeBase === 'https://gateway.ai.cpe.kmutt.ac.th/v1') {
+    cpeBase = 'https://api.experientiallabs.ai/v1';
+  }
   const vlmModel =
     (process.env.VLM_MODEL || process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
 
   if (cpeKey && cpeBase && vlmModel) {
+    const startedAt = Date.now();
+    let retries = 0;
     try {
       const endpoint = cpeBase.endsWith('/chat/completions')
         ? cpeBase
         : `${cpeBase.replace(/\/$/, '')}/chat/completions`;
-      const response = await fetchWithRateLimitRetry(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cpeKey}`,
+      const response = await fetchWithRateLimitRetry(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cpeKey}`,
+          },
+          body: JSON.stringify({
+            model: vlmModel,
+            temperature: 0,
+            max_tokens: 2000,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: prompt },
+                  { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${beforeScreenshotBase64}` } },
+                  { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${afterScreenshotBase64}` } },
+                ],
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(20_000),
         },
-        body: JSON.stringify({
-          model: vlmModel,
-          temperature: 0,
-          max_tokens: 2000,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${beforeScreenshotBase64}` } },
-                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${afterScreenshotBase64}` } },
-              ],
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(20_000),
-      });
+        {
+          onRetry: () => {
+            retries += 1;
+          },
+        }
+      );
+
       if (response.ok) {
         const json = await response.json();
         const rawText = json?.choices?.[0]?.message?.content;
+        const usage = json?.usage;
+        const promptTokens = usage ? Number(usage.prompt_tokens || 0) : undefined;
+        const completionTokens = usage ? Number(usage.completion_tokens || 0) : undefined;
+        const totalTokens = usage ? Number(usage.total_tokens || 0) : undefined;
+        const costUsd = typeof usage?.cost === 'number' ? usage.cost : undefined;
+
         if (typeof rawText === 'string') {
           const obj = extractJsonObject(rawText);
-          if (obj) return { raw: obj, provider: 'openai-vision', model: vlmModel };
+          if (obj) {
+            await appendAiLog({
+              task,
+              provider: 'openai-compatible',
+              model: vlmModel,
+              primaryModel: vlmModel,
+              fallbackUsed: false,
+              status: response.status,
+              outcome: 'ok',
+              latencyMs: Date.now() - startedAt,
+              retries,
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              costUsd,
+            });
+            return { raw: obj, provider: 'openai-vision', model: vlmModel };
+          }
         }
+        await appendAiLog({
+          task,
+          provider: 'openai-compatible',
+          model: vlmModel,
+          primaryModel: vlmModel,
+          fallbackUsed: false,
+          status: response.status,
+          outcome: 'error',
+          latencyMs: Date.now() - startedAt,
+          retries,
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          costUsd,
+          note: 'Invalid or empty VLM JSON',
+        });
+      } else {
+        await appendAiLog({
+          task,
+          provider: 'openai-compatible',
+          model: vlmModel,
+          primaryModel: vlmModel,
+          fallbackUsed: false,
+          status: response.status,
+          outcome: classifyAiErrorOutcome(response.status),
+          latencyMs: Date.now() - startedAt,
+          retries,
+          note: `HTTP ${response.status}`,
+        });
       }
-    } catch {
-      // Fall through to Gemini or null
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await appendAiLog({
+        task,
+        provider: 'openai-compatible',
+        model: vlmModel,
+        primaryModel: vlmModel,
+        fallbackUsed: false,
+        status: null,
+        outcome: classifyAiErrorOutcome(null, message),
+        latencyMs: Date.now() - startedAt,
+        retries,
+        note: message.slice(0, 140),
+      });
     }
   }
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
+    const startedAt = Date.now();
+    const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
     try {
       const genAI = new GoogleGenerativeAI(geminiKey);
-      const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
       const model = genAI.getGenerativeModel({ model: modelName });
       const res = await model.generateContent({
         contents: [
@@ -198,9 +279,43 @@ async function callMultimodalVisionJson(
         },
       });
       const obj = extractJsonObject(res.response.text());
-      if (obj) return { raw: obj, provider: 'gemini-vision', model: modelName };
-    } catch {
-      // Fall through to null
+      if (obj) {
+        await appendAiLog({
+          task,
+          provider: 'gemini',
+          model: modelName,
+          primaryModel: vlmModel,
+          fallbackUsed: true,
+          status: 200,
+          outcome: 'ok',
+          latencyMs: Date.now() - startedAt,
+        });
+        return { raw: obj, provider: 'gemini-vision', model: modelName };
+      }
+      await appendAiLog({
+        task,
+        provider: 'gemini',
+        model: modelName,
+        primaryModel: vlmModel,
+        fallbackUsed: true,
+        status: 200,
+        outcome: 'error',
+        latencyMs: Date.now() - startedAt,
+        note: 'Invalid or empty Gemini VLM JSON',
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await appendAiLog({
+        task,
+        provider: 'gemini',
+        model: modelName,
+        primaryModel: vlmModel,
+        fallbackUsed: true,
+        status: null,
+        outcome: classifyAiErrorOutcome(null, message),
+        latencyMs: Date.now() - startedAt,
+        note: message.slice(0, 140),
+      });
     }
   }
 
@@ -249,7 +364,12 @@ export async function runVlmJudge(input: {
     input.context,
     input.changeSummary
   );
-  const res = await callMultimodalVisionJson(prompt, beforeScreenshotBase64, afterScreenshotBase64);
+  const res = await callMultimodalVisionJson(
+    prompt,
+    beforeScreenshotBase64,
+    afterScreenshotBase64,
+    'Visual Review'
+  );
   if (res) {
     const parsed = VlmVerdictSchema.safeParse(res.raw);
     if (parsed.success) {
@@ -327,7 +447,8 @@ Return ONLY valid JSON:
   const res = await callMultimodalVisionJson(
     prompt,
     input.beforeScreenshotBase64,
-    input.afterScreenshotBase64
+    input.afterScreenshotBase64,
+    'Goal Alignment'
   );
   if (!res) return undefined;
 

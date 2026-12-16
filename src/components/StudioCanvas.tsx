@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -30,7 +31,6 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
-  Square,
   Tablet,
   X,
   XCircle,
@@ -113,7 +113,9 @@ function injectColoredHighlightCss(
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && !s.startsWith('missing '));
   if (valid.length === 0) return html;
-  const css = `${valid.join(', ')} { outline: 3px solid ${colorHex} !important; outline-offset: 2px !important; background-color: ${bgRgba} !important; }`;
+  const css = valid
+    .map((s) => `${s} { outline: 3px solid ${colorHex} !important; outline-offset: 2px !important; }`)
+    .join('\n');
   const tag = `<style data-proofui-highlight="true">${css}</style>`;
   if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, `${tag}\n</head>`);
   return `${tag}\n${html}`;
@@ -278,7 +280,7 @@ export function StudioCanvas({
   useEffect(() => {
     const prev = prevIterCountRef.current;
     prevIterCountRef.current = result.iterations.length;
-    if (result.iterations.length > 1 && prev <= 1) {
+    if (result.iterations.length > 1 && result.iterations.length > prev) {
       setRightPanelMode('inspector');
       setActiveTab('canvas');
       setRightOpen(true);
@@ -290,11 +292,17 @@ export function StudioCanvas({
   }, [result.iterations.length]);
 
   const orderedPriorityItems = useMemo(() => {
-    const map = new Map(baselineSnapshot.summary.priorityList.map((m) => [m.id, m]));
-    return priorityOrder
+    const list = activeSnapshot.summary.priorityList;
+    const map = new Map(list.map((m) => [m.id, m]));
+    const ordered = priorityOrder
       .map((id) => map.get(id))
       .filter((m): m is ChecklistItemResult => Boolean(m));
-  }, [baselineSnapshot.summary.priorityList, priorityOrder]);
+    const seen = new Set(ordered.map((m) => m.id));
+    for (const item of list) {
+      if (!seen.has(item.id)) ordered.push(item);
+    }
+    return ordered;
+  }, [activeSnapshot.summary.priorityList, priorityOrder]);
 
   const selectedReadyCount = useMemo(
     () =>
@@ -319,6 +327,7 @@ export function StudioCanvas({
 
   const [internalViewportPreset, setInternalViewportPreset] = useState<CanvasViewportPreset>('desktop');
   const viewportPreset = controlledViewportPreset ?? internalViewportPreset;
+  const viewportBeforeReflowRef = useRef<CanvasViewportPreset | null>(null);
   const setViewportPreset = (preset: CanvasViewportPreset) => {
     setInternalViewportPreset(preset);
     onViewportPresetChange?.(preset);
@@ -567,12 +576,32 @@ export function StudioCanvas({
     fitCanvasToView();
   }, [fitCanvasToView]);
 
-  const selectViewportPreset = (preset: CanvasViewportPreset) => {
+  const applyViewportPreset = (preset: CanvasViewportPreset) => {
     setViewportPreset(preset);
     const { width, height } = PRESET_DIMENSIONS[preset];
     setFrameWidth(width);
     setFrameHeight(height);
     fitCanvasToView(width, height);
+  };
+
+  const selectViewportPreset = (preset: CanvasViewportPreset) => {
+    viewportBeforeReflowRef.current = null;
+    applyViewportPreset(preset);
+  };
+
+  const handleToggleMetricHighlight = (metricId: string) => {
+    const nextId = highlightedMetricId === metricId ? null : metricId;
+    setHighlightedMetricId(nextId);
+    if (nextId === 'reflow') {
+      if (highlightedMetricId !== 'reflow') {
+        viewportBeforeReflowRef.current = viewportPreset;
+      }
+      applyViewportPreset('mobile');
+    } else if (highlightedMetricId === 'reflow' && viewportBeforeReflowRef.current) {
+      const prevPreset = viewportBeforeReflowRef.current;
+      viewportBeforeReflowRef.current = null;
+      applyViewportPreset(prevPreset);
+    }
   };
 
   const toggleOneToOneZoom = () => {
@@ -710,6 +739,50 @@ export function StudioCanvas({
       afterWin.removeEventListener('scroll', onAfterScroll);
     };
   });
+
+  // Auto-scroll preview iframe(s) to the first highlighted element when inspecting a metric
+  useEffect(() => {
+    if (!highlightedMetricId || highlightState.selectors.length === 0) return;
+
+    const validSelectors = highlightState.selectors
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith('missing '));
+    if (validSelectors.length === 0) return;
+
+    const scrollFrameToFirstMatch = (frame: HTMLIFrameElement | null): boolean => {
+      const doc = frame?.contentDocument;
+      if (!doc) return false;
+      for (const sel of validSelectors) {
+        try {
+          const el = doc.querySelector(sel);
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            return true;
+          }
+        } catch {
+          // Ignore invalid CSS selectors
+        }
+      }
+      return false;
+    };
+
+    const runScroll = () => {
+      scrollFrameToFirstMatch(afterFrameRef.current);
+      scrollFrameToFirstMatch(beforeFrameRef.current);
+    };
+
+    const afterEl = afterFrameRef.current;
+    const beforeEl = beforeFrameRef.current;
+    afterEl?.addEventListener('load', runScroll);
+    beforeEl?.addEventListener('load', runScroll);
+    const timer = window.setTimeout(runScroll, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+      afterEl?.removeEventListener('load', runScroll);
+      beforeEl?.removeEventListener('load', runScroll);
+    };
+  }, [highlightedMetricId, highlightState.selectors, compareMode, viewportPreset]);
 
   const startResize = (axis: 'w' | 'h' | 'wh', e: React.PointerEvent) => {
     e.stopPropagation();
@@ -887,7 +960,7 @@ export function StudioCanvas({
                   className={`inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11px] leading-none transition-colors ${compareMode === 'after' ? 'bg-[#5B5470] text-white shadow-sm' : 'text-[#5E5A78] hover:text-[#2B2740]'
                     }`}
                 >
-                  <Square className="w-3 h-3" />
+                  <AppWindow className="w-3 h-3" />
                   After
                 </button>
               </div>
@@ -1413,13 +1486,20 @@ export function StudioCanvas({
                 </div>
               )}
               <div className="px-3 py-2 border-b border-[#E6DFF3] flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#2B2740]">
-                  {rightPanelMode === 'checklist'
-                    ? `Metrics Score (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`
-                    : rightPanelMode === 'priorities'
-                      ? `Choose Metrics (${orderedPriorityItems.length})`
-                      : 'Design Inspector'}
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold text-[#2B2740] truncate">
+                    {rightPanelMode === 'checklist'
+                      ? `Metrics Score (${activeSnapshot.summary.totalPassed}/${activeSnapshot.summary.totalMetrics})`
+                      : rightPanelMode === 'priorities'
+                        ? `Choose Metrics (${orderedPriorityItems.length})`
+                        : 'Design Inspector'}
+                  </span>
+                  {rightPanelMode === 'priorities' && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#F0EAFF] text-[10px] font-medium text-[#5F43A3] shrink-0">
+                      {activeSnapshot.label}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-1.5">
                   {rightPanelMode === 'checklist' && metricsScoreFilter === 'all' && (
                     <button
@@ -1555,12 +1635,24 @@ export function StudioCanvas({
                                   </div>
                                   {[
                                     {
+                                      label: 'Preserve Layout & Brand',
+                                      text: 'Preserve the original layout structure, light/dark surface polarity, and brand color palette as closely as possible while fixing only the selected issues.',
+                                    },
+                                    {
                                       label: 'Stronger CTA',
                                       text: 'Make the primary CTA stand out with high contrast, keep brand colors consistent, and improve above-the-fold hierarchy.',
                                     },
                                     {
                                       label: 'Cleaner Cards & Spacing',
                                       text: 'Align cards in a balanced grid with cleaner spacing and clearer contrast between headings and secondary text.',
+                                    },
+                                    {
+                                      label: 'Mobile-Friendly Reflow',
+                                      text: 'Ensure header navigation, search bars, and cards wrap and stack cleanly on 320px mobile screens with no horizontal overflow or clipped labels.',
+                                    },
+                                    {
+                                      label: 'Clean Header & Nav',
+                                      text: 'Keep the top navigation bar on a single aligned row with a clearly highlighted active link and well-spaced header actions.',
                                     },
                                     {
                                       label: 'Form Clarity',
@@ -1693,7 +1785,7 @@ export function StudioCanvas({
                             className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-[#F0EAFF] disabled:opacity-40 transition-colors"
                           >
                             <div className="text-[11px] font-medium text-[#2B2740]">
-                              Full Redesign (AI HTML)
+                              Full Redesign
                             </div>
                             <div className="text-[10px] text-[#5E5A78]">
                               Rewrites full HTML/CSS (may alter layout)
@@ -1863,7 +1955,7 @@ export function StudioCanvas({
                                 type="button"
                                 onClick={() => {
                                   if (suppressMetricClickRef.current === item.id) return;
-                                  setHighlightedMetricId((prev) => (prev === item.id ? null : item.id));
+                                  handleToggleMetricHighlight(item.id);
                                 }}
                                 className="flex-1 min-w-0 text-left cursor-inherit"
                                 title="Click to highlight, or drag to reorder"
@@ -2084,10 +2176,7 @@ export function StudioCanvas({
                                         key={item.id}
                                         type="button"
                                         disabled={!isClickable}
-                                        onClick={() => {
-                                          setHighlightedMetricId((prev) => (prev === item.id ? null : item.id));
-                                          if (item.id === 'reflow') selectViewportPreset('mobile');
-                                        }}
+                                        onClick={() => handleToggleMetricHighlight(item.id)}
                                         className={`w-full text-left flex items-start gap-2 p-1.5 rounded-lg border text-[11px] transition-colors ${cardTone}`}
                                       >
                                         <ChecklistStatusIcon status={item.status} />
@@ -2130,6 +2219,37 @@ export function StudioCanvas({
                     </div>
                   )}
                 </div>
+
+                {!activeSnapshot.vlmReview &&
+                  activeSnapshot.iteration > 0 &&
+                  (activeSnapshot.notes?.startsWith('Gate ') ||
+                    activeSnapshot.notes?.includes('Desktop layout now overflows at 1280px.')) && (
+                    <div className="rounded-xl border border-[#F3A58A] bg-[#FFF8F6] p-3 space-y-1.5 select-text">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#2B2740]">
+                          Gate 1 Check
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-[#FED7C3] text-[#7C2B1B]">
+                          Rejected
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#7C2B1B] leading-snug">
+                        {activeSnapshot.notes}
+                      </p>
+                      {activeSnapshot.regressedIds.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {activeSnapshot.regressedIds.map((id) => (
+                            <span
+                              key={id}
+                              className="px-1.5 py-0.5 rounded bg-white border border-[#F3A58A] text-[10px] text-[#7C2B1B]"
+                            >
+                              {metricTitleMap.get(id) || id}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                 {/* Block 1: Unified AI Review (Goal Alignment + Visual Review in one card) */}
                 {(activeSnapshot.goalReview || activeSnapshot.vlmReview) && (
@@ -2403,12 +2523,7 @@ export function StudioCanvas({
                           <button
                             key={id}
                             type="button"
-                            onClick={() => {
-                              setHighlightedMetricId((prev) => (prev === id ? null : id));
-                              if (id === 'reflow') {
-                                selectViewportPreset('mobile');
-                              }
-                            }}
+                            onClick={() => handleToggleMetricHighlight(id)}
                             className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${
                               isHighlighted
                                 ? 'bg-[#F0EAFF] border-[#7052B8]'
@@ -2456,7 +2571,7 @@ export function StudioCanvas({
                               <button
                                 key={item.id}
                                 type="button"
-                                onClick={() => setHighlightedMetricId((prev) => (prev === item.id ? null : item.id))}
+                                onClick={() => handleToggleMetricHighlight(item.id)}
                                 className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${isActive
                                   ? 'bg-[#F0EAFF] border-[#7052B8]'
                                   : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'
@@ -2494,7 +2609,7 @@ export function StudioCanvas({
                               <button
                                 key={item.id}
                                 type="button"
-                                onClick={() => setHighlightedMetricId((prev) => (prev === item.id ? null : item.id))}
+                                onClick={() => handleToggleMetricHighlight(item.id)}
                                 className={`w-full text-left p-2 rounded-lg border text-[11px] transition-colors ${isActive
                                   ? 'bg-[#F0EAFF] border-[#7052B8]'
                                   : 'bg-[#FBF9FF] border-[#E6DFF3] hover:bg-[#F3F0F8]'

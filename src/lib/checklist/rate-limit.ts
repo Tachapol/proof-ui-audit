@@ -38,7 +38,11 @@ const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 export async function fetchWithRateLimitRetry(
   url: string,
   init: RequestInit,
-  options?: { maxRetries?: number; baseDelayMs?: number }
+  options?: {
+    maxRetries?: number;
+    baseDelayMs?: number;
+    onRetry?: (attempt: number, status: number, delayMs: number) => void;
+  }
 ): Promise<Response> {
   const maxRetries = options?.maxRetries ?? 2;
   const baseDelayMs = options?.baseDelayMs ?? 1500;
@@ -53,6 +57,7 @@ export async function fetchWithRateLimitRetry(
     const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
     const jitter = Math.floor(Math.random() * 400);
     const delayMs = retryAfterMs ?? baseDelayMs * 2 ** attempt + jitter;
+    options?.onRetry?.(attempt + 1, res.status, delayMs);
     await sleep(delayMs, init.signal ?? undefined);
   }
   return lastResponse!;

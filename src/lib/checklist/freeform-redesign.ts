@@ -1,6 +1,9 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
+import { appendAiLog, classifyAiErrorOutcome } from './ai-telemetry';
 import { runFullChecklistAudit } from './dom-evaluators';
+import { fetchWithRateLimitRetry } from './rate-limit';
+import { lockHtmlAssets, prepareRedesignSourceHtml, restoreHtmlAssets, runContentLossGuard } from './redesign-guards';
 import { runVlmGoalJudge, runVlmJudge } from './vlm-judge';
 import type { AuditContextInput, ChecklistSummary, IterationSnapshot } from './types';
 
@@ -60,12 +63,13 @@ function buildFreeformPrompt(
       : '',
     '',
     'RULES:',
-    '1. Preserve all real copy, links, navigation items, forms, images, and brand identity — do NOT delete real content or replace it with placeholders.',
-    '2. Elevate visual polish: clean spacing rhythm, clear visual hierarchy, strong contrast (>= 4.5:1 text, >= 3:1 UI borders/icons), visible :focus-visible rings, >= 44px touch targets, and clean responsive reflow at 320px without horizontal overflow.',
-    '3. Prevent overlaps: NEVER use fixed `height` on cards, price blocks, or containers that hold buttons/text; use `height: auto`, `min-height`, `flex-direction: column`, and `gap` so >= 44px buttons never overlap adjacent text.',
-    '4. Header & tab bars: keep action buttons in the same row visually aligned (`white-space: nowrap` + `flex-wrap: wrap` with `gap`) so one button does not wrap taller than siblings, and wrap/fit tab bars on mobile without horizontal scrollbars.',
-    '5. Clean link styling: keep `nav`, `footer`, and list/card links (`li a`, button-like links) clean with `text-decoration: none` and a distinct link color (different from surrounding text so `link-distinguishability` passes cleanly); reserve default `text-decoration: underline` for inline links inside prose paragraphs (`p a`) or `:hover`/`:focus-visible`.',
-    '6. Keep all styles inside the HTML (<style> in <head>) so it renders standalone, and keep CSS concise without redundant comments.',
+    '1. Preserve all real copy, links, navigation items, forms, brand identity, `<img src="...">` URLs, and asset placeholders verbatim: keep every `<svg data-proofui-asset="__PROOFUI_SVG_...__"></svg>` tag, `__PROOFUI_IMG_DATA_...__` token, and `__PROOFUI_ASSET_DATA_...__` token intact without deleting, renaming, or replacing them.',
+    '2. Preserve surface polarity: keep the original page light/dark background polarity (do NOT convert a light/white page or hero section into a dark-mode hero, or vice versa) unless the user explicitly requests dark/light mode in Additional Guidelines / Optimization Goal.',
+    '3. Elevate visual polish: clean spacing rhythm, clear visual hierarchy, strong contrast (>= 4.5:1 text, >= 3:1 UI borders/icons), visible :focus-visible rings, >= 44px touch targets, and clean responsive reflow at 320px without horizontal overflow.',
+    '4. Prevent overlaps: NEVER use fixed `height` on cards, price blocks, or containers that hold buttons/text; use `height: auto`, `min-height`, `flex-direction: column`, and `gap` so >= 44px buttons never overlap adjacent text.',
+    '5. Header & tab bars: keep action buttons in the same row visually aligned (`white-space: nowrap` + `flex-wrap: wrap` with `gap`) so one button does not wrap taller than siblings, and wrap/fit tab bars on mobile without horizontal scrollbars.',
+    '6. Clean link styling: keep `nav`, `footer`, and list/card links (`li a`, button-like links) clean with `text-decoration: none` and a distinct link color (different from surrounding text so `link-distinguishability` passes cleanly); reserve default `text-decoration: underline` for inline links inside prose paragraphs (`p a`) or `:hover`/`:focus-visible`.',
+    '7. Keep all styles inside the HTML (<style> in <head>) so it renders standalone, and keep CSS concise without redundant comments.',
     '',
     'Return ONLY valid JSON with these exact keys:',
     '{',
@@ -75,7 +79,7 @@ function buildFreeformPrompt(
     '}',
     '',
     'SOURCE HTML:',
-    html.slice(0, 40000),
+    prepareRedesignSourceHtml(html, 80000),
   ]
     .filter(Boolean)
     .join('\n');
@@ -100,7 +104,7 @@ function buildPolishPrompt(
 
   return [
     'You are doing a 1-pass targeted polish on an already redesigned HTML page.',
-    'Keep the existing visual design, layout, spacing, and all content from the HTML below intact, and address ONLY the remaining issues and missing goal points listed below.',
+    'Keep the existing visual design, layout, spacing, `<svg data-proofui-asset="__PROOFUI_SVG_...__"></svg>` tags, `__PROOFUI_IMG_DATA_...__` / `__PROOFUI_ASSET_DATA_...__` tokens, light/dark surface polarity, and all content from the HTML below intact, and address ONLY the remaining issues and missing goal points listed below.',
     '',
     contextLines.length ? 'PRODUCT CONTEXT:\n' + contextLines.join('\n') : '',
     failLines.length ? 'REMAINING FAILING METRICS TO FIX:\n' + failLines.join('\n') : '',
@@ -116,7 +120,7 @@ function buildPolishPrompt(
     '}',
     '',
     'CURRENT REDESIGNED HTML:',
-    html.slice(0, 40000),
+    prepareRedesignSourceHtml(html, 80000),
   ]
     .filter(Boolean)
     .join('\n');
@@ -134,9 +138,12 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
   const errors: string[] = [];
 
   const cpeKey = (process.env.LLM_API_KEY || process.env.CPE_API_KEY)?.trim();
-  const cpeBase =
+  let cpeBase =
     (process.env.LLM_BASE_URL || process.env.LLM_API_BASE_URL || process.env.CPE_API_BASE_URL)?.trim() ||
     'https://gateway.ai.cpe.kmutt.ac.th/v1';
+  if (cpeKey?.startsWith('xpl_') && cpeBase === 'https://gateway.ai.cpe.kmutt.ac.th/v1') {
+    cpeBase = 'https://api.experientiallabs.ai/v1';
+  }
   const primaryModel =
     (process.env.VLM_MODEL || process.env.CPE_MODEL || process.env.LLM_MODEL)?.trim() || 'gpt-6-luna';
 
@@ -147,6 +154,9 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
     const candidates = primaryModel === 'qwen3.8-27b' ? [primaryModel] : [primaryModel, 'qwen3.8-27b'];
 
     for (const modelId of candidates) {
+      const startedAt = Date.now();
+      let retries = 0;
+      const fallbackUsed = modelId !== primaryModel;
       try {
         const includeImages = modelId !== 'qwen3.8-27b';
         const contentParts: Array<
@@ -165,47 +175,138 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
           });
         }
 
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${cpeKey}`,
+        const response = await fetchWithRateLimitRetry(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${cpeKey}`,
+            },
+            body: JSON.stringify({
+              model: modelId,
+              temperature: 0.2,
+              max_tokens: 24576,
+              ...(/^qwen/i.test(modelId) ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+              messages: [{ role: 'user', content: contentParts }],
+            }),
+            signal: AbortSignal.timeout(180_000),
           },
-          body: JSON.stringify({
-            model: modelId,
-            temperature: 0.2,
-            max_tokens: 16384,
-            messages: [{ role: 'user', content: contentParts }],
-          }),
-          signal: AbortSignal.timeout(110_000),
-        });
+          {
+            maxRetries: 3,
+            baseDelayMs: 3000,
+            onRetry: () => {
+              retries += 1;
+            },
+          }
+        );
 
         if (response.ok) {
           const json = await response.json();
           const rawText = json?.choices?.[0]?.message?.content;
+          const usage = json?.usage;
+          const promptTokens = usage ? Number(usage.prompt_tokens || 0) : undefined;
+          const completionTokens = usage ? Number(usage.completion_tokens || 0) : undefined;
+          const totalTokens = usage ? Number(usage.total_tokens || 0) : undefined;
+          const costUsd = typeof usage?.cost === 'number' ? usage.cost : undefined;
+
           if (typeof rawText === 'string') {
             const parsed = schema.safeParse(extractJsonObject(rawText));
             if (parsed.success) {
+              await appendAiLog({
+                task: 'Full Redesign',
+                provider: 'openai-compatible',
+                model: modelId,
+                primaryModel,
+                fallbackUsed,
+                status: response.status,
+                outcome: 'ok',
+                latencyMs: Date.now() - startedAt,
+                retries,
+                promptTokens,
+                completionTokens,
+                totalTokens,
+                costUsd,
+              });
               return { parsed: parsed.data, provider: 'openai-vision' };
             }
-            errors.push(`${modelId}: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
+            const errNote = `invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`;
+            await appendAiLog({
+              task: 'Full Redesign',
+              provider: 'openai-compatible',
+              model: modelId,
+              primaryModel,
+              fallbackUsed,
+              status: response.status,
+              outcome: 'error',
+              latencyMs: Date.now() - startedAt,
+              retries,
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              costUsd,
+              note: errNote.slice(0, 140),
+            });
+            errors.push(`${modelId}: ${errNote}`);
           } else {
+            await appendAiLog({
+              task: 'Full Redesign',
+              provider: 'openai-compatible',
+              model: modelId,
+              primaryModel,
+              fallbackUsed,
+              status: response.status,
+              outcome: 'error',
+              latencyMs: Date.now() - startedAt,
+              retries,
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              costUsd,
+              note: 'empty message content',
+            });
             errors.push(`${modelId}: empty message content`);
           }
         } else {
+          await appendAiLog({
+            task: 'Full Redesign',
+            provider: 'openai-compatible',
+            model: modelId,
+            primaryModel,
+            fallbackUsed,
+            status: response.status,
+            outcome: classifyAiErrorOutcome(response.status),
+            latencyMs: Date.now() - startedAt,
+            retries,
+            note: `HTTP ${response.status}`,
+          });
           errors.push(`${modelId}: HTTP ${response.status}`);
         }
       } catch (err) {
-        errors.push(`${modelId}: ${err instanceof Error ? err.message : 'request failed'}`);
+        const message = err instanceof Error ? err.message : 'request failed';
+        await appendAiLog({
+          task: 'Full Redesign',
+          provider: 'openai-compatible',
+          model: modelId,
+          primaryModel,
+          fallbackUsed,
+          status: null,
+          outcome: classifyAiErrorOutcome(null, message),
+          latencyMs: Date.now() - startedAt,
+          retries,
+          note: message.slice(0, 140),
+        });
+        errors.push(`${modelId}: ${message}`);
       }
     }
   }
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
+    const startedAt = Date.now();
+    const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
     try {
       const genAI = new GoogleGenerativeAI(geminiKey);
-      const modelName = process.env.GEMINI_VLM_MODEL?.trim() || 'gemini-2.5-flash';
       const model = genAI.getGenerativeModel({ model: modelName });
       const parts: Array<
         { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -226,11 +327,45 @@ async function invokeVisionJsonModel<T extends z.ZodTypeAny>(
       });
       const parsed = schema.safeParse(extractJsonObject(res.response.text()));
       if (parsed.success) {
+        await appendAiLog({
+          task: 'Full Redesign',
+          provider: 'gemini',
+          model: modelName,
+          primaryModel,
+          fallbackUsed: true,
+          status: 200,
+          outcome: 'ok',
+          latencyMs: Date.now() - startedAt,
+        });
         return { parsed: parsed.data, provider: 'gemini-vision' };
       }
-      errors.push(`gemini: invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`);
+      const errNote = `invalid JSON (${parsed.error.issues[0]?.message || 'schema mismatch'})`;
+      await appendAiLog({
+        task: 'Full Redesign',
+        provider: 'gemini',
+        model: modelName,
+        primaryModel,
+        fallbackUsed: true,
+        status: 200,
+        outcome: 'error',
+        latencyMs: Date.now() - startedAt,
+        note: errNote.slice(0, 140),
+      });
+      errors.push(`gemini: ${errNote}`);
     } catch (err) {
-      errors.push(`gemini: ${err instanceof Error ? err.message : 'request failed'}`);
+      const message = err instanceof Error ? err.message : 'request failed';
+      await appendAiLog({
+        task: 'Full Redesign',
+        provider: 'gemini',
+        model: modelName,
+        primaryModel,
+        fallbackUsed: true,
+        status: null,
+        outcome: classifyAiErrorOutcome(null, message),
+        latencyMs: Date.now() - startedAt,
+        note: message.slice(0, 140),
+      });
+      errors.push(`gemini: ${message}`);
     }
   }
 
@@ -351,7 +486,8 @@ export async function runFreeformAiRedesign(input: {
     localOrigin: input.localOrigin,
   });
 
-  const prompt = buildFreeformPrompt(input.html, input.context, input.focusMetrics);
+  const round1Locked = lockHtmlAssets(input.html);
+  const prompt = buildFreeformPrompt(round1Locked.maskedHtml, input.context, input.focusMetrics);
   const aiOut = await invokeFreeformModel(
     prompt,
     baselineEval.screenshotBase64,
@@ -362,8 +498,11 @@ export async function runFreeformAiRedesign(input: {
     throw new Error(`AI Critique & Generate failed: ${aiOut.error}`);
   }
 
+  const round1Html = restoreHtmlAssets(aiOut.parsed.html, round1Locked.assets);
+  const round1ContentGuard = runContentLossGuard(input.html, round1Html);
+
   let currentEval = await runFullChecklistAudit({
-    html: aiOut.parsed.html,
+    html: round1Html,
     localOrigin: input.localOrigin,
   });
 
@@ -371,7 +510,7 @@ export async function runFreeformAiRedesign(input: {
   const round1Snapshot = buildSnapshotFromEval({
     iteration: startIter,
     label: `Iteration ${startIter}`,
-    html: aiOut.parsed.html,
+    html: round1Html,
     evalSummary: currentEval.summary,
     baselineSummary: baselineEval.summary,
     provider: aiOut.provider,
@@ -388,20 +527,26 @@ export async function runFreeformAiRedesign(input: {
 
   const round1DesktopOverflowRegressed =
     !baselineEval.desktopOverflowAt1280 && currentEval.desktopOverflowAt1280;
+  const round1NavRegressedAt320 =
+    baselineEval.navAccessibleAt320 && !currentEval.navAccessibleAt320;
   const round1Safe =
     round1Snapshot.regressedIds.length === 0 &&
-    currentEval.navAccessibleAt320 &&
+    !round1NavRegressedAt320 &&
     !round1DesktopOverflowRegressed &&
+    round1ContentGuard.passed &&
     round1Snapshot.summary.totalPassed > baselineEval.summary.totalPassed;
 
-  if (round1DesktopOverflowRegressed) {
-    round1Snapshot.notes = 'Desktop layout now overflows at 1280px.';
+  if (round1DesktopOverflowRegressed || !round1ContentGuard.passed) {
+    const guardFailureReason = !round1ContentGuard.passed
+      ? round1ContentGuard.reason || 'Content-Loss Guard rejected excessive content removal.'
+      : 'Desktop layout now overflows at 1280px.';
+    round1Snapshot.notes = guardFailureReason;
     round1Snapshot.vlmReview = {
       verdict: 'reject',
       guardPassed: false,
       viewportEvaluated: '1280x800',
-      critique: 'Desktop layout now overflows at 1280px.',
-      provider: aiOut.provider,
+      critique: guardFailureReason,
+      provider: 'deterministic-guard',
     };
   } else {
     const [vlmRes, goalRes] = await Promise.all([
@@ -440,7 +585,7 @@ export async function runFreeformAiRedesign(input: {
     iterationIndex: 0,
     bestIterationIndex,
   });
-  let currentHtml = aiOut.parsed.html;
+  let currentHtml = round1Html;
   let stopReason: 'all_passed' | 'targets_passed' | 'no_improvement' | 'max_iterations' =
     round1Accepted && currentEval.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations';
 
@@ -466,7 +611,8 @@ export async function runFreeformAiRedesign(input: {
       break;
     }
 
-    const polishPrompt = buildPolishPrompt(currentHtml, remainingFails, input.context, pendingGoalGaps);
+    const polishLocked = lockHtmlAssets(currentHtml);
+    const polishPrompt = buildPolishPrompt(polishLocked.maskedHtml, remainingFails, input.context, pendingGoalGaps);
     const polishOut = await invokeFreeformModel(
       polishPrompt,
       currentEval.screenshotBase64,
@@ -474,14 +620,17 @@ export async function runFreeformAiRedesign(input: {
     );
     if ('error' in polishOut) break;
 
+    const polishHtml = restoreHtmlAssets(polishOut.parsed.html, polishLocked.assets);
+    const polishContentGuard = runContentLossGuard(input.html, polishHtml);
+
     const polishEval = await runFullChecklistAudit({
-      html: polishOut.parsed.html,
+      html: polishHtml,
       localOrigin: input.localOrigin,
     });
     const polishSnapshot = buildSnapshotFromEval({
       iteration: startIter + round - 1,
       label: `Iteration ${startIter + round - 1}`,
-      html: polishOut.parsed.html,
+      html: polishHtml,
       evalSummary: polishEval.summary,
       baselineSummary: baselineEval.summary,
       provider: polishOut.provider,
@@ -491,20 +640,26 @@ export async function runFreeformAiRedesign(input: {
 
     const polishDesktopOverflowRegressed =
       !baselineEval.desktopOverflowAt1280 && polishEval.desktopOverflowAt1280;
+    const polishNavRegressedAt320 =
+      baselineEval.navAccessibleAt320 && !polishEval.navAccessibleAt320;
     const polishSafe =
       polishSnapshot.regressedIds.length === 0 &&
-      polishEval.navAccessibleAt320 &&
+      !polishNavRegressedAt320 &&
       !polishDesktopOverflowRegressed &&
+      polishContentGuard.passed &&
       polishSnapshot.summary.totalPassed > (bestSnapshot?.summary.totalPassed ?? baselineEval.summary.totalPassed);
 
-    if (polishDesktopOverflowRegressed) {
-      polishSnapshot.notes = 'Desktop layout now overflows at 1280px.';
+    if (polishDesktopOverflowRegressed || !polishContentGuard.passed) {
+      const polishGuardReason = !polishContentGuard.passed
+        ? polishContentGuard.reason || 'Content-Loss Guard rejected excessive content removal.'
+        : 'Desktop layout now overflows at 1280px.';
+      polishSnapshot.notes = polishGuardReason;
       polishSnapshot.vlmReview = {
         verdict: 'reject',
         guardPassed: false,
         viewportEvaluated: '1280x800',
-        critique: 'Desktop layout now overflows at 1280px.',
-        provider: polishOut.provider,
+        critique: polishGuardReason,
+        provider: 'deterministic-guard',
       };
       generatedIterations.push(polishSnapshot);
       await input.onIteration?.({
@@ -567,7 +722,7 @@ export async function runFreeformAiRedesign(input: {
       iterationIndex: generatedIterations.length - 1,
       bestIterationIndex,
     });
-    currentHtml = polishOut.parsed.html;
+    currentHtml = polishHtml;
     currentEval = polishEval;
 
     if (polishSnapshot.summary.totalFailed === 0) {

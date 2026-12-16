@@ -23,12 +23,20 @@ Advisory findings are surfaced with human-readable language (e.g. *Email field a
 
 ## Core Features & Subsystems
 
-- **Audit Workspace (`/`)**: URL-first evidence layout (`?runId=...`) prioritizing actionable review items first, status counter filter badges (*Candidate fail*, *Needs review*), folded pass checks, unified finding review status, and single-click jump to Critique Studio.
-- **36-Metric Self-Audit (`/checklist` & `/`)**: Deterministic 36-metric evaluation (18 UX + 18 UI across 6 pillars: 7 `audit-rule` + 29 `dom-check`) grounded in WCAG 2.2, Nielsen's Heuristics, Apple HIG, and Material Design 3. Features a 2-stage flow (*Input & Batch Overview → Figma Review Studio*), source code upload (HTML/CSS/JS files & folders or Paste HTML), read-only **Multi-Page Batch Audit** (`report.json` & `feedback.json` with `page_hint` and live approval tracking), Designer confirmation for `needsReview` findings, pointer-based drag-and-drop priority reordering and inline `Custom Prompt` in *Choose Metrics*, NDJSON progressive streaming (`Iteration 1` rendered immediately while polish rounds run), two explicit optimization modes (**Run Optimization** via JSON Patch + Gate 1/2 Hard Gates including `1280px` desktop overflow regression check and Baseline fallback, plus **Full Redesign** HTML rewrite via dropdown), a full-screen Figma-style `FigmaReviewCanvas` (pan/zoom, resizable frames, Before/After slider, `Recommended` / `Pending review` / `Rejected` badges), and post-Approve actions (`Download HTML`, `Next Page` in batch, `Batch Overview`).
-- **Visual Canvas Overlay**: Zero-gutter flush live iframe preview across Desktop (1440px), Mobile (375px), and Reflow (320px) viewports; interactive pin badges with 44×44px hit areas, leader lines, smart auto-focus, and a floating resizable Inspector Drawer (320px–680px) with stacked before/after comparison cards and live suggested fix preview.
-- **Multi-Role Critique Studio (`/studio`)**: Multi-role AI critique engine (Lead Coordinator, User Experience, Design System, Accessibility, Product Manager), CPE gateway integration, structured design & color proposals with live swatch previews, and round-trip navigation back to Audit evidence with preserved filters and scroll position.
-- **Component Sandbox (`/sandbox`)**: In-browser remediation playground with automated candidate generation, Playwright browser re-audit verification, regression checks, and a 4-state verification workflow (`Unverified`, `Verified`, `Suboptimal`, `Error`).
-- **Research & Pilot Benchmarks (`docs/research/`)**: Standardized UI-01 through UI-12 benchmark test cases, two-phase blind evaluation protocol, precision metrics, and PostgreSQL knowledge base schema proposal (`docs/KNOWLEDGE_BASE.md`).
+- **Home Project Dashboard & Context-Aware Workspace (`/`)**:
+  - **Home Dashboard**: Displays saved projects with live HTML thumbnails, color-coded 3-tier pass-rate badges (`>= 80%` green, `60–79%` yellow, `< 60%` red) reflecting `Approved → Best → Baseline` (or project-wide Overall pass rate for multi-page sites), pin/rename/search controls, and dual IndexedDB + `localStorage` persistence.
+  - **Context-Aware Input & Batch Summary**: Supports folder/file upload (HTML/CSS/JS/images) and direct HTML paste, AI `Auto-generate context` (`Product Goal`, `Target Audience`, `Brand Keywords`, `Theme Colors`), input locking while auditing, and **Multi-Page Summary** (`Overall` vs `Selected Page`, `Pages Overview` sorted worst-first, Markdown/JSON/HTML export).
+- **36-Metric Self-Audit & Interactive Studio (`/`)**:
+  - Evaluates **36 deterministic metrics** (18 UX + 18 UI across 6 pillars: 7 `audit-rule` + 29 `dom-check`) rendered via Playwright at Desktop (`1280×800`) and Mobile (`320×640`).
+  - **Choose Metrics**: Dynamically syncs with the active iteration (`activeSnapshot`), pre-selects `Fail` checks while keeping `Needs Review` items gated behind explicit **Confirm for fix**, supports drag-and-drop reprioritization, and provides **Optimization Goal** quick presets (including *Preserve Layout & Brand*).
+  - **Interactive Canvas & Design Inspector**: Supports `Split` / `Slider` / `After` previews, outline-only element highlighting that preserves original backgrounds, auto-scroll to highlighted elements, automatic `320px` Mobile Reflow viewport switching & restore, **Metrics Score** UX/UI breakdown (`Hide N/A`), **Goal Alignment**, multimodal **VLM Visual Review**, **Gate 1 Check** rejection details, multi-round continuation (`Iteration 1, 2, 3...`), and `AbortController`-backed cancellation when switching projects/pages.
+  - **Two AI Optimization Modes**:
+    - **Targeted Patch**: Structured JSON patches (CSS rules, attributes, tag renames via Cheerio) with incremental Gate 1 progress checks and up to 2 feedback-guided retries.
+    - **Full Redesign**: Self-contained HTML/CSS rewrites protected by **SVG/Base64/Font Asset Lock** (`lockHtmlAssets`), **Light/Dark Surface Polarity Lock**, deterministic **Content-Loss Guard**, and immediate early stopping on no improvement.
+- **Controlled Calibration Fixtures (`/fixtures`)**: 12 paired inspection cases (`UI-01` to `UI-12`) pairing known defects side-by-side with passing references across Contrast, Target Size, Reflow, and Text Spacing.
+- **AI Observability & Telemetry (`/ai` & `/api/ai/status`)**: Live model health checks (`gpt-6-luna`, `qwen3.8-27b`, `gemini-2.5-flash`), masked gateway & retry configuration summary, reliability/token/cost cards, and filterable `.proofui-data/ai-logs.json` request/fallback logs (`All`, `Errors / 429`, `Fallbacks`, Export JSON, Clear Logs).
+- **Multi-Role Critique Studio (`/studio`) & Component Sandbox (`/sandbox`)**: Multi-perspective AI design critique and isolated CSS remediation playground from earlier PoC exploration.
+- **Research & Pilot Benchmarks (`docs/research/`)**: Standardized UI-01 through UI-12 benchmark test cases, expert rubric & blind evaluation protocol, and PostgreSQL knowledge base schema proposal (`docs/KNOWLEDGE_BASE.md`).
 
 ## Prerequisites
 
@@ -78,9 +86,10 @@ npm start
 
 | Variable | Required | Description |
 |---|---|---|
-| `CPE_API_KEY` / `LLM_API_KEY` | No | API key for the OpenAI-compatible CPE gateway. All AI stages (JSON Patch, Full Redesign, VLM Judge, Explanation, Context Detection) default to **`gpt-6-luna`** and automatically fall back to **`qwen3.8-27b`** on CPE if unavailable. |
-| `CPE_MODEL` / `LLM_MODEL` | No | Override primary gateway model (default: `gpt-6-luna`, fallback: `qwen3.8-27b`). |
-| `GEMINI_API_KEY` | No | Optional secondary Google Gemini API key fallback. When no AI provider is configured, the tool falls back to deterministic rules and templates. |
+| `CPE_API_KEY` / `LLM_API_KEY` | No | API key for the OpenAI-compatible LLM/VLM gateway. All AI stages (JSON Patch, Full Redesign, VLM Judge, Goal Alignment, Context Detection) default to **`gpt-6-luna`** and automatically fall back to **`qwen3.8-27b`** when unavailable or rate-limited. |
+| `CPE_API_BASE_URL` / `LLM_BASE_URL` | No | OpenAI-compatible gateway base URL (defaults to `https://gateway.ai.cpe.kmutt.ac.th/v1`, or auto-routes `xpl_`-prefixed keys to `https://api.experientiallabs.ai/v1`). |
+| `CPE_MODEL` / `LLM_MODEL` / `VLM_MODEL` | No | Override primary text/vision gateway model (default: `gpt-6-luna`, fallback: `qwen3.8-27b`). |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | No | Optional secondary Google Gemini API key and model override (default: `gemini-2.5-flash`). When no AI provider is configured, deterministic rules and templates remain available. |
 
 Copy `.env.example` to `.env.local` and configure as needed.
 
@@ -109,7 +118,8 @@ Available fixture categories:
 - **Next.js 15 (App Router)** with TypeScript strict mode
 - **Playwright** for headless browser execution, subpixel DOM geometry, and runtime screenshots
 - **Zod** for schema validation at all network and data boundaries
-- **Vitest** for fast unit and integration testing (321 tests across 37 suites)
+- **Vitest** for fast unit and integration testing (331 tests across 38 suites)
+- **Playwright E2E** with 7 aligned Chromium spec files (30 tests) in `tests/`
 - **Local JSON Storage** with atomic file writing (`.proofui-data/`)
 - **Lucide Icons** for consistent accessible iconography
 
@@ -143,7 +153,4 @@ status. Existing accept/reject events remain readable as confirmed issue/false
 positive; legacy actions without a reviewer are not attributed to an earlier
 reviewer. Candidate fix approval remains separate from issue review.
 
-Run `npx playwright test tests/issue-review.spec.ts` to verify review transitions,
-reload persistence, exports, failed-save draft preservation, and mobile layout
-through the UI. The test uses a controlled saved audit with the real decision and
-export APIs; it does not invoke an external AI provider.
+Run `npm run test:e2e` to execute the 7 aligned Playwright E2E specs (30 tests in `tests/`) covering contrast, target size, reflow, text spacing, decision persistence, pilot metrics, and report export without requiring an external AI provider.

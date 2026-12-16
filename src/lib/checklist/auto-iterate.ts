@@ -1,6 +1,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import * as cheerio from 'cheerio';
 import { z } from 'zod';
+import { appendAiLog, classifyAiErrorOutcome } from './ai-telemetry';
 import { runFullChecklistAudit } from './dom-evaluators';
 import { fetchWithRateLimitRetry } from './rate-limit';
 import { runVlmGoalJudge, runVlmJudge } from './vlm-judge';
@@ -317,66 +318,167 @@ async function requestOpenAICompatibleJsonPatch(
   apiKey: string,
   baseUrl: string,
   model: string,
-  prompt: string
+  prompt: string,
+  primaryModel?: string
 ): Promise<{ patch: ChecklistJsonPatch; model: string; usage?: IterationUsage }> {
-  const response = await fetchWithRateLimitRetry(
-    `${baseUrl.replace(/\/$/, '')}/chat/completions`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
+  const startedAt = Date.now();
+  let retries = 0;
+  const fallbackUsed = Boolean(primaryModel && model !== primaryModel);
+
+  try {
+    const response = await fetchWithRateLimitRetry(
+      `${baseUrl.replace(/\/$/, '')}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          max_tokens: 4096,
+          ...(/^qwen/i.test(model) ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a senior UX/UI & Accessibility engineer. Return ONLY a valid JSON object matching { "cssAdditions": string[], "attributePatches": [{ "selector": string, "setAttributes": Record<string, string> }], "tagRenames"?: [{ "selector": string, "newTag": "h2"|"h3" }], "wrapMain"?: boolean, "notes": string }. Never rewrite full HTML.',
+            },
+            { role: 'user', content: prompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(60000),
       },
-      body: JSON.stringify({
+      {
+        onRetry: () => {
+          retries += 1;
+        },
+      }
+    );
+
+    if (!response.ok) {
+      await appendAiLog({
+        task: 'Targeted Patch',
+        provider: 'openai-compatible',
         model,
-        temperature: 0.1,
-        max_tokens: 4096,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You are a senior UX/UI & Accessibility engineer. Return ONLY a valid JSON object matching { "cssAdditions": string[], "attributePatches": [{ "selector": string, "setAttributes": Record<string, string> }], "tagRenames"?: [{ "selector": string, "newTag": "h2"|"h3" }], "wrapMain"?: boolean, "notes": string }. Never rewrite full HTML.',
-          },
-          { role: 'user', content: prompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(60000),
+        primaryModel,
+        fallbackUsed,
+        status: response.status,
+        outcome: classifyAiErrorOutcome(response.status),
+        latencyMs: Date.now() - startedAt,
+        retries,
+        note: `HTTP ${response.status}`,
+      });
+      throw new Error(`LLM API HTTP ${response.status}`);
     }
-  );
 
-  if (!response.ok) throw new Error(`LLM API HTTP ${response.status}`);
-  const body = await response.json();
-  const raw = body.choices?.[0]?.message?.content;
-  if (typeof raw !== 'string' || !raw.trim()) throw new Error('LLM API returned empty response');
+    const body = await response.json();
+    const raw = body.choices?.[0]?.message?.content;
+    const usage: IterationUsage | undefined = body.usage
+      ? {
+        promptTokens: Number(body.usage.prompt_tokens || 0),
+        completionTokens: Number(body.usage.completion_tokens || 0),
+        totalTokens: Number(body.usage.total_tokens || 0),
+        costUsd: typeof body.usage.cost === 'number' ? body.usage.cost : undefined,
+      }
+      : undefined;
 
-  const usage: IterationUsage | undefined = body.usage
-    ? {
-      promptTokens: Number(body.usage.prompt_tokens || 0),
-      completionTokens: Number(body.usage.completion_tokens || 0),
-      totalTokens: Number(body.usage.total_tokens || 0),
-      costUsd: typeof body.usage.cost === 'number' ? body.usage.cost : undefined,
+    if (typeof raw !== 'string' || !raw.trim()) {
+      await appendAiLog({
+        task: 'Targeted Patch',
+        provider: 'openai-compatible',
+        model,
+        primaryModel,
+        fallbackUsed,
+        status: response.status,
+        outcome: 'error',
+        latencyMs: Date.now() - startedAt,
+        retries,
+        promptTokens: usage?.promptTokens,
+        completionTokens: usage?.completionTokens,
+        totalTokens: usage?.totalTokens,
+        costUsd: usage?.costUsd,
+        note: 'Empty response',
+      });
+      throw new Error('LLM API returned empty response');
     }
-    : undefined;
 
-  const json = extractJsonFromResponse(raw);
-  const parsed = ChecklistPatchSchema.safeParse(json);
-  if (!parsed.success) throw new Error('LLM API returned invalid JSON patch schema');
+    const json = extractJsonFromResponse(raw);
+    const parsed = ChecklistPatchSchema.safeParse(json);
+    if (!parsed.success) {
+      await appendAiLog({
+        task: 'Targeted Patch',
+        provider: 'openai-compatible',
+        model,
+        primaryModel,
+        fallbackUsed,
+        status: response.status,
+        outcome: 'error',
+        latencyMs: Date.now() - startedAt,
+        retries,
+        promptTokens: usage?.promptTokens,
+        completionTokens: usage?.completionTokens,
+        totalTokens: usage?.totalTokens,
+        costUsd: usage?.costUsd,
+        note: 'Invalid JSON patch schema',
+      });
+      throw new Error('LLM API returned invalid JSON patch schema');
+    }
 
-  return {
-    patch: {
-      cssAdditions: parsed.data.cssAdditions,
-      attributePatches: parsed.data.attributePatches.map((a) => ({
-        selector: a.selector,
-        setAttributes: a.setAttributes ?? undefined,
-        removeAttributes: a.removeAttributes ?? undefined,
-      })),
-      tagRenames: parsed.data.tagRenames,
-      wrapMain: parsed.data.wrapMain ?? undefined,
-      notes: parsed.data.notes ?? undefined,
-    },
-    model,
-    usage,
-  };
+    await appendAiLog({
+      task: 'Targeted Patch',
+      provider: 'openai-compatible',
+      model,
+      primaryModel,
+      fallbackUsed,
+      status: response.status,
+      outcome: 'ok',
+      latencyMs: Date.now() - startedAt,
+      retries,
+      promptTokens: usage?.promptTokens,
+      completionTokens: usage?.completionTokens,
+      totalTokens: usage?.totalTokens,
+      costUsd: usage?.costUsd,
+    });
+
+    return {
+      patch: {
+        cssAdditions: parsed.data.cssAdditions,
+        attributePatches: parsed.data.attributePatches.map((a) => ({
+          selector: a.selector,
+          setAttributes: a.setAttributes ?? undefined,
+          removeAttributes: a.removeAttributes ?? undefined,
+        })),
+        tagRenames: parsed.data.tagRenames,
+        wrapMain: parsed.data.wrapMain ?? undefined,
+        notes: parsed.data.notes ?? undefined,
+      },
+      model,
+      usage,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (
+      !message.startsWith('LLM API HTTP ') &&
+      message !== 'LLM API returned empty response' &&
+      message !== 'LLM API returned invalid JSON patch schema'
+    ) {
+      await appendAiLog({
+        task: 'Targeted Patch',
+        provider: 'openai-compatible',
+        model,
+        primaryModel,
+        fallbackUsed,
+        status: null,
+        outcome: classifyAiErrorOutcome(null, message),
+        latencyMs: Date.now() - startedAt,
+        retries,
+        note: message.slice(0, 140),
+      });
+    }
+    throw err;
+  }
 }
 
 async function callOpenAICompatibleJsonPatch(
@@ -397,7 +499,7 @@ async function callOpenAICompatibleJsonPatch(
   let lastError: unknown;
   for (const model of candidates) {
     try {
-      return await requestOpenAICompatibleJsonPatch(apiKey, baseUrl, model, prompt);
+      return await requestOpenAICompatibleJsonPatch(apiKey, baseUrl, model, prompt, primaryModel);
     } catch (err) {
       lastError = err;
     }
@@ -410,29 +512,55 @@ async function callGeminiJsonPatch(prompt: string): Promise<ChecklistJsonPatch> 
   if (!apiKey || apiKey === 'your_gemini_api_key_here') {
     throw new Error('GEMINI_API_KEY not configured');
   }
-  const genAI = new GoogleGenerativeAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-  const result = await Promise.race([
-    model.generateContent({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.1 },
-    }),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gemini timeout')), 30000)),
-  ]);
-  const json = extractJsonFromResponse(result.response.text());
-  const parsed = ChecklistPatchSchema.safeParse(json);
-  if (!parsed.success) throw new Error('Gemini returned invalid JSON patch schema');
-  return {
-    cssAdditions: parsed.data.cssAdditions,
-    attributePatches: parsed.data.attributePatches.map((a) => ({
-      selector: a.selector,
-      setAttributes: a.setAttributes ?? undefined,
-      removeAttributes: a.removeAttributes ?? undefined,
+  const startedAt = Date.now();
+  const modelId = 'gemini-2.5-flash';
+  try {
+    const genAI = new GoogleGenerativeAI(apiKey);
+    const model = genAI.getGenerativeModel({ model: modelId });
+    const result = await Promise.race([
+      model.generateContent({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1 },
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gemini timeout')), 30000)),
+    ]);
+    const json = extractJsonFromResponse(result.response.text());
+    const parsed = ChecklistPatchSchema.safeParse(json);
+    if (!parsed.success) throw new Error('Gemini returned invalid JSON patch schema');
+    await appendAiLog({
+      task: 'Targeted Patch',
+      provider: 'gemini',
+      model: modelId,
+      fallbackUsed: true,
+      status: 200,
+      outcome: 'ok',
+      latencyMs: Date.now() - startedAt,
+    });
+    return {
+      cssAdditions: parsed.data.cssAdditions,
+      attributePatches: parsed.data.attributePatches.map((a) => ({
+        selector: a.selector,
+        setAttributes: a.setAttributes ?? undefined,
+        removeAttributes: a.removeAttributes ?? undefined,
     })),
-    tagRenames: parsed.data.tagRenames,
-    wrapMain: parsed.data.wrapMain ?? undefined,
-    notes: parsed.data.notes ?? undefined,
-  };
+      tagRenames: parsed.data.tagRenames,
+      wrapMain: parsed.data.wrapMain ?? undefined,
+      notes: parsed.data.notes ?? undefined,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await appendAiLog({
+      task: 'Targeted Patch',
+      provider: 'gemini',
+      model: modelId,
+      fallbackUsed: true,
+      status: null,
+      outcome: classifyAiErrorOutcome(null, message),
+      latencyMs: Date.now() - startedAt,
+      note: message.slice(0, 140),
+    });
+    throw err;
+  }
 }
 
 /**
@@ -485,9 +613,11 @@ feedback.json (top ${focusedIssues.length} issues):
 ${JSON.stringify(focusedIssues, null, 2)}
 
 Rules for your JSON Patch:
+- Cover ALL matching offending elements across the entire HTML document, not only the 4-6 sample selectors listed in feedback.json (e.g. patch all a[href="#"] links to #main-content or an existing section ID, and add accessible labels/fixes for every unlabeled control or low-contrast element).
 - "cssAdditions": array of targeted CSS rules.
-  - CRITICAL: NEVER write broad global color rules like "p { color: ... }" or "h1, h2, h3 { color: ... }" because dark-background sections (.genius-banner, .hero, .header, .footer) intentionally use white text! Target ONLY the exact failing selector from feedback.json.
-  - For "reflow" at 320px: add "@media (max-width: 640px)" rules that set flex-wrap: wrap, grid-template-columns: 1fr, width: 100%, min-width: 0, overflow-x: hidden on wide containers/search bars/grids.
+  - CRITICAL: NEVER write broad global color rules like "p { color: ... }" or "h1, h2, h3 { color: ... }" because dark-background sections (.genius-banner, .hero, .header, .footer) intentionally use white text! Target ONLY the exact failing selectors.
+  - Use !important on targeted CSS property overrides when needed to beat inline style="..." attributes or high-specificity rules in existing stylesheets.
+  - For "reflow" at 320px: add "@media (max-width: 640px)" rules that set flex-wrap: wrap, grid-template-columns: 1fr, max-width: 100%, width: 100%, min-width: 0, box-sizing: border-box, and overflow-wrap: anywhere on wide containers/search bars/grids; NEVER add overflow: hidden or overflow-x: hidden on div/section/article containers because that triggers overflow-clipping failures.
   - For "text-contrast": target ONLY the specific failing selector shown in feedback.json with an accessible color matching its background.
   - For "touch-target-spacing": add gap >= 8px on button/link groups.
 - "attributePatches": array of { "selector": "valid CSS selector", "setAttributes": { ... } } (e.g. fix a[href="#"] -> href="#main-content", add unique name/type/id/aria-label to each input using :nth-of-type, add alt to img).
@@ -581,7 +711,7 @@ export function applyDeterministicChecklistFixes(
   return applyJsonPatchToHtml(html, patch, 'fallback');
 }
 
-function diffSummaries(prev: ChecklistSummary, next: ChecklistSummary) {
+export function diffSummaries(prev: ChecklistSummary, next: ChecklistSummary) {
   const prevMap = new Map(prev.items.map((i) => [i.id, i.status]));
   const resolvedIds: string[] = [];
   const regressedIds: string[] = [];
@@ -590,11 +720,40 @@ function diffSummaries(prev: ChecklistSummary, next: ChecklistSummary) {
     const oldStatus = prevMap.get(item.id);
     if (oldStatus && oldStatus !== 'pass' && item.status === 'pass') {
       resolvedIds.push(item.id);
-    } else if (oldStatus === 'pass' && item.status !== 'pass') {
+    } else if (oldStatus === 'pass' && item.status === 'fail') {
       regressedIds.push(item.id);
     }
   }
   return { resolvedIds, regressedIds };
+}
+
+export function evaluateGate1Acceptance(params: {
+  regressedIds: string[];
+  navAccessibleAt320: boolean;
+  desktopOverflowRegressed: boolean;
+  bestTargetPassed: number;
+  evalTargetPassed: number;
+  bestTargetFailed: number;
+  evalTargetFailed: number;
+  bestTargetAffectedCount: number;
+  evalTargetAffectedCount: number;
+  targetTotal: number;
+  bestTotalPassed: number;
+  evalTotalPassed: number;
+}): { gate1Accepted: boolean; objectiveMet: boolean } {
+  const targetImproved =
+    params.evalTargetPassed > params.bestTargetPassed ||
+    params.evalTargetFailed < params.bestTargetFailed ||
+    params.evalTargetAffectedCount < params.bestTargetAffectedCount;
+  const overallImproved = params.evalTotalPassed > params.bestTotalPassed;
+  const objectiveMet =
+    params.targetTotal > 0 ? targetImproved || overallImproved : overallImproved;
+  const gate1Accepted =
+    params.regressedIds.length === 0 &&
+    params.navAccessibleAt320 &&
+    !params.desktopOverflowRegressed &&
+    objectiveMet;
+  return { gate1Accepted, objectiveMet };
 }
 
 /**
@@ -656,7 +815,10 @@ export async function runAutoIterationLoop(input: {
     const passed = targets.filter((i) => i.status === 'pass').length;
     const failed = targets.filter((i) => i.status === 'fail').length;
     const needsReview = summary.items.filter((i) => i.status === 'needsReview').length;
-    return { targetPassed: passed, targetFailed: failed, targetTotal: targets.length, needsReview };
+    const targetAffectedCount = targets
+      .filter((i) => i.status === 'fail' || i.status === 'needsReview')
+      .reduce((sum, i) => sum + (i.affectedCount || 0), 0);
+    return { targetPassed: passed, targetFailed: failed, targetTotal: targets.length, needsReview, targetAffectedCount };
   };
 
   if (input.mode === 'audit') {
@@ -729,18 +891,25 @@ export async function runAutoIterationLoop(input: {
     const evalStats = countTargetStatus(evaluated.summary);
 
     // Gate 1 (Hard Gate):
-    // - Zero previously passing checks regressed
-    // - All desktop navigation items remain accessible at 320px
-    // - Require actual target PASS increase (Fail -> Needs review alone does not pass Gate 1)
-    const targetImproved = evalStats.targetPassed > bestStats.targetPassed;
-    const overallImproved = evaluated.summary.totalPassed > base.summary.totalPassed;
-    const objectiveMet = bestStats.targetTotal > 0 ? targetImproved : overallImproved;
+    // - Zero previously passing checks regressed to fail
+    // - All desktop navigation items remain accessible at 320px (when accessible at baseline) and desktop does not overflow
+    // - Require incremental progress (target pass count up, target fail count down, target affected instances down, or overall pass count up)
     const desktopOverflowRegressed = !baseline.desktopOverflowAt1280 && evaluated.desktopOverflowAt1280;
-    const gate1Accepted =
-      regressedIds.length === 0 &&
-      evaluated.navAccessibleAt320 &&
-      !desktopOverflowRegressed &&
-      objectiveMet;
+    const navRegressedAt320 = baseline.navAccessibleAt320 && !evaluated.navAccessibleAt320;
+    const { gate1Accepted, objectiveMet } = evaluateGate1Acceptance({
+      regressedIds,
+      navAccessibleAt320: !navRegressedAt320,
+      desktopOverflowRegressed,
+      bestTargetPassed: bestStats.targetPassed,
+      evalTargetPassed: evalStats.targetPassed,
+      bestTargetFailed: bestStats.targetFailed,
+      evalTargetFailed: evalStats.targetFailed,
+      bestTargetAffectedCount: bestStats.targetAffectedCount,
+      evalTargetAffectedCount: evalStats.targetAffectedCount,
+      targetTotal: bestStats.targetTotal,
+      bestTotalPassed: base.summary.totalPassed,
+      evalTotalPassed: evaluated.summary.totalPassed,
+    });
 
     // Gate 2 (VLM + Anti-Gaming Judge): send 320px screenshots when mobile reflow is targeted/resolved
     const useMobile320Evidence =
@@ -771,7 +940,7 @@ export async function runAutoIterationLoop(input: {
     const accepted = gate1Accepted && vlmReview?.verdict !== 'reject';
     const failureNotes = desktopOverflowRegressed
       ? 'Desktop layout now overflows at 1280px.'
-      : !evaluated.navAccessibleAt320
+      : navRegressedAt320
         ? 'Gate 1 rejected: navigation became inaccessible at 320px viewport.'
         : regressedIds.length > 0
           ? `Gate 1 rejected: ${regressedIds.length} previously passing check(s) regressed (${regressedIds.join(', ')}).`

@@ -28,7 +28,7 @@ const FreeformRedesignRequestSchema = z.object({
     .optional(),
   maxIterations: z.number().int().min(1).optional(),
   enablePolishPass: z.boolean().optional(),
-  startIterationNumber: z.number().int().min(1).max(20).optional(),
+  startIterationNumber: z.number().int().min(1).max(200).optional(),
   stream: z.boolean().optional(),
 });
 

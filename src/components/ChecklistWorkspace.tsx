@@ -117,7 +117,9 @@ function injectHighlightCss(html: string, selectors: string[]): string {
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && !s.startsWith('missing '));
   if (valid.length === 0) return html;
-  const css = `${valid.join(', ')} { outline: 3px solid #f43f5e !important; outline-offset: 2px !important; background-color: rgba(244, 63, 94, 0.08) !important; }`;
+  const css = valid
+    .map((s) => `${s} { outline: 3px solid #f43f5e !important; outline-offset: 2px !important; }`)
+    .join('\n');
   const tag = `<style data-proofui-highlight="true">${css}</style>`;
   if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, `${tag}\n</head>`);
   return `${tag}\n${html}`;
@@ -339,6 +341,7 @@ export function ChecklistWorkspace({
   const [themeColors, setThemeColors] = useState<Array<{ hex: string; role: string }>>([]);
   const [targetAudience, setTargetAudience] = useState<string>('');
   const [additionalContext, setAdditionalContext] = useState<string>('');
+  const [optimizationGoal, setOptimizationGoal] = useState<string>('');
 
   const buildAuditContext = () => {
     const paletteStr = themeColors
@@ -346,11 +349,12 @@ export function ChecklistWorkspace({
       .map((c) => `${c.role} ${c.hex.trim()}`)
       .join(', ');
     const composedTheme = [paletteStr, brandKeywords.trim()].filter(Boolean).join(' · ');
+    const combinedPrompt = [additionalContext.trim(), optimizationGoal.trim()].filter(Boolean).join('\n');
     return {
       productGoal: productGoal.trim() || undefined,
       targetAudience: targetAudience.trim() || undefined,
       theme: composedTheme || undefined,
-      customPrompt: additionalContext.trim() || undefined,
+      customPrompt: combinedPrompt ? combinedPrompt.slice(0, 2000) : undefined,
     };
   };
 
@@ -372,6 +376,39 @@ export function ChecklistWorkspace({
   const [showBatchRedesignTrigger, setShowBatchRedesignTrigger] = useState<boolean>(false);
   const batchOptimizeAbortRef = useRef<AbortController | null>(null);
   const batchOptimizeCancelRef = useRef<boolean>(false);
+  const pipelineRunIdRef = useRef<number>(0);
+  const pipelineAbortRef = useRef<AbortController | null>(null);
+  const projectGenerationRef = useRef<number>(0);
+
+  const cancelSinglePagePipeline = () => {
+    pipelineRunIdRef.current += 1;
+    pipelineAbortRef.current?.abort();
+    pipelineAbortRef.current = null;
+    setBatchProgress(null);
+    setLoadingPhase((prev) =>
+      prev === 'audit' || prev === 'iterate' || prev === 'redesign' || prev === 'batch' ? 'idle' : prev
+    );
+  };
+
+  const cancelAllInFlightRuns = () => {
+    projectGenerationRef.current += 1;
+    pipelineRunIdRef.current += 1;
+    pipelineAbortRef.current?.abort();
+    pipelineAbortRef.current = null;
+    batchOptimizeCancelRef.current = true;
+    batchOptimizeAbortRef.current?.abort();
+    batchOptimizeAbortRef.current = null;
+    setBatchProgress(null);
+    setBatchOptimizeProgress(null);
+    setLoadingPhase('idle');
+  };
+
+  useEffect(() => {
+    return () => {
+      pipelineAbortRef.current?.abort();
+      batchOptimizeAbortRef.current?.abort();
+    };
+  }, []);
   const [selectedIter, setSelectedIter] = useState<number>(0);
   const [previewCompare, setPreviewCompare] = useState<'active' | 'split'>('split');
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile375' | 'mobile320'>('desktop');
@@ -446,6 +483,7 @@ export function ChecklistWorkspace({
             setThemeColors(Array.isArray(proj.themeColors) ? proj.themeColors : []);
             setTargetAudience(proj.targetAudience || '');
             setAdditionalContext(proj.additionalContext || '');
+            setOptimizationGoal('');
             const best = proj.approvedIter ?? proj.result.bestIteration ?? 0;
             const restoredIter =
               typeof session.selectedIter === 'number' &&
@@ -639,21 +677,76 @@ export function ChecklistWorkspace({
   });
 
   const runPipeline = async (mode: 'audit' | 'iterate' | 'redesign') => {
+    pipelineAbortRef.current?.abort();
+    const runId = ++pipelineRunIdRef.current;
+    const runProjectGen = projectGenerationRef.current;
+    const controller = new AbortController();
+    pipelineAbortRef.current = controller;
+    const isStale = () =>
+      pipelineRunIdRef.current !== runId ||
+      projectGenerationRef.current !== runProjectGen ||
+      controller.signal.aborted;
+
     setLoadingPhase(mode);
     setError('');
-    setApprovedIter(null);
     if (mode === 'audit') {
+      setApprovedIter(null);
       setBatchReport(null);
     }
     try {
       const orderedSelected = priorityOrder.filter((id) => selectedMetricIds.has(id));
+      const priorIterations = result && result.iterations.length > 0 ? result.iterations : [];
+      const sourceSnapshot =
+        priorIterations.find((it) => it.iteration === selectedIter) ||
+        priorIterations[priorIterations.length - 1] ||
+        null;
+      const sourceHtml = sourceSnapshot?.html || htmlInput;
+      const sourceIterNum = sourceSnapshot?.iteration ?? 0;
+      const iterOffset = Math.max(0, priorIterations.length - 1);
+      const nextStartIter = Math.max(1, priorIterations.length);
+      const prevBestIter = result?.bestIteration ?? 0;
+      const originalBaselinePassed = priorIterations[0]?.summary.totalPassed;
+
+      const remapAppendedSnapshot = (
+        snap: IterationSnapshot,
+        localOneBasedIdx: number
+      ): IterationSnapshot => {
+        const iteration = iterOffset + localOneBasedIdx;
+        const branchedFromIteration =
+          snap.branchedFromIteration && snap.branchedFromIteration > 0
+            ? iterOffset + snap.branchedFromIteration
+            : sourceIterNum;
+        const deltaFromBaseline =
+          typeof originalBaselinePassed === 'number'
+            ? snap.summary.totalPassed - originalBaselinePassed
+            : snap.deltaFromBaseline;
+        return {
+          ...snap,
+          iteration,
+          label: `Iteration ${iteration}`,
+          branchedFromIteration,
+          deltaFromBaseline,
+        };
+      };
+
+      const pickCombinedBest = (
+        combined: IterationSnapshot[],
+        runBestLocalOneBased: number
+      ): number => {
+        const candidateBest = runBestLocalOneBased > 0 ? iterOffset + runBestLocalOneBased : 0;
+        if (candidateBest === 0) return prevBestIter;
+        if (prevBestIter === 0) return candidateBest;
+        const candPassed = combined[candidateBest]?.summary.totalPassed ?? 0;
+        const prevPassed = combined[prevBestIter]?.summary.totalPassed ?? 0;
+        return candPassed >= prevPassed ? candidateBest : prevBestIter;
+      };
 
       if (mode === 'iterate') {
         const res = await fetch('/api/checklist', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            html: htmlInput,
+            html: sourceHtml,
             mode: 'iterate',
             maxIterations,
             context: buildAuditContext(),
@@ -661,41 +754,53 @@ export function ChecklistWorkspace({
             pageHint: selectedPage,
             stream: true,
           }),
+          signal: controller.signal,
         });
+        if (isStale()) return;
 
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
-          let baseSnapshot: IterationSnapshot | null = result?.iterations[0] || null;
+          let baseSnapshot: IterationSnapshot | null = priorIterations[0] || null;
           const streamedIterations: IterationSnapshot[] = [];
           let receivedDone = false;
 
           const handleEvent = (rawLine: string) => {
+            if (isStale()) return;
             const line = rawLine.trim();
             if (!line) return;
             const evt = JSON.parse(line);
             if (evt.type === 'error') {
               throw new Error(evt.error || 'Optimization failed');
             }
+            if (isStale()) return;
             if (evt.type === 'iteration') {
               if (!baseSnapshot && evt.baseline) {
                 baseSnapshot = evt.baseline as IterationSnapshot;
               }
-              streamedIterations.push(evt.snapshot as IterationSnapshot);
-              if (baseSnapshot) {
+              const remapped = remapAppendedSnapshot(
+                evt.snapshot as IterationSnapshot,
+                streamedIterations.length + 1
+              );
+              streamedIterations.push(remapped);
+              if (baseSnapshot || priorIterations.length > 0) {
+                const combined =
+                  priorIterations.length > 0
+                    ? [...priorIterations, ...streamedIterations]
+                    : [baseSnapshot as IterationSnapshot, ...streamedIterations];
+                const bestIteration = pickCombinedBest(
+                  combined,
+                  typeof evt.bestIteration === 'number' ? evt.bestIteration : 0
+                );
                 setResult({
-                  bestIteration: typeof evt.bestIteration === 'number' ? evt.bestIteration : 0,
+                  bestIteration,
                   stopReason: 'max_iterations',
-                  iterations: [baseSnapshot, ...streamedIterations],
+                  iterations: combined,
                   feedback: result?.feedback,
                 });
-                setSelectedIter(
-                  typeof evt.bestIteration === 'number' && evt.bestIteration > 0
-                    ? evt.bestIteration
-                    : streamedIterations.length
-                );
+                setSelectedIter(combined.length - 1);
                 setActiveStage('optimize');
                 setOptimizeTab('compare');
               }
@@ -704,23 +809,53 @@ export function ChecklistWorkspace({
             if (evt.type === 'done' && evt.result) {
               receivedDone = true;
               const nextResult: AutoIterationResult = evt.result;
-              setResult(nextResult);
-              setSelectedIter(nextResult.bestIteration ?? 0);
+              const newIters = (nextResult.iterations || [])
+                .slice(1)
+                .map((s, idx) => remapAppendedSnapshot(s, idx + 1));
+              const combined =
+                priorIterations.length > 0
+                  ? [...priorIterations, ...newIters]
+                  : nextResult.iterations;
+              const bestIteration = pickCombinedBest(combined, nextResult.bestIteration ?? 0);
+              setResult({
+                ...nextResult,
+                bestIteration,
+                iterations: combined,
+                feedback: result?.feedback ?? nextResult.feedback,
+              });
+              setSelectedIter(
+                nextResult.bestIteration && nextResult.bestIteration > 0
+                  ? iterOffset + nextResult.bestIteration
+                  : combined.length - 1
+              );
               setActiveStage('optimize');
               setOptimizeTab('compare');
             }
           };
 
           while (true) {
+            if (isStale()) {
+              await reader.cancel().catch(() => { });
+              return;
+            }
             const { value, done } = await reader.read();
+            if (isStale()) {
+              await reader.cancel().catch(() => { });
+              return;
+            }
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() ?? '';
             for (const line of lines) {
+              if (isStale()) {
+                await reader.cancel().catch(() => { });
+                return;
+              }
               handleEvent(line);
             }
           }
+          if (isStale()) return;
           if (buffer.trim()) {
             handleEvent(buffer);
           }
@@ -731,20 +866,41 @@ export function ChecklistWorkspace({
         }
 
         const data = await res.json();
+        if (isStale()) return;
         if (!res.ok || !data.success) {
           throw new Error(data.error || 'Optimization failed');
         }
         const nextResult: AutoIterationResult = data.result;
-        setResult(nextResult);
-        setSelectedIter(nextResult.bestIteration ?? 0);
+        const newIters = (nextResult.iterations || [])
+          .slice(1)
+          .map((s, idx) => remapAppendedSnapshot(s, idx + 1));
+        const combined =
+          priorIterations.length > 0
+            ? [...priorIterations, ...newIters]
+            : nextResult.iterations;
+        const bestIteration = pickCombinedBest(combined, nextResult.bestIteration ?? 0);
+        setResult({
+          ...nextResult,
+          bestIteration,
+          iterations: combined,
+          feedback: result?.feedback ?? nextResult.feedback,
+        });
+        setSelectedIter(
+          nextResult.bestIteration && nextResult.bestIteration > 0
+            ? iterOffset + nextResult.bestIteration
+            : combined.length - 1
+        );
         setActiveStage('optimize');
         setOptimizeTab('compare');
         return;
       }
 
       if (mode === 'redesign') {
+        const sourcePriorityMap = new Map<string, ChecklistItemResult>(
+          (sourceSnapshot?.summary.priorityList || []).map((item) => [item.id, item])
+        );
         const focusMetrics = orderedSelected
-          .map((id) => priorityItemMap.get(id))
+          .map((id) => sourcePriorityMap.get(id) || priorityItemMap.get(id))
           .filter((item): item is ChecklistItemResult => Boolean(item))
           .map((item) => ({
             id: item.id,
@@ -759,32 +915,36 @@ export function ChecklistWorkspace({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            html: htmlInput,
+            html: sourceHtml,
             context: buildAuditContext(),
             focusMetrics,
             maxIterations,
-            startIterationNumber: 1,
+            startIterationNumber: nextStartIter,
             stream: true,
           }),
+          signal: controller.signal,
         });
+        if (isStale()) return;
 
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
-          let baseSnapshot: IterationSnapshot | null = result?.iterations[0] || null;
+          let baseSnapshot: IterationSnapshot | null = priorIterations[0] || null;
           const streamedIterations: IterationSnapshot[] = [];
 
           let receivedDone = false;
 
           const handleEvent = (rawLine: string) => {
+            if (isStale()) return;
             const line = rawLine.trim();
             if (!line) return;
             const evt = JSON.parse(line);
             if (evt.type === 'error') {
               throw new Error(evt.error || 'Optimization failed');
             }
+            if (isStale()) return;
             if (evt.type === 'iteration') {
               if (!baseSnapshot) {
                 baseSnapshot = {
@@ -800,23 +960,30 @@ export function ChecklistWorkspace({
                   notes: 'Initial audited snapshot',
                 };
               }
-              streamedIterations.push(evt.snapshot as IterationSnapshot);
-              const verifiedBest =
-                typeof evt.bestIterationIndex === 'number'
-                  ? Math.max(0, 1 + evt.bestIterationIndex)
+              const remapped = remapAppendedSnapshot(
+                evt.snapshot as IterationSnapshot,
+                streamedIterations.length + 1
+              );
+              streamedIterations.push(remapped);
+              const combined =
+                priorIterations.length > 0
+                  ? [...priorIterations, ...streamedIterations]
+                  : [baseSnapshot, ...streamedIterations];
+              const runBestLocal =
+                typeof evt.bestIterationIndex === 'number' && evt.bestIterationIndex >= 0
+                  ? evt.bestIterationIndex + 1
                   : 0;
+              const bestIteration = pickCombinedBest(combined, runBestLocal);
               setResult({
-                bestIteration: verifiedBest,
+                bestIteration,
                 stopReason:
                   evt.snapshot?.summary?.totalFailed === 0 ? 'all_passed' : 'max_iterations',
-                iterations: [baseSnapshot, ...streamedIterations],
+                iterations: combined,
                 feedback: result?.feedback,
               });
-              if (streamedIterations.length === 1) {
-                setSelectedIter(1);
-                setActiveStage('optimize');
-                setOptimizeTab('compare');
-              }
+              setSelectedIter(combined.length - 1);
+              setActiveStage('optimize');
+              setOptimizeTab('compare');
               return;
             }
             if (evt.type === 'done') {
@@ -838,35 +1005,57 @@ export function ChecklistWorkspace({
               const generated: IterationSnapshot[] = Array.isArray(evt.iterations)
                 ? evt.iterations
                 : streamedIterations;
-              const bestIdx =
-                typeof evt.bestIterationIndex === 'number'
-                  ? Math.max(0, 1 + evt.bestIterationIndex)
+              const remapped = generated.map((s, idx) => remapAppendedSnapshot(s, idx + 1));
+              const combined =
+                priorIterations.length > 0
+                  ? [...priorIterations, ...remapped]
+                  : [baseSnapshot, ...remapped];
+              const runBestLocal =
+                typeof evt.bestIterationIndex === 'number' && evt.bestIterationIndex >= 0
+                  ? evt.bestIterationIndex + 1
                   : 0;
-              const bestSnap = bestIdx > 0 ? generated[bestIdx - 1] : baseSnapshot;
+              const bestIteration = pickCombinedBest(combined, runBestLocal);
+              const bestSnap =
+                bestIteration > 0 ? combined[bestIteration] : combined[0];
               setResult({
-                bestIteration: bestIdx,
+                bestIteration,
                 stopReason:
                   evt.stopReason ||
                   (bestSnap?.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations'),
-                iterations: [baseSnapshot, ...generated],
+                iterations: combined,
                 feedback: result?.feedback,
               });
-              setSelectedIter(bestIdx);
+              setSelectedIter(
+                runBestLocal > 0 ? iterOffset + runBestLocal : combined.length - 1
+              );
               setActiveStage('optimize');
               setOptimizeTab('compare');
             }
           };
 
           while (true) {
+            if (isStale()) {
+              await reader.cancel().catch(() => { });
+              return;
+            }
             const { value, done } = await reader.read();
+            if (isStale()) {
+              await reader.cancel().catch(() => { });
+              return;
+            }
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() ?? '';
             for (const line of lines) {
+              if (isStale()) {
+                await reader.cancel().catch(() => { });
+                return;
+              }
               handleEvent(line);
             }
           }
+          if (isStale()) return;
           if (buffer.trim()) {
             handleEvent(buffer);
           }
@@ -877,11 +1066,12 @@ export function ChecklistWorkspace({
         }
 
         const data = await res.json();
+        if (isStale()) return;
         if (!res.ok || !data.success || !Array.isArray(data.iterations)) {
           throw new Error(data.error || 'Optimization failed');
         }
 
-        const baseSnapshot: IterationSnapshot = result?.iterations[0] || {
+        const baseSnapshot: IterationSnapshot = priorIterations[0] || {
           iteration: 0,
           label: 'Baseline',
           summary: data.baselineSummary,
@@ -894,18 +1084,30 @@ export function ChecklistWorkspace({
           notes: 'Initial audited snapshot',
         };
         const generated: IterationSnapshot[] = data.iterations;
-        const bestIdx = 1 + (typeof data.bestIterationIndex === 'number' ? data.bestIterationIndex : 0);
-        const bestSnap = generated[bestIdx - 1] || generated[generated.length - 1];
+        const remapped = generated.map((s, idx) => remapAppendedSnapshot(s, idx + 1));
+        const combined =
+          priorIterations.length > 0
+            ? [...priorIterations, ...remapped]
+            : [baseSnapshot, ...remapped];
+        const runBestLocal =
+          typeof data.bestIterationIndex === 'number' && data.bestIterationIndex >= 0
+            ? data.bestIterationIndex + 1
+            : 0;
+        const bestIteration = pickCombinedBest(combined, runBestLocal);
+        const bestSnap =
+          bestIteration > 0 ? combined[bestIteration] : combined[0];
         const nextResult: AutoIterationResult = {
-          bestIteration: bestIdx,
+          bestIteration,
           stopReason:
             data.stopReason ||
             (bestSnap?.summary.totalFailed === 0 ? 'all_passed' : 'max_iterations'),
-          iterations: [baseSnapshot, ...generated],
+          iterations: combined,
           feedback: result?.feedback,
         };
         setResult(nextResult);
-        setSelectedIter(bestIdx);
+        setSelectedIter(
+          runBestLocal > 0 ? iterOffset + runBestLocal : combined.length - 1
+        );
         setActiveStage('optimize');
         setOptimizeTab('compare');
         return;
@@ -921,8 +1123,11 @@ export function ChecklistWorkspace({
           context: buildAuditContext(),
           pageHint: selectedPage,
         }),
+        signal: controller.signal,
       });
+      if (isStale()) return;
       const data = await res.json();
+      if (isStale()) return;
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Audit failed');
       }
@@ -944,9 +1149,13 @@ export function ChecklistWorkspace({
       setActiveStage('audit');
       setOptimizeTab('compare');
     } catch (err) {
+      if (isStale() || (err instanceof DOMException && err.name === 'AbortError')) return;
       setError(err instanceof Error ? err.message : 'Request failed');
     } finally {
-      setLoadingPhase('idle');
+      if (pipelineRunIdRef.current === runId) {
+        pipelineAbortRef.current = null;
+        setLoadingPhase('idle');
+      }
     }
   };
 
@@ -1007,6 +1216,16 @@ export function ChecklistWorkspace({
 
   const runBatchAudit = async () => {
     if (activePages.length === 0) return;
+    pipelineAbortRef.current?.abort();
+    const runId = ++pipelineRunIdRef.current;
+    const runProjectGen = projectGenerationRef.current;
+    const controller = new AbortController();
+    pipelineAbortRef.current = controller;
+    const isStale = () =>
+      pipelineRunIdRef.current !== runId ||
+      projectGenerationRef.current !== runProjectGen ||
+      controller.signal.aborted;
+
     setLoadingPhase('batch');
     setError('');
     setApprovedIter(null);
@@ -1016,11 +1235,13 @@ export function ChecklistWorkspace({
 
     try {
       for (let i = 0; i < activePages.length; i++) {
+        if (isStale()) return;
         const page = activePages[i];
         setBatchProgress({ current: i + 1, total: activePages.length, currentPage: page });
         const startedAt = performance.now();
         try {
           const pageHtml = await loadPageHtml(page);
+          if (isStale()) return;
           const res = await fetch('/api/checklist', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1031,8 +1252,11 @@ export function ChecklistWorkspace({
               context: buildAuditContext(),
               pageHint: page,
             }),
+            signal: controller.signal,
           });
+          if (isStale()) return;
           const data = await res.json();
+          if (isStale()) return;
           if (!res.ok || !data.success) {
             throw new Error(data.error || `Audit failed for ${page}`);
           }
@@ -1046,6 +1270,7 @@ export function ChecklistWorkspace({
             durationMs: Math.round(performance.now() - startedAt),
           });
         } catch (err) {
+          if (isStale() || (err instanceof DOMException && err.name === 'AbortError')) return;
           const emptySummary = {
             totalPassed: 0,
             totalFailed: 0,
@@ -1070,6 +1295,7 @@ export function ChecklistWorkspace({
         }
       }
 
+      if (isStale()) return;
       const report = buildBatchAuditReport(
         uploadedProject ? uploadedProject.name : baselineDir || 'Baseline Site',
         pageResults,
@@ -1081,14 +1307,18 @@ export function ChecklistWorkspace({
       const focusResult = pageResults.find((p) => p.page === focusPageName && !p.error);
       if (focusResult) {
         const focusHtml = focusResult.result.iterations[0]?.html || (await loadPageHtml(focusResult.page));
+        if (isStale()) return;
         applyAuditResultToWorkspace(focusResult.page, focusHtml, focusResult.result, false);
         setActiveStage('audit');
       } else {
         setError('All pages in batch audit failed.');
       }
     } finally {
-      setBatchProgress(null);
-      setLoadingPhase('idle');
+      if (pipelineRunIdRef.current === runId) {
+        pipelineAbortRef.current = null;
+        setBatchProgress(null);
+        setLoadingPhase('idle');
+      }
     }
   };
 
@@ -1102,6 +1332,10 @@ export function ChecklistWorkspace({
       return;
     }
 
+    const runProjectGen = projectGenerationRef.current;
+    const isBatchStale = () =>
+      batchOptimizeCancelRef.current || projectGenerationRef.current !== runProjectGen;
+
     batchOptimizeCancelRef.current = false;
     setLoadingPhase('batch-optimize');
     setError('');
@@ -1111,7 +1345,7 @@ export function ChecklistWorkspace({
 
     try {
       for (let i = 0; i < targets.length; i++) {
-        if (batchOptimizeCancelRef.current) break;
+        if (isBatchStale()) break;
         const pageEntry = targets[i];
         setBatchOptimizeProgress({
           current: i + 1,
@@ -1125,6 +1359,7 @@ export function ChecklistWorkspace({
         try {
           const pageHtml =
             pageEntry.result.iterations[0]?.html || (await loadPageHtml(pageEntry.page));
+          if (isBatchStale()) break;
           const focusMetrics = pageEntry.summary.priorityList
             .filter((item) => item.status === 'fail')
             .map((item) => ({
@@ -1153,8 +1388,10 @@ export function ChecklistWorkspace({
             },
             { maxRetries: 2, baseDelayMs: 3000 }
           );
+          if (isBatchStale()) break;
 
           const data = await res.json();
+          if (isBatchStale()) break;
           if (!res.ok || !data.success || !Array.isArray(data.iterations)) {
             throw new Error(data.error || `Full redesign failed for ${pageEntry.page}`);
           }
@@ -1197,6 +1434,7 @@ export function ChecklistWorkspace({
               }
               : p
           );
+          if (isBatchStale()) break;
           setBatchReport(buildBatchAuditReport(batchReport.projectName, updatedPages));
 
           if (pageEntry.page === selectedPage) {
@@ -1205,7 +1443,7 @@ export function ChecklistWorkspace({
           }
           completedCount++;
         } catch (err) {
-          if (batchOptimizeCancelRef.current) break;
+          if (isBatchStale() || (err instanceof DOMException && err.name === 'AbortError')) break;
           setError(
             err instanceof Error
               ? `${pageEntry.page}: ${err.message}`
@@ -1216,12 +1454,12 @@ export function ChecklistWorkspace({
         }
 
         // Polite inter-page cooldown to avoid gateway rate limits
-        if (i < targets.length - 1 && !batchOptimizeCancelRef.current) {
-          await sleep(1500);
+        if (i < targets.length - 1 && !isBatchStale()) {
+          await sleep(1500, controller.signal).catch(() => { });
         }
       }
 
-      if (completedCount > 0) {
+      if (completedCount > 0 && projectGenerationRef.current === runProjectGen) {
         setHomeToast({
           message: batchOptimizeCancelRef.current
             ? `Stopped after optimizing ${completedCount}/${targets.length} page(s).`
@@ -1229,13 +1467,18 @@ export function ChecklistWorkspace({
         });
       }
     } finally {
-      setBatchOptimizeProgress(null);
-      setLoadingPhase('idle');
+      if (projectGenerationRef.current === runProjectGen) {
+        setBatchOptimizeProgress(null);
+        setLoadingPhase('idle');
+      }
     }
   };
 
   const selectBatchPageForOptimize = async (pageEntry: BatchPageAuditResult, openStudio = true) => {
     if (pageEntry.error) return;
+    if (pageEntry.page !== selectedPage) {
+      cancelSinglePagePipeline();
+    }
     setError('');
     if (
       pageEntry.page === selectedPage &&
@@ -1293,6 +1536,19 @@ export function ChecklistWorkspace({
   const baselineSnapshot = result?.iterations[0] || null;
   const activeSnapshot = result?.iterations[selectedIter] || baselineSnapshot;
   const hasOptimizationRuns = Boolean(result && result.iterations.length > 1);
+
+  useEffect(() => {
+    if (!activeSnapshot) return;
+    const items = activeSnapshot.summary.priorityList || [];
+    const itemIds = items.map((i) => i.id);
+    const allowed = new Set(itemIds);
+    setPriorityOrder((prev) => {
+      const kept = prev.filter((id) => allowed.has(id));
+      const added = itemIds.filter((id) => !kept.includes(id));
+      return [...kept, ...added];
+    });
+    setSelectedMetricIds(new Set(items.filter((i) => i.status === 'fail').map((i) => i.id)));
+  }, [activeSnapshot]);
 
   useEffect(() => {
     if (!result || !htmlInput.trim()) return;
@@ -1406,6 +1662,7 @@ export function ChecklistWorkspace({
   ]);
 
   const openRecentProject = (proj: SavedProjectRecord) => {
+    cancelAllInFlightRuns();
     activeProjectIdRef.current = proj.id;
     setUploadedProject(null);
     setUsingExample(false);
@@ -1421,6 +1678,7 @@ export function ChecklistWorkspace({
     setThemeColors(Array.isArray(proj.themeColors) ? proj.themeColors : []);
     setTargetAudience(proj.targetAudience || '');
     setAdditionalContext(proj.additionalContext || '');
+    setOptimizationGoal('');
     const best = proj.approvedIter ?? proj.result.bestIteration ?? 0;
     setSelectedIter(best);
     if (proj.approvedIter !== null && proj.result.iterations[proj.approvedIter]) {
@@ -1657,11 +1915,11 @@ export function ChecklistWorkspace({
 
   const priorityItemMap = useMemo(() => {
     const map = new Map<string, ChecklistItemResult>();
-    for (const item of baselineSnapshot?.summary.priorityList || []) {
+    for (const item of activeSnapshot?.summary.priorityList || []) {
       map.set(item.id, item);
     }
     return map;
-  }, [baselineSnapshot]);
+  }, [activeSnapshot]);
 
   const inspectedItem = inspectedMetricId ? priorityItemMap.get(inspectedMetricId) || null : null;
 
@@ -1788,6 +2046,7 @@ export function ChecklistWorkspace({
 
     const firstPage = htmlPages[0];
     const bundled = bundleUploadedHtml(firstPage, files);
+    cancelAllInFlightRuns();
     activeProjectIdRef.current = null;
     setUsingExample(false);
     setIsPastingHtml(false);
@@ -1804,6 +2063,7 @@ export function ChecklistWorkspace({
   };
 
   const loadBookingExample = async () => {
+    cancelAllInFlightRuns();
     activeProjectIdRef.current = null;
     setUploadedProject(null);
     setIsPastingHtml(false);
@@ -1831,6 +2091,7 @@ export function ChecklistWorkspace({
   const loadPilotFixtures = () => {
     const bundle = buildPilotFixturesBundle();
     const firstPage = bundle.htmlPages[0];
+    cancelAllInFlightRuns();
     activeProjectIdRef.current = null;
     setUsingExample(false);
     setIsPastingHtml(false);
@@ -1846,6 +2107,7 @@ export function ChecklistWorkspace({
   };
 
   const clearWorkspaceInput = () => {
+    cancelAllInFlightRuns();
     activeProjectIdRef.current = null;
     setUploadedProject(null);
     setUsingExample(false);
@@ -1861,6 +2123,7 @@ export function ChecklistWorkspace({
     setThemeColors([]);
     setTargetAudience('');
     setAdditionalContext('');
+    setOptimizationGoal('');
     setError('');
   };
 
@@ -2019,15 +2282,6 @@ export function ChecklistWorkspace({
           >
             ProofUI
           </button>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <div
-            className="w-9 h-9 rounded-full bg-[#BCEFD5] text-[#2B2740] font-semibold text-xs grid place-items-center shrink-0"
-            title="Designer Workspace"
-          >
-            DS
-          </div>
         </div>
       </header>
 
@@ -2348,10 +2602,14 @@ export function ChecklistWorkspace({
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                             {visibleList.map((proj) => {
-                              const bestIdx = proj.result.bestIteration ?? 0;
-                              const bestSnap =
-                                proj.result.iterations[bestIdx] || proj.result.iterations[0];
-                              const previewHtml = bestSnap?.html || proj.htmlInput;
+                              const targetSnap = getProjectTargetSnapshot(proj);
+                              const isMultiPage = Boolean(
+                                proj.batchReport && proj.batchReport.pages.length > 1
+                              );
+                              const displayPassRate = isMultiPage
+                                ? proj.batchReport!.aggregate.avgPassRate
+                                : targetSnap?.summary.passRate;
+                              const previewHtml = targetSnap?.html || proj.htmlInput;
                               const isApproved = proj.approvedIter !== null;
                               const isMenuOpen = openMenuProjectId === proj.id;
                               const isRenaming = renamingProjectId === proj.id;
@@ -2406,14 +2664,23 @@ export function ChecklistWorkspace({
                                       </div>
                                     )}
                                     <div className="flex flex-wrap items-center gap-1.5">
-                                      {bestSnap && (
+                                      {typeof displayPassRate === 'number' && (
                                         <span
-                                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${bestSnap.summary.passRate >= 80
+                                          title={
+                                            isMultiPage
+                                              ? 'Overall project pass rate'
+                                              : targetSnap
+                                                ? `${targetSnap.label} pass rate`
+                                                : undefined
+                                          }
+                                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${displayPassRate >= 80
                                             ? 'bg-[#BCEFD5] text-[#0E6B47]'
-                                            : 'bg-[#FED7C3] text-[#7C2B1B]'
+                                            : displayPassRate >= 60
+                                              ? 'bg-[#FEEAA7] text-[#783F04]'
+                                              : 'bg-[#FED7C3] text-[#7C2B1B]'
                                             }`}
                                         >
-                                          {bestSnap.summary.passRate}%
+                                          {displayPassRate}%
                                         </span>
                                       )}
                                       <span className="px-2 py-0.5 rounded-full bg-[#F0EAFF] text-[#5E5A78] text-[10px] font-medium">
@@ -2664,8 +2931,9 @@ export function ChecklistWorkspace({
                     {(uploadedProject || usingExample || isPastingHtml || htmlInput.trim().length > 0) && (
                       <button
                         type="button"
+                        disabled={loadingPhase !== 'idle'}
                         onClick={clearWorkspaceInput}
-                        className="!min-h-0 !min-w-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#F0EAFF] hover:text-[#2B2740] text-[11px] text-[#5E5A78] transition-colors"
+                        className="!min-h-0 !min-w-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#F0EAFF] hover:text-[#2B2740] text-[11px] text-[#5E5A78] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                         title="Clear uploaded source and start over"
                       >
                         <X className="w-3 h-3" />
@@ -2763,7 +3031,11 @@ export function ChecklistWorkspace({
                   </div>
                 )}
 
-                <div className="space-y-3 pt-1">
+                <fieldset
+                  disabled={loadingPhase !== 'idle'}
+                  className={`space-y-3 pt-1 border-0 p-0 m-0 min-w-0 transition-opacity ${loadingPhase !== 'idle' ? 'opacity-65 pointer-events-none select-none' : ''
+                    }`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <div className="text-xs font-medium text-[#2B2740]">Product Context</div>
@@ -2935,7 +3207,7 @@ export function ChecklistWorkspace({
                       className="w-full px-3 py-1.5 rounded-lg bg-[#FBF9FF] border border-[#CFC4EC] text-xs resize-y"
                     />
                   </div>
-                </div>
+                </fieldset>
 
                 {(htmlInput.trim() || isPastingHtml || baselineViewMode === 'code') && (
                   <div className="space-y-2">
@@ -2948,9 +3220,10 @@ export function ChecklistWorkspace({
                           <div ref={pageMenuRef} className="relative">
                             <button
                               type="button"
+                              disabled={loadingPhase !== 'idle'}
                               title={uploadedProject ? uploadedProject.name : baselineDir}
                               onClick={() => setPageMenuOpen((v) => !v)}
-                              className="!min-h-0 !min-w-0 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#5F43A3] hover:text-white hover:border-[#CBB9F7] text-[11px] font-medium text-[#2B2740] transition-colors"
+                              className="!min-h-0 !min-w-0 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[#F3F0F8] border border-[#E6DFF3] hover:bg-[#5F43A3] hover:text-white hover:border-[#CBB9F7] text-[11px] font-medium text-[#2B2740] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               <span className="truncate max-w-[180px]" title={selectedPage}>
                                 {formatPageDisplayTitle(selectedPage, htmlInput)}
@@ -2969,6 +3242,9 @@ export function ChecklistWorkspace({
                                       key={p}
                                       type="button"
                                       onClick={async () => {
+                                        if (p !== selectedPage) {
+                                          cancelSinglePagePipeline();
+                                        }
                                         setPageMenuOpen(false);
                                         setSelectedPage(p);
                                         setError('');
@@ -3080,10 +3356,11 @@ export function ChecklistWorkspace({
                       <textarea
                         ref={pasteTextareaRef}
                         value={htmlInput}
+                        disabled={loadingPhase !== 'idle'}
                         onChange={(e) => setHtmlInput(e.target.value)}
                         rows={18}
                         placeholder="Paste HTML source..."
-                        className="w-full p-3 rounded-lg bg-[#FBF9FF] border border-[#CFC4EC] font-mono text-xs text-[#2B2740] focus:outline-none focus:border-white/30"
+                        className="w-full p-3 rounded-lg bg-[#FBF9FF] border border-[#CFC4EC] font-mono text-xs text-[#2B2740] focus:outline-none focus:border-white/30 disabled:opacity-65"
                       />
                     )}
                     <div className="flex justify-end">
@@ -3285,8 +3562,8 @@ export function ChecklistWorkspace({
                               onClick={() => setSummaryScope('overall')}
                               style={{ minHeight: 0, minWidth: 0 }}
                               className={`h-7 px-3 rounded-full text-xs font-semibold transition-colors cursor-pointer ${summaryScope === 'overall'
-                                  ? 'bg-[#7052B8] text-white shadow-sm'
-                                  : 'text-[#5E5A78] hover:text-[#2B2740]'
+                                ? 'bg-[#7052B8] text-white shadow-sm'
+                                : 'text-[#5E5A78] hover:text-[#2B2740]'
                                 }`}
                             >
                               Overall ({batchReport!.completedPages} pages)
@@ -3296,8 +3573,8 @@ export function ChecklistWorkspace({
                               onClick={() => setSummaryScope('page')}
                               style={{ minHeight: 0, minWidth: 0 }}
                               className={`h-7 px-3 rounded-full text-xs font-semibold transition-colors cursor-pointer truncate max-w-[240px] ${summaryScope === 'page'
-                                  ? 'bg-[#7052B8] text-white shadow-sm'
-                                  : 'text-[#5E5A78] hover:text-[#2B2740]'
+                                ? 'bg-[#7052B8] text-white shadow-sm'
+                                : 'text-[#5E5A78] hover:text-[#2B2740]'
                                 }`}
                             >
                               Selected: {formatPageDisplayTitle(selectedPage, htmlInput)}
@@ -3762,8 +4039,8 @@ export function ChecklistWorkspace({
                 onConfirmNeedsReview={confirmNeedsReview}
                 maxIterations={maxIterations}
                 onMaxIterationsChange={setMaxIterations}
-                customPrompt={additionalContext}
-                onCustomPromptChange={setAdditionalContext}
+                customPrompt={optimizationGoal}
+                onCustomPromptChange={setOptimizationGoal}
                 isOptimizing={loadingPhase === 'iterate' || loadingPhase === 'redesign'}
                 isRedesigning={loadingPhase === 'redesign'}
                 onRunOptimization={() => void runPipeline('iterate')}
