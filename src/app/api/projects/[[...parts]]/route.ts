@@ -5,6 +5,7 @@ import { buildImportedProject } from '@/lib/project/backend/import';
 import { json, parse, parseBody, respond } from '@/lib/project/backend/http';
 import { auditSelection, cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath, pageAuditResult } from '@/lib/project/backend/jobs';
 import { ProjectStore } from '@/lib/project/backend/store';
+import { jobAvailability, workerHealth } from '@/lib/project/backend/worker-health';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,6 +32,8 @@ export function GET(_request: Request, context: RouteContext) {
       return json({ projects });
     }
 
+    if (parts.length === 1 && parts[0] === 'worker') return json({ worker: workerHealth() });
+
     const [id, resource, jobParam, action, pageParam] = parts;
     const snapshot = await store.read(parse(ProjectIdSchema, id));
     if (parts.length === 1) return json({ project: snapshot.project, auditSelection: auditSelection(snapshot) });
@@ -40,7 +43,7 @@ export function GET(_request: Request, context: RouteContext) {
     }
 
     const job = getJob(snapshot, parse(JobIdSchema, jobParam));
-    if (parts.length === 3) return json(jobEnvelope(snapshot, job));
+    if (parts.length === 3) return json({ ...jobEnvelope(snapshot, job), ...jobAvailability(job) });
     const pageId = parse(PageNodeIdSchema, pageParam);
     const result = pageAuditResult(snapshot, job, pageId);
     if (!result) return notFound();

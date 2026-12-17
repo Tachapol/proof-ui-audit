@@ -6,10 +6,11 @@ The API uses Project Schema `2.0.0`. Responses are JSON with `Cache-Control: no-
 | --- | --- | --- |
 | POST /api/projects | Import body below | 201 `{projectId, revision, graph}`. Location points to the project. |
 | GET /api/projects | — | 200 `{projects: [{projectId, projectName, revisionId, pageCount}]}`, ordered by project ID |
+| GET /api/projects/worker | — | 200 `{worker}` with current readiness and heartbeat |
 | GET /api/projects/{projectId} | — | 200 `{project: ProjectWorkspaceDocument, auditSelection}` with latest successful evidence per page |
 | GET /api/projects/{projectId}/graph | — | 200 `{graph: ProjectGraph}` |
 | POST /api/projects/{projectId}/jobs | Audit body below | 202 for a new job, 200 for a replay. Both return the job envelope and its Location. |
-| GET /api/projects/{projectId}/jobs/{jobId} | — | 200 job envelope |
+| GET /api/projects/{projectId}/jobs/{jobId} | — | 200 job envelope with availability fields while the job is active |
 | POST /api/projects/{projectId}/jobs/{jobId}/cancel | No body | 200 job envelope. Repeating this request is safe. |
 | GET /api/projects/{projectId}/jobs/{jobId}/results/{pageId} | — | 200 `{pageId, summary, coverage, checkpoint, evidence}` after the checkpoint commits |
 
@@ -80,6 +81,22 @@ Every new committed result has `checkpoint: {jobId, revisionId, completedAt}`. T
 - **Older saved projects.** Workspace evidence without `auditCheckpoint` has unknown job provenance. A legacy job result can still return its original summary and coverage with a checkpoint derived from its completed task, or `checkpoint: null` if the timestamp is unavailable. It returns `evidence: null` when it predates per-job evidence storage. A re-audit produces new attributable evidence.
 
 A result commit publishes the checkpoint, job progress, graph coverage, and latest evidence together. A superseded attempt cannot replace the checkpoint. Archived evidence is retained with job results, so stored data grows with successful reruns.
+
+## Worker availability
+
+`GET /api/projects/worker` returns HTTP 200 with a `worker` object in every readiness state. Active job polls include the same `worker` object alongside the H3 fields. Submission, replay, cancellation and terminal job response bodies keep their existing shape.
+
+| Worker field | Meaning |
+| --- | --- |
+| `status` | `disabled` without an audit origin, `starting` until the first probe resolves, `ready` after a successful probe, or `unavailable` when the worker is absent, a check failed, or its heartbeat is stale. Ready describes worker availability. A page can still fail its audit. |
+| `reason` | `null` for starting and ready. Otherwise `not_configured`, `invalid_configuration`, `worker_not_started`, `sandbox_unreachable`, `unexpected_sandbox_response`, `queue_error` or `heartbeat_stale`. |
+| `phase` | `idle`, `probing` the sandbox, or `processing` the queue or a page. `null` when no worker is registered. |
+| `startedAt`, `lastHeartbeatAt` | UTC timestamps for this process's worker start and the latest poll-loop milestone. Once recorded, they remain visible while the worker is unavailable. |
+| `lastProbeAt`, `lastSuccessfulProbeAt` | UTC timestamps for the latest sandbox probe outcome and the last successful probe. Both start at `null` on a process restart. |
+
+Active job poll responses also contain `diagnostics: {code, stalled, lastProgressAt, pageId, pollAfterMs}`. A newly queued job can report `code: "worker_not_ready"` while `stalled` remains false. The flag becomes true after 15 seconds without recorded job progress if the worker is still unready. A page attempt that has been running for 120 seconds reports `page_attempt_stalled` and its page ID. Healthy queue waits return `code: null`, `stalled: false`, and `pageId: null`. Progress time comes from persisted job and task timestamps. The poll loop's heartbeat is stale after 15 seconds outside processing or 120 seconds while processing.
+
+The stall flag is advisory and leaves job status and attempts unchanged. Follow `pollAfterMs` for the same job URL. It is 5 seconds when diagnostics report a problem and 1 second otherwise. A configured but unreachable worker still accepts submissions under the H3 rules. Queued jobs remain cancellable and resume when the worker recovers. Check the configured loopback origin and server logs if the diagnostic persists. Submit a new audit only for an intentional retry after the current job becomes terminal.
 
 ## Run the worker
 

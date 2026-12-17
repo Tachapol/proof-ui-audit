@@ -14,6 +14,8 @@ import { desktop, mobile, summarizeProjectMeasurements, type PageMeasurements } 
 import { measureProjectPage } from '../audit-page';
 import { ProjectAuditWorker } from '../jobs';
 import { ProjectStore } from '../store';
+import { pollProjectWorker } from '../worker';
+import { registerWorkerHealth } from '../worker-health';
 
 const measurements: PageMeasurements = {
   issues: [], metricResults: [], errors: [],
@@ -58,6 +60,8 @@ describe('P0 project API and durable jobs', () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await rm(directory, { recursive: true, force: true });
   });
@@ -98,6 +102,147 @@ describe('P0 project API and durable jobs', () => {
     const { projectId } = await importBundle();
     vi.stubEnv('PROOFUI_PROJECT_AUDIT_ORIGIN', '');
     expect((await call('POST', [projectId, 'jobs'], {})).status).toBe(503);
+  });
+
+  it('reports worker startup, probe failures and recovery without replacing queued jobs', async () => {
+    const origin = 'http://127.0.0.1:3123';
+    vi.stubGlobal('proofuiProjectWorkerHealth', undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = new Date('2026-12-17T12:00:00Z');
+    vi.setSystemTime(startedAt);
+
+    vi.stubEnv('PROOFUI_PROJECT_AUDIT_ORIGIN', '');
+    const disabled = await call('GET', ['worker']);
+    expect(disabled.status).toBe(200);
+    expect(disabled.headers.get('cache-control')).toBe('no-store');
+    expect((await disabled.json()).worker).toMatchObject({
+      status: 'disabled', reason: 'not_configured', lastHeartbeatAt: null, lastSuccessfulProbeAt: null,
+    });
+
+    vi.stubEnv('PROOFUI_PROJECT_AUDIT_ORIGIN', origin);
+    expect((await (await call('GET', ['worker'])).json()).worker).toMatchObject({
+      status: 'unavailable', reason: 'worker_not_started',
+    });
+    expect(registerWorkerHealth()).toBe(true);
+    expect(registerWorkerHealth()).toBe(false);
+    expect((await (await call('GET', ['worker'])).json()).worker).toMatchObject({
+      status: 'starting', reason: null, startedAt: startedAt.toISOString(), lastProbeAt: null,
+    });
+
+    const { projectId, revision, graph } = await importBundle();
+    const body = { revisionId: revision.revisionId, idempotencyKey: 'worker-recovery', pageIds: [graph.pages[0].pageId] };
+    const submission = await call('POST', [projectId, 'jobs'], body);
+    expect(submission.status).toBe(202);
+    const queued = await submission.json();
+    const location = [projectId, 'jobs', queued.job.jobId];
+    const audit = vi.fn(async () => measurements);
+    const worker = new ProjectAuditWorker(new ProjectStore(directory), audit);
+    const runOnce = vi.fn(() => worker.runOnce());
+    const probe = vi.fn().mockRejectedValueOnce(new Error('Internal connection detail'))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 400 }));
+    vi.stubGlobal('fetch', probe);
+
+    await expect(pollProjectWorker(origin, runOnce)).resolves.toBe(false);
+    const paused = await (await call('GET', location)).json();
+    expect(paused.worker).toMatchObject({ status: 'unavailable', reason: 'sandbox_unreachable', lastSuccessfulProbeAt: null });
+    expect(paused.diagnostics).toMatchObject({ code: 'worker_not_ready', stalled: false, pollAfterMs: 5000 });
+    expect(JSON.stringify(paused.worker)).not.toContain('Internal connection detail');
+
+    vi.setSystemTime(startedAt.getTime() + 20_000);
+    await expect(pollProjectWorker(origin, runOnce)).resolves.toBe(false);
+    const stalled = await (await call('GET', location)).json();
+    expect(stalled.job).toEqual(queued.job);
+    expect(stalled.pages[0]).toMatchObject({ status: 'pending', attemptCount: 0 });
+    expect(stalled.worker).toMatchObject({
+      status: 'unavailable', reason: 'unexpected_sandbox_response',
+      lastHeartbeatAt: new Date().toISOString(), lastProbeAt: new Date().toISOString(),
+    });
+    expect(stalled.diagnostics).toMatchObject({
+      code: 'worker_not_ready', stalled: true, lastProgressAt: queued.job.createdAt,
+    });
+    expect(runOnce).not.toHaveBeenCalled();
+    const replay = await call('POST', [projectId, 'jobs'], body);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(queued);
+
+    await expect(pollProjectWorker(origin, runOnce)).resolves.toBe(true);
+    expect(audit).toHaveBeenCalledTimes(1);
+    const done = await (await call('GET', location)).json();
+    expect(done.job).toMatchObject({ jobId: queued.job.jobId, status: 'completed' });
+    expect(done.pages[0].checkpoint.jobId).toBe(queued.job.jobId);
+    expect(done).not.toHaveProperty('diagnostics');
+    expect((await (await call('GET', ['worker'])).json()).worker).toMatchObject({
+      status: 'ready', reason: null, phase: 'idle', lastSuccessfulProbeAt: new Date().toISOString(),
+    });
+  });
+
+  it('keeps cancellation and conflict behavior while the worker heartbeat is stale', async () => {
+    vi.stubGlobal('proofuiProjectWorkerHealth', undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    registerWorkerHealth();
+    const { projectId, revision } = await importBundle();
+    const body = { revisionId: revision.revisionId, idempotencyKey: 'before-heartbeat-loss' };
+    const queued = await (await call('POST', [projectId, 'jobs'], body)).json();
+
+    vi.setSystemTime(Date.now() + 16_000);
+    const location = [projectId, 'jobs', queued.job.jobId];
+    const stale = await (await call('GET', location)).json();
+    expect(stale.worker).toMatchObject({ status: 'unavailable', reason: 'heartbeat_stale' });
+    expect(stale.diagnostics).toMatchObject({ code: 'worker_not_ready', stalled: true });
+    const conflict = await call('POST', [projectId, 'jobs'], { ...body, idempotencyKey: 'competing-while-stale' });
+    expect(conflict.status).toBe(409);
+    expect(conflict.headers.get('location')).toBe(queued.jobUrl);
+    expect((await conflict.json()).error.activeJobId).toBe(queued.job.jobId);
+
+    const cancellation = await call('POST', [...location, 'cancel']);
+    expect(cancellation.status).toBe(200);
+    const cancelled = await cancellation.json();
+    expect(cancelled.job.status).toBe('cancelled');
+    expect(await (await call('GET', location)).json()).toEqual(cancelled);
+  });
+
+  it('distinguishes busy processing from an overdue page attempt without changing job state', async () => {
+    vi.stubGlobal('proofuiProjectWorkerHealth', undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    registerWorkerHealth();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 400 })));
+
+    const { projectId, revision, graph } = await importBundle();
+    const pageId = graph.pages[0].pageId;
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'slow-page-attempt', pageIds: [pageId],
+    })).json();
+    let release!: (result: PageMeasurements) => void;
+    let signal!: () => void;
+    const started = new Promise<void>((resolve) => { signal = resolve; });
+    const audit = new Promise<PageMeasurements>((resolve) => { release = resolve; });
+    const worker = new ProjectAuditWorker(new ProjectStore(directory), () => { signal(); return audit; });
+    const poll = pollProjectWorker('http://127.0.0.1:3123', () => worker.runOnce());
+    await started;
+
+    const location = [projectId, 'jobs', job.jobId];
+    try {
+      vi.setSystemTime(Date.now() + 30_000);
+      const busy = await (await call('GET', location)).json();
+      expect(busy.worker).toMatchObject({ status: 'ready', phase: 'processing' });
+      expect(busy.diagnostics).toMatchObject({ stalled: false, code: null, pollAfterMs: 1000 });
+
+      vi.setSystemTime(Date.now() + 90_000);
+      const overdue = await (await call('GET', location)).json();
+      expect(overdue.worker).toMatchObject({ status: 'unavailable', reason: 'heartbeat_stale', phase: 'processing' });
+      expect(overdue.diagnostics).toMatchObject({
+        code: 'page_attempt_stalled', stalled: true, pageId, lastProgressAt: busy.job.tasks[0].startedAt,
+      });
+      expect(overdue.job).toEqual(busy.job);
+      expect(overdue.pages[0]).not.toHaveProperty('checkpoint');
+    } finally {
+      release(measurements);
+      await poll;
+    }
+    const done = await (await call('GET', location)).json();
+    expect(done.job.status).toBe('completed');
+    expect(done.pages[0].checkpoint.jobId).toBe(job.jobId);
   });
 
   it('deduplicates concurrent submissions and checkpoints partial coverage after a page fails twice', async () => {
