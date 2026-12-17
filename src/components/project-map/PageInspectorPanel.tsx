@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CrossPageFinding,
   DesignIntentProfile,
   EvidenceRecord,
+  ProjectGraph,
   ProjectPageNode,
   ProjectStateNode,
   SharedComponentCluster,
@@ -12,11 +13,17 @@ import type {
   UserJourneyManifest,
 } from '@/lib/project';
 import type { Measurement } from '@/lib/project/backend/measurements';
-import { projectRequest, type JobResponse, type PageResult } from '@/lib/project-map/api';
+import { CHECKLIST_METRICS, type ChecklistItemResult } from '@/lib/checklist/types';
+import { getPageResult, type JobResponse, type PageResult } from '@/lib/project-map/api';
+import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
 import {
-  type FindingScopeFilter,
-  type InspectorTabId,
-  type JourneyOverlayMode,
+  resolveEvidenceProvenance,
+  type EvidenceProvenanceMode,
+} from '@/lib/project-map/session-state';
+import type {
+  FindingScopeFilter,
+  InspectorTabId,
+  JourneyOverlayMode,
 } from '@/lib/project-map/view-types';
 import {
   AlertTriangle,
@@ -24,6 +31,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
 } from 'lucide-react';
 import {
   CoverageBar,
@@ -36,6 +44,7 @@ import {
 import styles from './project-map.module.css';
 
 interface PageInspectorPanelProps {
+  projectId: string;
   selectedPage: ProjectPageNode;
   onSelectPage: (pageId: string) => void;
   selectedFindingId: string | null;
@@ -53,13 +62,37 @@ interface PageInspectorPanelProps {
   journeyEvaluations: UserJourneyEvaluation[];
   journeyMode: JourneyOverlayMode;
   onJourneyModeChange: (mode: JourneyOverlayMode) => void;
+  graph: ProjectGraph;
   pages: ProjectPageNode[];
+  selectedJob?: JobResponse;
   auditPage?: JobResponse['pages'][number];
+  onSelectJob: (jobId: string) => void;
   widthPx: number;
 }
 
+const MAX_CHECKPOINT_CACHE = 250;
+const pageCheckpointCache = new Map<string, PageResult>();
+
+function cachePageCheckpoint(cacheKey: string, result: PageResult) {
+  if (pageCheckpointCache.has(cacheKey)) pageCheckpointCache.delete(cacheKey);
+  pageCheckpointCache.set(cacheKey, result);
+  if (pageCheckpointCache.size > MAX_CHECKPOINT_CACHE) {
+    const oldestKey = pageCheckpointCache.keys().next().value;
+    if (oldestKey) pageCheckpointCache.delete(oldestKey);
+  }
+}
+
+function formatUtcTimestamp(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  return `${iso.slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+const METRIC_CATALOG_BY_ID = new Map(
+  CHECKLIST_METRICS.map((definition) => [definition.id, definition])
+);
+
 const TABS: { id: InspectorTabId; label: string }[] = [
-  { id: 'issues', label: 'Issues' },
+  { id: 'issues', label: 'Checks' },
   { id: 'intent', label: 'Intent' },
   { id: 'journey', label: 'Journey' },
 ];
@@ -72,7 +105,35 @@ const SCOPE_CHIPS: { value: FindingScopeFilter; label: string }[] = [
   { value: 'journey', label: 'Journey' },
 ];
 
+const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+const FINDING_STATUS_RANK = { failed: 0, needs_review: 1, not_evaluated: 2, passed: 3 } as const;
+const METRIC_STATUS_RANK: Record<ChecklistItemResult['status'] | 'notEvaluated', number> = {
+  fail: 0,
+  needsReview: 1,
+  notEvaluated: 2,
+  pass: 3,
+  notApplicable: 4,
+};
+
+function splitFindingTitle(rawTitle: string): {
+  technicalId: string | null;
+  readableTitle: string;
+} {
+  const sepIndex = rawTitle.indexOf(' · ');
+  if (sepIndex > 0) {
+    return {
+      technicalId: rawTitle.slice(0, sepIndex).trim(),
+      readableTitle: rawTitle.slice(sepIndex + 3).trim(),
+    };
+  }
+  return {
+    technicalId: null,
+    readableTitle: rawTitle,
+  };
+}
+
 export function PageInspectorPanel({
+  projectId,
   selectedPage,
   onSelectPage,
   selectedFindingId,
@@ -90,23 +151,130 @@ export function PageInspectorPanel({
   journeyEvaluations,
   journeyMode,
   onJourneyModeChange,
+  graph,
   pages,
+  selectedJob,
   auditPage,
+  onSelectJob,
   widthPx,
 }: PageInspectorPanelProps) {
   const tabRefs = useRef<Partial<Record<InspectorTabId, HTMLButtonElement | null>>>({});
 
-  const pageFindings = findings.filter((f) => {
-    if (!f.affectedPageIds.includes(selectedPage.pageId)) return false;
-    if (scopeFilter !== 'all' && f.findingScope !== scopeFilter) return false;
-    return true;
-  });
+  const pageFindings = useMemo(() => {
+    return findings
+      .filter((f) => {
+        if (!f.affectedPageIds.includes(selectedPage.pageId)) return false;
+        if (scopeFilter !== 'all' && f.findingScope !== scopeFilter) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const pDiff = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+        if (pDiff !== 0) return pDiff;
+        const sDiff = FINDING_STATUS_RANK[a.status] - FINDING_STATUS_RANK[b.status];
+        if (sDiff !== 0) return sDiff;
+        return a.findingId.localeCompare(b.findingId);
+      });
+  }, [findings, selectedPage.pageId, scopeFilter]);
 
-  const evidenceMap = new Map(evidence.map((e) => [e.evidenceId, e]));
+  const evidenceMap = useMemo(
+    () => new Map(evidence.map((e) => [e.evidenceId, e])),
+    [evidence]
+  );
   const pageShort = selectedPage.title;
   const titleFor = (id: string) => pages.find((page) => page.pageId === id)?.title ?? id;
-  const pageEvidence = evidence.filter((item) => item.pageId === selectedPage.pageId);
+  const pageEvidence = useMemo(
+    () => evidence.filter((item) => item.pageId === selectedPage.pageId),
+    [evidence, selectedPage.pageId]
+  );
 
+  const [checkpointState, setCheckpointState] = useState<{
+    cacheKey: string;
+    result?: PageResult;
+    error?: string;
+    loading: boolean;
+  }>({ cacheKey: '', loading: false });
+  const [checkpointRetry, setCheckpointRetry] = useState(0);
+  const checkpointSeqRef = useRef(0);
+
+  const resultsUrl = auditPage?.resultsUrl;
+  const revisionId = auditPage?.checkpoint?.revisionId ?? selectedJob?.job.lockedRevisionId ?? '';
+  const jobId = auditPage?.checkpoint?.jobId ?? selectedJob?.job.jobId ?? '';
+  const completedAtKey = auditPage?.checkpoint?.completedAt ?? '';
+  const checkpointCacheKey = resultsUrl
+    ? `${projectId}:${revisionId}:${jobId}:${selectedPage.pageId}:${completedAtKey}`
+    : '';
+
+  useEffect(() => {
+    if (!resultsUrl || !checkpointCacheKey) {
+      setCheckpointState({ cacheKey: '', loading: false });
+      return;
+    }
+
+    const cached = pageCheckpointCache.get(checkpointCacheKey);
+    if (cached && checkpointRetry === 0) {
+      setCheckpointState({ cacheKey: checkpointCacheKey, result: cached, loading: false });
+      return;
+    }
+
+    const controller = new AbortController();
+    const seq = ++checkpointSeqRef.current;
+    setCheckpointState({ cacheKey: checkpointCacheKey, loading: true });
+
+    getPageResult(resultsUrl, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
+          cachePageCheckpoint(checkpointCacheKey, result);
+          setCheckpointState({ cacheKey: checkpointCacheKey, result, loading: false });
+        }
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
+          setCheckpointState({
+            cacheKey: checkpointCacheKey,
+            error: error.message,
+            loading: false,
+          });
+        }
+      });
+
+    return () => controller.abort();
+  }, [resultsUrl, checkpointCacheKey, checkpointRetry]);
+
+  const activeCheckpointResult =
+    checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
+      ? checkpointState.result
+      : checkpointCacheKey
+        ? pageCheckpointCache.get(checkpointCacheKey)
+        : undefined;
+  const activeCheckpointError =
+    checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
+      ? checkpointState.error
+      : undefined;
+  const activeCheckpointLoading =
+    Boolean(checkpointCacheKey) &&
+    !activeCheckpointResult &&
+    !activeCheckpointError &&
+    checkpointState.loading;
+
+  const provenance = useMemo(
+    () =>
+      resolveEvidenceProvenance({
+        page: selectedPage,
+        selectedJob,
+        auditPage,
+        pageEvidence,
+        resultCheckpoint: activeCheckpointResult?.checkpoint,
+      }),
+    [selectedPage, selectedJob, auditPage, pageEvidence, activeCheckpointResult?.checkpoint]
+  );
+
+  const effectiveCoverage =
+    provenance.mode === 'current_result' || provenance.mode === 'archived_result'
+      ? (auditPage?.coverage ?? activeCheckpointResult?.coverage ?? selectedPage.coverage)
+      : selectedPage.coverage;
+
+  const graphIndex = useMemo(() => buildProjectGraphIndex(graph), [graph]);
+  const linkSummary = graphIndex.outgoingByPage.get(selectedPage.pageId);
 
   const activeFindingIndex = selectedFindingId
     ? pageFindings.findIndex((f) => f.findingId === selectedFindingId)
@@ -114,7 +282,8 @@ export function PageInspectorPanel({
   const activeFinding =
     activeFindingIndex >= 0 ? pageFindings[activeFindingIndex] : undefined;
 
-  const selectedEnv = journeyMode === 'off' ? journeyEvaluations[0]?.executionEnvironment : journeyMode;
+  const selectedEnv =
+    journeyMode === 'off' ? journeyEvaluations[0]?.executionEnvironment : journeyMode;
   const activeJourneyEval = journeyEvaluations.find(
     (e) => e.executionEnvironment === selectedEnv
   );
@@ -138,9 +307,10 @@ export function PageInspectorPanel({
     const firstEvidence = finding.evidenceIds
       .map((id) => evidenceMap.get(id))
       .find(Boolean);
+    const { technicalId, readableTitle } = splitFindingTitle(finding.title);
+
     return (
       <div className="flex flex-col">
-        {/* Detail Navigation Breadcrumb */}
         <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[#EFEBF7] bg-[#FAF9FC] px-3.5 py-2">
           <button
             type="button"
@@ -148,7 +318,7 @@ export function PageInspectorPanel({
             className="inline-flex items-center gap-1 text-xs font-medium text-[#5E5A78] hover:text-[#1F1B2E]"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            All issues ({pageFindings.length})
+            All project findings ({pageFindings.length})
           </button>
           <div className="flex items-center gap-1">
             <span className="mr-1 font-mono text-[11px] text-[#7C7694]">
@@ -157,7 +327,7 @@ export function PageInspectorPanel({
             <button
               type="button"
               disabled={idx <= 0}
-              aria-label="Previous issue"
+              aria-label="Previous finding"
               onClick={() => onSelectFindingId(pageFindings[idx - 1]?.findingId ?? null)}
               className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E5DFEF] bg-white text-[#5E5A78] hover:text-[#1F1B2E] disabled:opacity-40"
             >
@@ -166,7 +336,7 @@ export function PageInspectorPanel({
             <button
               type="button"
               disabled={idx >= pageFindings.length - 1}
-              aria-label="Next issue"
+              aria-label="Next finding"
               onClick={() => onSelectFindingId(pageFindings[idx + 1]?.findingId ?? null)}
               className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E5DFEF] bg-white text-[#5E5A78] hover:text-[#1F1B2E] disabled:opacity-40"
             >
@@ -187,14 +357,20 @@ export function PageInspectorPanel({
             </div>
 
             <h3 className="text-[13.5px] font-semibold leading-snug text-[#1F1B2E]">
-              {finding.title}
+              {readableTitle}
             </h3>
-            <p className="text-xs leading-relaxed text-[#5E5A78]">
-              {finding.description}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[#7C7694]">
+              {technicalId && (
+                <>
+                  <span>{technicalId}</span>
+                  <span>·</span>
+                </>
+              )}
+              <span>{finding.findingId}</span>
+            </div>
+            <p className="text-xs leading-relaxed text-[#5E5A78]">{finding.description}</p>
           </div>
 
-          {/* Evidence Block */}
           {firstEvidence && (
             <div className="space-y-2.5 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] p-3 text-xs">
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[#5E5A78]">
@@ -280,36 +456,38 @@ export function PageInspectorPanel({
               </div>
             </div>
           )}
-
         </div>
       </div>
     );
   };
 
+  const actionableCount = effectiveCoverage.failed + effectiveCoverage.needsReview;
+
   return (
     <aside
       aria-label="Selected page detail and issue inspector"
       style={{ '--inspector-w': `${widthPx}px` } as React.CSSProperties}
-      className="w-full lg:w-[var(--inspector-w)] shrink-0 bg-white flex flex-col min-h-0 min-w-0 overflow-hidden [overflow-wrap:anywhere]"
+      className="w-full lg:w-[var(--inspector-w)] shrink-0 bg-white flex flex-col min-h-0 overflow-hidden"
     >
       {/* Compact Page Summary Header */}
       <div className="shrink-0 border-b border-[#EFEBF7] px-4 py-3 space-y-2.5">
         <div className="flex items-start gap-2.5">
-          {selectedPage.thumbnailRef && <img src={selectedPage.thumbnailRef} alt="" className="h-9 w-14 shrink-0 rounded border border-[#E5DFEF] object-cover object-top" />}
+          {selectedPage.thumbnailRef && (
+            <img
+              src={selectedPage.thumbnailRef}
+              alt={`${pageShort} preview`}
+              className="h-9 w-14 shrink-0 rounded border border-[#E5DFEF] object-cover object-top"
+            />
+          )}
           <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="truncate text-sm font-semibold text-[#1F1B2E]">
-                {pageShort}
-              </h2>
-            </div>
+            <h2 className="truncate text-sm font-semibold text-[#1F1B2E]">{pageShort}</h2>
             <div className="truncate font-mono text-[11px] text-[#7C7694]">
-              {selectedPage.canonicalFilename} · {selectedPage.contentHash.slice(0, 10)}…
+              {selectedPage.routePath} · {selectedPage.contentHash.slice(0, 10)}…
             </div>
           </div>
         </div>
 
-        <CoverageBar coverage={selectedPage.coverage} />
-
+        <CoverageBar coverage={effectiveCoverage} />
       </div>
 
       {/* Restrained WAI-ARIA Tablist */}
@@ -334,7 +512,7 @@ export function PageInspectorPanel({
               <span>{tab.label}</span>
               {tab.id === 'issues' && (
                 <span className="font-mono text-[10.5px] text-[#7C7694]">
-                  {pageFindings.length}
+                  {actionableCount > 0 ? actionableCount : pageFindings.length}
                 </span>
               )}
             </button>
@@ -344,7 +522,6 @@ export function PageInspectorPanel({
 
       {/* Scrollable Inspector Body */}
       <div className={`${styles.scrollRegion} flex-1 min-h-0 overflow-y-auto`}>
-        {/* Tab 1: Master-Detail Issues */}
         <div
           role="tabpanel"
           id="panel-issues"
@@ -354,90 +531,274 @@ export function PageInspectorPanel({
           {activeFinding ? (
             renderFindingDetail(activeFinding, activeFindingIndex)
           ) : (
-            <div>
-              {/* Quiet Scope Filter Row */}
-              <div className="flex items-center gap-1 border-b border-[#F1EDF8] px-3 py-2 overflow-x-auto">
-                {SCOPE_CHIPS.map((chip) => {
-                  const active = scopeFilter === chip.value;
-                  return (
-                    <button
-                      key={chip.value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => onScopeFilterChange(chip.value)}
-                      className={`h-6 shrink-0 rounded px-2 text-[11px] font-medium transition-colors ${
-                        active
-                          ? 'bg-[#EFEBF8] text-[#4E3494] font-semibold'
-                          : 'text-[#5E5A78] hover:bg-[#FAF9FC] hover:text-[#1F1B2E]'
-                      }`}
-                    >
-                      {chip.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {pageFindings.length === 0 ? (
-                <div className="p-6 text-center text-xs text-[#5E5A78]">
-                  {scopeFilter === 'all' ? 'No project findings are recorded for this page.' : 'No project findings match this filter.'}
-                </div>
-              ) : (
-                <ul className="divide-y divide-[#F1EDF8]">
-                  {pageFindings.map((finding) => {
-                    const disp = finding.designerReview?.disposition;
-
-                    return (
-                      <li key={finding.findingId}>
+            <div className="divide-y divide-[#EFEBF7]">
+              {/* Explicit Evidence Provenance Banner */}
+              <div className="px-4 py-2.5 text-[11px] bg-[#FAF9FC]">
+                {provenance.mode === 'current_result' ? (
+                  <div
+                    role="note"
+                    aria-label="Current job result provenance"
+                    className="space-y-0.5 text-[#0E6B47]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Current result ·{' '}
+                        <code className="font-mono text-[10.5px]">
+                          {provenance.sourceJobId?.slice(0, 14) ?? 'checkpoint'}
+                        </code>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#5E5A78]">
+                        {provenance.revisionId ?? 'current revision'}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#5E5A78]">
+                      {provenance.completedAt
+                        ? `Completed ${formatUtcTimestamp(provenance.completedAt)}`
+                        : 'Verified checkpoint'}
+                      {provenance.isLegacyUnknownProvenance
+                        ? ' · Legacy result without stored checkpoint timestamp'
+                        : ''}
+                    </div>
+                  </div>
+                ) : provenance.mode === 'archived_result' ? (
+                  <div
+                    role="note"
+                    aria-label="Archived job result notice"
+                    className="rounded-lg border border-[#D4CAE8] bg-[#F6F4FB] px-2.5 py-2 text-[#4E3494] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span>
+                        Archived result ·{' '}
+                        <code className="font-mono text-[10.5px]">
+                          {provenance.sourceJobId?.slice(0, 14)}
+                        </code>
+                      </span>
+                      {provenance.newerJobId && (
                         <button
                           type="button"
-                          onClick={() => onSelectFindingId(finding.findingId)}
-                          className="group flex w-full items-start gap-2.5 px-4 py-2.5 text-left hover:bg-[#FAF9FC]"
+                          onClick={() => onSelectJob(provenance.newerJobId!)}
+                          className="shrink-0 font-semibold underline"
                         >
-                          <span className="mt-1.5">
-                            <StatusDot status={finding.status} />
-                          </span>
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-center gap-1.5">
-                              <PriorityTag priority={finding.priority} />
-                              <span className="truncate text-[12px] font-medium text-[#1F1B2E] group-hover:text-[#4E3494]">
-                                {finding.title}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#7C7694]">
-                              <span>
-                                {finding.affectedPageIds.length > 1
-                                  ? `Shared · ${finding.affectedPageIds.length} pages`
-                                  : finding.findingScope === 'cross_page_consistency'
-                                    ? 'Cross-page drift'
-                                    : finding.findingScope === 'journey'
-                                      ? 'Journey'
-                                      : 'Page-local'}
-                              </span>
-                              <span>·</span>
-                              <ProvenanceLabel provenance={finding.provenance} />
-                              {disp && (
-                                <>
-                                  <span>·</span>
-                                  <span className="font-medium text-[#7052B8]">
-                                    {disp.replaceAll('_', ' ')}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                          <ChevronRight
-                            className="mt-1 h-3.5 w-3.5 shrink-0 text-[#9B95B0] group-hover:text-[#7052B8]"
-                            aria-hidden="true"
-                          />
+                          Switch to latest run
                         </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] text-[#5E5A78]">
+                      Revision <code className="font-mono">{provenance.revisionId}</code>
+                      {provenance.completedAt
+                        ? ` · Completed ${formatUtcTimestamp(provenance.completedAt)}`
+                        : ''}
+                      {provenance.newerJobId
+                        ? ` · Superseded by ${provenance.newerJobId.slice(0, 14)}${
+                            provenance.newerCompletedAt
+                              ? ` (${formatUtcTimestamp(provenance.newerCompletedAt)})`
+                              : ''
+                          }`
+                        : ''}
+                    </p>
+                  </div>
+                ) : provenance.mode === 'retained_previous_evidence' ? (
+                  <div
+                    role="note"
+                    aria-label="Retained previous run evidence notice"
+                    className="rounded-lg border border-[#EED28C] bg-[#FFFBEB] px-2.5 py-2 text-[#784700] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span className="flex items-center gap-1.5">
+                        <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          Retained previous result
+                          {selectedJob
+                            ? ` · selected job (${selectedJob.job.jobId.slice(0, 10)}) ${
+                                auditPage ? auditPage.status : 'not in scope'
+                              }`
+                            : ''}
+                        </span>
+                      </span>
+                      {provenance.sourceJobId &&
+                        provenance.sourceJobId !== selectedJob?.job.jobId && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectJob(provenance.sourceJobId!)}
+                            className="shrink-0 font-semibold underline"
+                          >
+                            Open source job
+                          </button>
+                        )}
+                    </div>
+                    {provenance.isLegacyUnknownProvenance ? (
+                      <p className="text-[10.5px]">
+                        Unknown job provenance (legacy snapshot
+                        {provenance.completedAt
+                          ? ` recorded ${formatUtcTimestamp(provenance.completedAt)}`
+                          : ''}
+                        ). Re-audit to record job and viewport provenance.
+                      </p>
+                    ) : (
+                      <p className="text-[10.5px]">
+                        Showing evidence from{' '}
+                        <code className="font-mono">{provenance.sourceJobId?.slice(0, 14)}</code> ·
+                        revision <code className="font-mono">{provenance.revisionId}</code>
+                        {provenance.completedAt
+                          ? ` · completed ${formatUtcTimestamp(provenance.completedAt)}`
+                          : ''}
+                        .
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[#5E5A78]">
+                    {selectedJob && auditPage
+                      ? `Selected job (${selectedJob.job.jobId.slice(0, 14)}) · Page ${auditPage.status} · No checkpoint committed`
+                      : 'Not yet audited · 36 checks not evaluated'}
+                  </div>
+                )}
+              </div>
+
+              {/* Section A: Granular Page Audit Checks (36 Metrics) */}
+              <PageAuditEvidence
+                key={`${selectedPage.pageId}:${jobId}:${checkpointCacheKey}`}
+                workspaceEvidence={pageEvidence}
+                activeJobId={jobId || undefined}
+                provenanceMode={provenance.mode}
+                checkpoint={activeCheckpointResult}
+                checkpointLoading={activeCheckpointLoading}
+                checkpointError={activeCheckpointError}
+                onRetryCheckpoint={() => setCheckpointRetry((count) => count + 1)}
+              />
+
+              {/* Section B: Consolidated Cross-Page Project Findings */}
+              <section aria-label="Consolidated project findings" className="bg-white">
+                <div className="flex items-center justify-between gap-2 px-4 py-2 bg-[#FAF9FC] border-b border-[#F1EDF8]">
+                  <h3 className="text-[11.5px] font-semibold text-[#1F1B2E]">
+                    Project findings ({pageFindings.length})
+                  </h3>
+                  <span className="text-[10.5px] text-[#7C7694]">Cross-page / Intent / Journey</span>
+                </div>
+
+                {findings.length > 0 && (
+                  <div className="flex items-center gap-1 border-b border-[#F1EDF8] px-3 py-1.5 overflow-x-auto">
+                    {SCOPE_CHIPS.map((chip) => {
+                      const active = scopeFilter === chip.value;
+                      return (
+                        <button
+                          key={chip.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onScopeFilterChange(chip.value)}
+                          className={`h-6 shrink-0 rounded px-2 text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[#EFEBF8] text-[#4E3494] font-semibold'
+                              : 'text-[#5E5A78] hover:bg-[#FAF9FC] hover:text-[#1F1B2E]'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {pageFindings.length === 0 ? (
+                  <p className="px-4 py-2.5 text-xs text-[#5E5A78]">
+                    No project findings are recorded for this page.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-[#F1EDF8]">
+                    {pageFindings.map((finding) => {
+                      const { readableTitle } = splitFindingTitle(finding.title);
+                      return (
+                        <li key={finding.findingId}>
+                          <button
+                            type="button"
+                            onClick={() => onSelectFindingId(finding.findingId)}
+                            className="group flex w-full items-start gap-2.5 px-4 py-2.5 text-left hover:bg-[#FAF9FC]"
+                          >
+                            <span className="mt-1.5">
+                              <StatusDot status={finding.status} />
+                            </span>
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex items-start gap-2">
+                                <span className="mt-0.5 shrink-0">
+                                  <PriorityTag priority={finding.priority} />
+                                </span>
+                                <span className="line-clamp-2 text-[12.5px] font-medium leading-snug text-[#1F1B2E] group-hover:text-[#4E3494]">
+                                  {readableTitle}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#7C7694]">
+                                <span>
+                                  {finding.affectedPageIds.length > 1
+                                    ? `Shared · ${finding.affectedPageIds.length} pages`
+                                    : finding.findingScope === 'cross_page_consistency'
+                                      ? 'Cross-page drift'
+                                      : finding.findingScope === 'journey'
+                                        ? 'Journey'
+                                        : 'Page-local'}
+                                </span>
+                                <span>·</span>
+                                <ProvenanceLabel provenance={finding.provenance} />
+                              </div>
+                            </div>
+                            <ChevronRight
+                              className="mt-1 h-3.5 w-3.5 shrink-0 text-[#9B95B0] group-hover:text-[#7052B8]"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+
+              {/* Section C: Outgoing Links & Targets (M2 visibility for duplicates/missing/external/self) */}
+              {linkSummary && linkSummary.totalOutgoingCount > 0 && (
+                <section aria-label="Outgoing links" className="px-4 py-2.5">
+                  <details className="text-xs">
+                    <summary className="cursor-pointer font-medium text-[#1F1B2E]">
+                      Outgoing links ({linkSummary.totalOutgoingCount})
+                      {linkSummary.missingTargets.length > 0 && (
+                        <span className="ml-1.5 text-[11px] text-[#B42318]">
+                          · {linkSummary.missingTargets.length} missing
+                        </span>
+                      )}
+                    </summary>
+                    <ul className="mt-2 space-y-1 text-[11px] text-[#5E5A78]">
+                      {linkSummary.internalTargets.map((edge) => (
+                        <li key={edge.key} className="flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            {edge.primaryLabel} → {titleFor(edge.toNodeId)}
+                          </span>
+                          {edge.count > 1 && (
+                            <span className="shrink-0 font-mono text-[10px] text-[#7C7694]">
+                              ×{edge.count}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                      {linkSummary.missingTargets.map((edge) => (
+                        <li key={edge.edgeId} className="text-[#B42318] break-all">
+                          Missing target: {edge.actionLabel} ({edge.hrefOrAction})
+                        </li>
+                      ))}
+                      {linkSummary.externalTargets.map((edge) => (
+                        <li key={edge.edgeId} className="break-all">
+                          External: {edge.actionLabel} ({edge.hrefOrAction})
+                        </li>
+                      ))}
+                      {linkSummary.selfLinks.map((edge) => (
+                        <li key={edge.edgeId} className="break-all">
+                          Self link: {edge.actionLabel} ({edge.hrefOrAction})
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </section>
               )}
 
               {pageStates.length > 0 && (
-                <div className="border-t border-[#EFEBF7] px-4 py-3 space-y-1.5 bg-[#FCFBFE]">
+                <div className="px-4 py-3 space-y-1.5 bg-[#FCFBFE]">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7694]">
                     Captured UI States ({pageStates.length})
                   </div>
@@ -458,10 +819,6 @@ export function PageInspectorPanel({
               )}
             </div>
           )}
-          {!activeFinding && (scopeFilter === 'all' || scopeFilter === 'page_local') && (
-            <PageAuditEvidence key={selectedPage.pageId + ':' + (auditPage?.resultsUrl ?? '')}
-              evidence={pageEvidence} auditPage={auditPage} />
-          )}
         </div>
 
         {/* Tab 2: Approved Design Intent & Shared Clusters */}
@@ -472,13 +829,13 @@ export function PageInspectorPanel({
           hidden={activeTab !== 'intent'}
         >
           <div className="space-y-4 p-4 text-xs">
-            {!intentProfile && <p className="text-[#5E5A78]">No design intent has been recorded for this project.</p>}
+            {!intentProfile && (
+              <p className="text-[#5E5A78]">No design intent has been recorded for this project.</p>
+            )}
             {intentProfile && (
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-[#1F1B2E]">
-                    Design Intent Contract
-                  </h3>
+                  <h3 className="text-xs font-semibold text-[#1F1B2E]">Design Intent Contract</h3>
                   <span className="text-[11px] font-medium text-[#0E6B47]">
                     {intentProfile.approvalStatus.replaceAll('_', ' ')} · v{intentProfile.intentVersion}
                   </span>
@@ -502,9 +859,7 @@ export function PageInspectorPanel({
                           />
                         )}
                         <div className="min-w-0">
-                          <div className="text-[11.5px] font-medium text-[#1F1B2E]">
-                            {token.name}
-                          </div>
+                          <div className="text-[11.5px] font-medium text-[#1F1B2E]">{token.name}</div>
                           <div className="truncate font-mono text-[10.5px] text-[#7C7694]">
                             {token.value}
                           </div>
@@ -530,55 +885,47 @@ export function PageInspectorPanel({
             )}
 
             <section className="space-y-2 border-t border-[#EFEBF7] pt-3">
-              <h3 className="text-xs font-semibold text-[#1F1B2E]">
-                Shared Component Clusters
-              </h3>
-              {sharedComponents.length === 0 && <p className="text-[#5E5A78]">Shared components have not been evaluated.</p>}
+              <h3 className="text-xs font-semibold text-[#1F1B2E]">Shared Component Clusters</h3>
+              {sharedComponents.length === 0 && (
+                <p className="text-[#5E5A78]">Shared components have not been evaluated.</p>
+              )}
               {sharedComponents.map((cluster) => (
-                <div
-                  key={cluster.clusterId}
-                  className="rounded-lg border border-[#E5DFEF] bg-white"
-                >
+                <div key={cluster.clusterId} className="rounded-lg border border-[#E5DFEF] bg-white">
                   <div className="flex items-center justify-between border-b border-[#F1EDF8] px-3 py-2">
-                    <span className="text-[12px] font-semibold text-[#1F1B2E]">
-                      {cluster.label}
-                    </span>
+                    <span className="text-[12px] font-semibold text-[#1F1B2E]">{cluster.label}</span>
                     <span className="font-mono text-[10.5px] text-[#7C7694]">
-                      {new Set(cluster.instances.map((instance) => instance.pageId)).size}/{pages.length} pages
+                      {new Set(cluster.instances.map((instance) => instance.pageId)).size}/
+                      {pages.length} pages
                     </span>
                   </div>
                   <ul className="divide-y divide-[#F6F4FA]">
-                    {cluster.instances.map((inst) => {
-                      const short =
-                        titleFor(inst.pageId);
-                      return (
-                        <li key={`${cluster.clusterId}-${inst.pageId}`} className="px-3 py-1.5">
-                          <div className="flex items-center justify-between text-[11.5px]">
-                            <button
-                              type="button"
-                              onClick={() => onSelectPage(inst.pageId)}
-                              className="font-medium text-[#4E3494] hover:underline"
-                            >
-                              {short}
-                            </button>
-                            <span
-                              className={
-                                inst.matchesCanonical
-                                  ? 'text-[#0E6B47]'
-                                  : 'font-medium text-[#B54708]'
-                              }
-                            >
-                              {inst.matchesCanonical ? 'Canonical' : 'Drifted'}
-                            </span>
+                    {cluster.instances.map((inst) => (
+                      <li key={`${cluster.clusterId}-${inst.pageId}`} className="px-3 py-1.5">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <button
+                            type="button"
+                            onClick={() => onSelectPage(inst.pageId)}
+                            className="font-medium text-[#4E3494] hover:underline"
+                          >
+                            {titleFor(inst.pageId)}
+                          </button>
+                          <span
+                            className={
+                              inst.matchesCanonical
+                                ? 'text-[#0E6B47]'
+                                : 'font-medium text-[#B54708]'
+                            }
+                          >
+                            {inst.matchesCanonical ? 'Canonical' : 'Drifted'}
+                          </span>
+                        </div>
+                        {inst.driftNotes.map((note) => (
+                          <div key={note} className="mt-0.5 text-[10.5px] text-[#7C7694]">
+                            {note}
                           </div>
-                          {inst.driftNotes.map((note) => (
-                            <div key={note} className="mt-0.5 text-[10.5px] text-[#7C7694]">
-                              {note}
-                            </div>
-                          ))}
-                        </li>
-                      );
-                    })}
+                        ))}
+                      </li>
+                    ))}
                   </ul>
                 </div>
               ))}
@@ -597,12 +944,8 @@ export function PageInspectorPanel({
             {journeyManifest && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-[#1F1B2E]">
-                    {journeyManifest.name}
-                  </h3>
-                  <span className="text-[10.5px] font-medium text-[#0E6B47]">
-                    Non-payment stub
-                  </span>
+                  <h3 className="text-xs font-semibold text-[#1F1B2E]">{journeyManifest.name}</h3>
+                  <span className="text-[10.5px] font-medium text-[#0E6B47]">Non-payment stub</span>
                 </div>
                 <p className="text-[11.5px] leading-relaxed text-[#5E5A78]">
                   {journeyManifest.goal}
@@ -613,16 +956,22 @@ export function PageInspectorPanel({
             {journeyEvaluations.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {journeyEvaluations.map(({ executionEnvironment }) => (
-                  <button key={executionEnvironment} type="button" aria-pressed={selectedEnv === executionEnvironment}
+                  <button
+                    key={executionEnvironment}
+                    type="button"
+                    aria-pressed={selectedEnv === executionEnvironment}
                     onClick={() => onJourneyModeChange(executionEnvironment)}
-                    className="rounded-md border border-[#E5DFEF] px-2 py-1 text-[11px]">
+                    className="rounded-md border border-[#E5DFEF] px-2 py-1 text-[11px]"
+                  >
                     {executionEnvironment.replaceAll('_', ' ')}
                   </button>
                 ))}
               </div>
             )}
 
-            {!activeJourneyEval && <p className="text-[#5E5A78]">Journey checks have not been evaluated for this project.</p>}
+            {!activeJourneyEval && (
+              <p className="text-[#5E5A78]">Journey checks have not been evaluated for this project.</p>
+            )}
             {activeJourneyEval && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-3 py-2">
@@ -642,53 +991,28 @@ export function PageInspectorPanel({
                   </div>
                 ) : (
                   <ol className="divide-y divide-[#F1EDF8] rounded-lg border border-[#E5DFEF] bg-white">
-                    {activeJourneyEval.stepTraces.map((trace) => {
-                      const short =
-                        titleFor(trace.pageId);
-                      return (
-                        <li key={trace.stepNumber} className="px-3 py-2 space-y-0.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-[#1F1B2E]">
-                              Step {trace.stepNumber} · {short}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onSelectPage(trace.pageId)}
-                              className="text-[11px] font-medium text-[#7052B8] hover:underline"
-                            >
-                              Focus page
-                            </button>
-                          </div>
-                          <div className="font-mono text-[10.5px] text-[#7C7694]">
-                            {trace.selector} · {trace.durationMs} ms
-                          </div>
-                          <p className="text-[11px] text-[#5E5A78]">{trace.note}</p>
-                        </li>
-                      );
-                    })}
+                    {activeJourneyEval.stepTraces.map((trace) => (
+                      <li key={trace.stepNumber} className="px-3 py-2 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[#1F1B2E]">
+                            Step {trace.stepNumber} · {titleFor(trace.pageId)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onSelectPage(trace.pageId)}
+                            className="text-[11px] font-medium text-[#7052B8] hover:underline"
+                          >
+                            Focus page
+                          </button>
+                        </div>
+                        <div className="font-mono text-[10.5px] text-[#7C7694]">
+                          {trace.selector} · {trace.durationMs} ms
+                        </div>
+                        <p className="text-[11px] text-[#5E5A78]">{trace.note}</p>
+                      </li>
+                    ))}
                   </ol>
                 )}
-
-                <div className="space-y-1.5 border-t border-[#EFEBF7] pt-2.5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7694]">
-                    Interaction Signals
-                  </div>
-                  <div className="divide-y divide-[#F1EDF8] rounded-lg border border-[#E5DFEF] bg-white">
-                    {activeJourneyEval.interactionMetrics.map((m) => (
-                      <div key={m.metricId} className="px-3 py-2 space-y-0.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] font-medium text-[#1F1B2E]">
-                            {m.metricId}
-                          </span>
-                          <StatusTextBadge status={m.status} />
-                        </div>
-                        <p className="text-[11px] text-[#5E5A78]">
-                          {m.note ?? m.notEvaluatedReason}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
               </div>
             )}
           </div>
@@ -698,63 +1022,286 @@ export function PageInspectorPanel({
   );
 }
 
-function PageAuditEvidence({ evidence, auditPage }: { evidence: EvidenceRecord[]; auditPage?: JobResponse['pages'][number] }) {
-  const [checkpoint, setCheckpoint] = useState<PageResult>();
-  const [checkpointError, setCheckpointError] = useState<string>();
-  const [retry, setRetry] = useState(0);
-  const resultsUrl = auditPage?.resultsUrl;
+type MetricFilter = 'actionable' | 'all' | 'fail' | 'needsReview' | 'pass' | 'notApplicable';
 
-  useEffect(() => {
-    if (!resultsUrl) return;
-    const controller = new AbortController();
-    projectRequest<PageResult>(resultsUrl, { signal: controller.signal })
-      .then((page) => { if (!controller.signal.aborted) setCheckpoint(page); })
-      .catch((error: Error) => { if (!controller.signal.aborted) setCheckpointError(error.message); });
-    return () => controller.abort();
-  }, [resultsUrl, retry]);
+function PageAuditEvidence({
+  workspaceEvidence,
+  activeJobId,
+  provenanceMode,
+  checkpoint,
+  checkpointLoading,
+  checkpointError,
+  onRetryCheckpoint,
+}: {
+  workspaceEvidence: EvidenceRecord[];
+  activeJobId?: string;
+  provenanceMode: EvidenceProvenanceMode;
+  checkpoint?: PageResult;
+  checkpointLoading: boolean;
+  checkpointError?: string;
+  onRetryCheckpoint: () => void;
+}) {
+  const [metricFilter, setMetricFilter] = useState<MetricFilter>('all');
 
-  const metrics = new Map(checkpoint?.summary.items.map((item) => [item.id, item]));
+  const jobScopedEvidence = useMemo(() => {
+    if (provenanceMode === 'current_result' || provenanceMode === 'archived_result') {
+      if (checkpoint?.evidence && checkpoint.evidence.length > 0) {
+        return checkpoint.evidence;
+      }
+      if (checkpoint?.evidence === null) {
+        // Legacy result without per-job evidence array: render from summary items cleanly
+        return [];
+      }
+      if (
+        provenanceMode === 'current_result' &&
+        activeJobId &&
+        workspaceEvidence.some((item) => item.auditCheckpoint?.jobId === activeJobId)
+      ) {
+        return workspaceEvidence.filter(
+          (item) => item.auditCheckpoint?.jobId === activeJobId
+        );
+      }
+      return [];
+    }
+    if (provenanceMode === 'retained_previous_evidence') {
+      return workspaceEvidence;
+    }
+    return [];
+  }, [provenanceMode, checkpoint, activeJobId, workspaceEvidence]);
+
+  const sortedEvidence = useMemo(() => {
+    const metrics = new Map(checkpoint?.summary.items.map((item) => [item.id, item]));
+    const allowSummaryFallback =
+      jobScopedEvidence.length === 0 &&
+      (provenanceMode === 'current_result' || provenanceMode === 'archived_result') &&
+      Boolean(checkpoint?.summary.items.length);
+
+    const rows = !allowSummaryFallback
+      ? jobScopedEvidence.map((item) => ({
+          key: `${activeJobId ?? 'latest'}:${item.evidenceId}`,
+          metricId: item.metricId,
+          status: item.status,
+          applicability: item.applicability,
+          measuredSummary: item.measuredSummary,
+          notEvaluatedReason: item.notEvaluatedReason,
+          selector: item.selector,
+          observed: item.observed,
+          metric: metrics.get(item.metricId),
+          catalogDef: METRIC_CATALOG_BY_ID.get(item.metricId),
+        }))
+      : (checkpoint?.summary.items ?? []).map((metric) => ({
+          key: `${activeJobId ?? 'latest'}:chk_${metric.id}`,
+          metricId: metric.id,
+          status:
+            metric.status === 'fail'
+              ? ('failed' as const)
+              : metric.status === 'needsReview'
+                ? ('needs_review' as const)
+                : metric.status === 'notEvaluated'
+                  ? ('not_evaluated' as const)
+                  : metric.status === 'notApplicable'
+                    ? ('not_applicable' as const)
+                    : ('passed' as const),
+          applicability:
+            metric.status === 'notApplicable'
+              ? ('not_applicable' as const)
+              : ('applicable' as const),
+          measuredSummary: metric.measuredSummary,
+          notEvaluatedReason: undefined,
+          selector: metric.rawSelectors?.[0],
+          observed: undefined,
+          metric,
+          catalogDef: METRIC_CATALOG_BY_ID.get(metric.id),
+        }));
+
+    return rows
+      .sort((a, b) => {
+        const pA = a.metric?.priority ?? a.catalogDef?.priority ?? 'P2';
+        const pB = b.metric?.priority ?? b.catalogDef?.priority ?? 'P2';
+        const pDiff = PRIORITY_RANK[pA] - PRIORITY_RANK[pB];
+        if (pDiff !== 0) return pDiff;
+        const mStatusA = a.metric
+          ? METRIC_STATUS_RANK[a.metric.status]
+          : FINDING_STATUS_RANK[a.status === 'not_applicable' ? 'passed' : a.status];
+        const mStatusB = b.metric
+          ? METRIC_STATUS_RANK[b.metric.status]
+          : FINDING_STATUS_RANK[b.status === 'not_applicable' ? 'passed' : b.status];
+        if (mStatusA !== mStatusB) return mStatusA - mStatusB;
+        return a.metricId.localeCompare(b.metricId);
+      })
+      .filter(({ status, applicability, metric }) => {
+        if (metricFilter === 'all') return true;
+        const isNa = applicability === 'not_applicable' || metric?.status === 'notApplicable';
+        if (metricFilter === 'notApplicable') return isNa;
+        if (isNa) return false;
+        const effStatus =
+          metric?.status ??
+          (status === 'failed'
+            ? 'fail'
+            : status === 'needs_review'
+              ? 'needsReview'
+              : 'pass');
+        if (metricFilter === 'actionable') return effStatus === 'fail' || effStatus === 'needsReview';
+        return effStatus === metricFilter;
+      });
+  }, [jobScopedEvidence, provenanceMode, checkpoint, activeJobId, metricFilter]);
+
+  const totalCount =
+    jobScopedEvidence.length > 0
+      ? jobScopedEvidence.length
+      : provenanceMode === 'current_result' || provenanceMode === 'archived_result'
+        ? (checkpoint?.summary.items.length ?? 0)
+        : 0;
+
   return (
-    <section className="space-y-2 border-t border-[#EFEBF7] px-4 py-3" aria-label="Page audit evidence">
-      <h3 className="text-xs font-semibold text-[#1F1B2E]">Page audit evidence</h3>
-      {auditPage && <p className="text-[11px] text-[#5E5A78]">Latest job page status · {auditPage.status}</p>}
-      {checkpoint && 'executionErrors' in checkpoint.summary && checkpoint.summary.executionErrors.map((error) => (
-        <p key={error} className="break-words text-xs text-[#B42318]">{error}</p>
-      ))}
-      {resultsUrl && !checkpoint && !checkpointError && <p role="status" className="text-xs">Loading page results…</p>}
-      {checkpointError && <div role="alert" className="text-xs text-[#B42318]">
-        {checkpointError}{' '}
-        <button type="button" className="underline" onClick={() => { setCheckpointError(undefined); setRetry((count) => count + 1); }}>
-          Retry page results
-        </button>
-      </div>}
-      {evidence.length === 0 ? <p className="text-xs text-[#5E5A78]">No page audit evidence has been recorded.</p> : (
-        <ul className="divide-y divide-[#EFEBF7]">
-          {evidence.map((item) => {
-            const metric = metrics.get(item.metricId);
-            const measurements = Array.isArray(item.observed.viewportMeasurements)
-              ? item.observed.viewportMeasurements as Measurement[] : [];
-            const status = item.applicability === 'not_applicable' ? 'Not applicable' :
-              item.status === 'not_evaluated' ? 'Not evaluated' : item.status.replaceAll('_', ' ');
-            return <li key={item.evidenceId}>
-              <details className="py-2 text-xs">
-                <summary className="cursor-pointer text-[#1F1B2E]">
-                  {metric?.title ?? item.metricId} <span className="text-[#5E5A78]">· {status}</span>
-                  {!measurements.length && <span> · Legacy result, viewport unverified. Re-audit to verify.</span>}
-                </summary>
-                <p className="mt-1 text-[#5E5A78]">{item.measuredSummary}</p>
-                {measurements.map(({ viewport, executionStatus, outcome, reason, applicability }) => (
-                  <p key={viewport.width} className="mt-1 break-words text-[#5E5A78]">
-                    {viewport.width}×{viewport.height} · {executionStatus} · {applicability === 'not_applicable'
-                      ? 'Not applicable' : outcome === 'needsReview' ? 'Needs review' : outcome ?? 'Not evaluated'}
-                    {reason && executionStatus !== 'completed' && ` · ${reason}`}
-                  </p>
-                ))}
-                {item.notEvaluatedReason && item.notEvaluatedReason !== item.measuredSummary && <p className="mt-1 text-[#5E5A78]">{item.notEvaluatedReason}</p>}
-                {item.selector && <p className="mt-1 font-mono text-[11px] text-[#5E5A78]">{item.selector}</p>}
-                {metric && <p className="mt-1 text-[#5E5A78]">{metric.criterion}</p>}
-              </details>
-            </li>;
+    <section className="space-y-2 py-2.5" aria-label="Page audit evidence">
+      <div className="flex items-center justify-between gap-2 px-4">
+        <h3 className="text-[11.5px] font-semibold text-[#1F1B2E]">
+          Page audit evidence ({totalCount})
+        </h3>
+        <span className="text-[10.5px] text-[#7C7694]">
+          {provenanceMode === 'archived_result'
+            ? 'Archived job metrics'
+            : provenanceMode === 'current_result'
+              ? 'Current job metrics'
+              : provenanceMode === 'retained_previous_evidence'
+                ? 'Retained metrics'
+                : '36 checklist metrics'}
+        </span>
+      </div>
+
+      {checkpoint?.evidence === null && (
+        <p className="px-4 text-[11px] text-[#5E5A78]">
+          Legacy job result predates per-job evidence arrays; displaying recorded metric summaries.
+        </p>
+      )}
+
+      {checkpoint &&
+        'executionErrors' in checkpoint.summary &&
+        checkpoint.summary.executionErrors.map((error) => (
+          <p key={error} className="px-4 break-words text-xs text-[#B42318]">
+            {error}
+          </p>
+        ))}
+
+      {totalCount > 0 && (
+        <div className="flex items-center gap-1 px-3 overflow-x-auto">
+          {(
+            [
+              { value: 'all', label: 'All' },
+              { value: 'actionable', label: 'Actionable' },
+              { value: 'fail', label: 'Failed' },
+              { value: 'needsReview', label: 'Review' },
+              { value: 'pass', label: 'Passed' },
+              { value: 'notApplicable', label: 'N/A' },
+            ] as const
+          ).map((chip) => (
+            <button
+              key={chip.value}
+              type="button"
+              aria-pressed={metricFilter === chip.value}
+              onClick={() => setMetricFilter(chip.value)}
+              className={`h-6 shrink-0 rounded px-2 text-[11px] font-medium ${
+                metricFilter === chip.value
+                  ? 'bg-[#EFEBF8] text-[#4E3494] font-semibold'
+                  : 'text-[#5E5A78] hover:bg-[#FAF9FC]'
+              }`}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {checkpointLoading && (
+        <p role="status" className="px-4 text-xs text-[#5E5A78]">
+          Loading page results…
+        </p>
+      )}
+
+      {checkpointError && (
+        <div role="alert" className="px-4 text-xs text-[#B42318]">
+          {checkpointError}{' '}
+          <button type="button" className="underline" onClick={onRetryCheckpoint}>
+            Retry page results
+          </button>
+        </div>
+      )}
+
+      {checkpointLoading && totalCount === 0 ? null : totalCount === 0 ? (
+        <p className="px-4 text-xs text-[#5E5A78]">No page audit evidence has been recorded.</p>
+      ) : sortedEvidence.length === 0 ? (
+        <p className="px-4 text-xs text-[#5E5A78]">
+          No checks match this filter ({metricFilter}).
+        </p>
+      ) : (
+        <ul className="divide-y divide-[#F1EDF8] px-4">
+          {sortedEvidence.map(({ key, metricId, status: itemStatus, applicability, measuredSummary, notEvaluatedReason, selector, observed, metric, catalogDef }) => {
+            const measurements = Array.isArray(
+              (observed as Record<string, unknown> | undefined)?.viewportMeasurements
+            )
+              ? ((observed as Record<string, unknown>).viewportMeasurements as Measurement[])
+              : metric && 'measurements' in metric && Array.isArray(metric.measurements)
+                ? metric.measurements
+                : [];
+            const status =
+              applicability === 'not_applicable'
+                ? 'Not applicable'
+                : itemStatus === 'not_evaluated'
+                  ? 'Not evaluated'
+                  : itemStatus.replaceAll('_', ' ');
+            const dotStatus =
+              itemStatus === 'not_applicable' ? ('passed' as const) : itemStatus;
+            const resolvedPriority = metric?.priority ?? catalogDef?.priority;
+            const resolvedTitle = metric?.title ?? catalogDef?.title ?? metricId;
+            const resolvedCriterion = metric?.criterion ?? catalogDef?.criterion;
+
+            return (
+              <li key={key}>
+                <details className="py-2 text-xs">
+                  <summary className="flex cursor-pointer items-center justify-between gap-2 text-[#1F1B2E]">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <StatusDot status={dotStatus} />
+                      {resolvedPriority && <PriorityTag priority={resolvedPriority} />}
+                      <span className="truncate font-medium">
+                        {resolvedTitle}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[#5E5A78]">{status}</span>
+                  </summary>
+                  <div className="mt-1.5 space-y-1 pl-4 text-[#5E5A78]">
+                    {measurements.length === 0 && (
+                      <p className="text-[11px] text-[#8C5300]">
+                        Legacy result, viewport unverified. Re-audit to verify.
+                      </p>
+                    )}
+                    <p>{measuredSummary}</p>
+                    {measurements.map(({ viewport, executionStatus, outcome, reason, applicability: vpApp }) => (
+                      <p key={viewport.width} className="break-words text-[11px] text-[#5E5A78]">
+                        {viewport.width}×{viewport.height} · {executionStatus} ·{' '}
+                        {vpApp === 'not_applicable'
+                          ? 'Not applicable'
+                          : outcome === 'needsReview'
+                            ? 'Needs review'
+                            : outcome ?? 'Not evaluated'}
+                        {reason && executionStatus !== 'completed' && ` · ${reason}`}
+                      </p>
+                    ))}
+                    {notEvaluatedReason && notEvaluatedReason !== measuredSummary && (
+                      <p className="text-[#8C5300]">{notEvaluatedReason}</p>
+                    )}
+                    {selector && (
+                      <p className="font-mono text-[11px] break-all text-[#4E3494]">
+                        {selector}
+                      </p>
+                    )}
+                    {resolvedCriterion && (
+                      <p className="text-[11px] text-[#7C7694]">{resolvedCriterion}</p>
+                    )}
+                  </div>
+                </details>
+              </li>
+            );
           })}
         </ul>
       )}

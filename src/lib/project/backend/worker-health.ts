@@ -45,7 +45,7 @@ export function recordQueueError() {
   if (state) state.failure = 'queue_error';
 }
 
-type WorkerHealth = {
+export type WorkerHealth = {
   status: 'disabled' | 'starting' | 'ready' | 'unavailable';
   reason: WorkerFailure | 'not_configured' | 'invalid_configuration' | 'worker_not_started' | 'heartbeat_stale' | null;
   phase: WorkerPhase | null;
@@ -103,3 +103,5 @@ export function jobAvailability(job: ProjectJobRecord, at = Date.now()) {
     },
   };
 }
+
+export type JobAvailabilityDiagnostics = NonNullable<ReturnType<typeof jobAvailability>>['diagnostics'];

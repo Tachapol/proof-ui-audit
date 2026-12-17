@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const externalOrigin = process.env.PROOFUI_E2E_ORIGIN;
+const defaultDataDir = process.env.PROOFUI_PROJECT_DATA_DIR ?? '/tmp/proofui-e2e-default-data';
 
 export default defineConfig({
   testDir: './tests',
@@ -22,9 +23,12 @@ export default defineConfig({
   ],
   webServer: externalOrigin ? undefined : {
     command: 'npm run dev',
-    env: { PROOFUI_PROJECT_AUDIT_ORIGIN: 'http://127.0.0.1:3123' },
+    env: {
+      PROOFUI_PROJECT_AUDIT_ORIGIN: 'http://127.0.0.1:3123',
+      PROOFUI_PROJECT_DATA_DIR: defaultDataDir,
+    },
     url: 'http://localhost:3123',
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: !process.env.CI && process.env.PROOFUI_REUSE_EXISTING_SERVER === '1',
     timeout: 120000,
   },
 });
