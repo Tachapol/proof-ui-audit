@@ -13,10 +13,13 @@ import type {
   UserJourneyManifest,
 } from '@/lib/project';
 import type { Measurement } from '@/lib/project/backend/measurements';
-import type { ChecklistItemResult } from '@/lib/checklist/types';
+import { CHECKLIST_METRICS, type ChecklistItemResult } from '@/lib/checklist/types';
 import { getPageResult, type JobResponse, type PageResult } from '@/lib/project-map/api';
 import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
-import { resolveEvidenceOrigin } from '@/lib/project-map/session-state';
+import {
+  resolveEvidenceProvenance,
+  type EvidenceProvenanceMode,
+} from '@/lib/project-map/session-state';
 import type {
   FindingScopeFilter,
   InspectorTabId,
@@ -41,6 +44,7 @@ import {
 import styles from './project-map.module.css';
 
 interface PageInspectorPanelProps {
+  projectId: string;
   selectedPage: ProjectPageNode;
   onSelectPage: (pageId: string) => void;
   selectedFindingId: string | null;
@@ -62,8 +66,30 @@ interface PageInspectorPanelProps {
   pages: ProjectPageNode[];
   selectedJob?: JobResponse;
   auditPage?: JobResponse['pages'][number];
+  onSelectJob: (jobId: string) => void;
   widthPx: number;
 }
+
+const MAX_CHECKPOINT_CACHE = 250;
+const pageCheckpointCache = new Map<string, PageResult>();
+
+function cachePageCheckpoint(cacheKey: string, result: PageResult) {
+  if (pageCheckpointCache.has(cacheKey)) pageCheckpointCache.delete(cacheKey);
+  pageCheckpointCache.set(cacheKey, result);
+  if (pageCheckpointCache.size > MAX_CHECKPOINT_CACHE) {
+    const oldestKey = pageCheckpointCache.keys().next().value;
+    if (oldestKey) pageCheckpointCache.delete(oldestKey);
+  }
+}
+
+function formatUtcTimestamp(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  return `${iso.slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+const METRIC_CATALOG_BY_ID = new Map(
+  CHECKLIST_METRICS.map((definition) => [definition.id, definition])
+);
 
 const TABS: { id: InspectorTabId; label: string }[] = [
   { id: 'issues', label: 'Checks' },
@@ -81,11 +107,12 @@ const SCOPE_CHIPS: { value: FindingScopeFilter; label: string }[] = [
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
 const FINDING_STATUS_RANK = { failed: 0, needs_review: 1, not_evaluated: 2, passed: 3 } as const;
-const METRIC_STATUS_RANK: Record<ChecklistItemResult['status'], number> = {
+const METRIC_STATUS_RANK: Record<ChecklistItemResult['status'] | 'notEvaluated', number> = {
   fail: 0,
   needsReview: 1,
-  pass: 2,
-  notApplicable: 3,
+  notEvaluated: 2,
+  pass: 3,
+  notApplicable: 4,
 };
 
 function splitFindingTitle(rawTitle: string): {
@@ -106,6 +133,7 @@ function splitFindingTitle(rawTitle: string): {
 }
 
 export function PageInspectorPanel({
+  projectId,
   selectedPage,
   onSelectPage,
   selectedFindingId,
@@ -127,6 +155,7 @@ export function PageInspectorPanel({
   pages,
   selectedJob,
   auditPage,
+  onSelectJob,
   widthPx,
 }: PageInspectorPanelProps) {
   const tabRefs = useRef<Partial<Record<InspectorTabId, HTMLButtonElement | null>>>({});
@@ -158,15 +187,91 @@ export function PageInspectorPanel({
     [evidence, selectedPage.pageId]
   );
 
-  const originInfo = useMemo(
+  const [checkpointState, setCheckpointState] = useState<{
+    cacheKey: string;
+    result?: PageResult;
+    error?: string;
+    loading: boolean;
+  }>({ cacheKey: '', loading: false });
+  const [checkpointRetry, setCheckpointRetry] = useState(0);
+  const checkpointSeqRef = useRef(0);
+
+  const resultsUrl = auditPage?.resultsUrl;
+  const revisionId = auditPage?.checkpoint?.revisionId ?? selectedJob?.job.lockedRevisionId ?? '';
+  const jobId = auditPage?.checkpoint?.jobId ?? selectedJob?.job.jobId ?? '';
+  const completedAtKey = auditPage?.checkpoint?.completedAt ?? '';
+  const checkpointCacheKey = resultsUrl
+    ? `${projectId}:${revisionId}:${jobId}:${selectedPage.pageId}:${completedAtKey}`
+    : '';
+
+  useEffect(() => {
+    if (!resultsUrl || !checkpointCacheKey) {
+      setCheckpointState({ cacheKey: '', loading: false });
+      return;
+    }
+
+    const cached = pageCheckpointCache.get(checkpointCacheKey);
+    if (cached && checkpointRetry === 0) {
+      setCheckpointState({ cacheKey: checkpointCacheKey, result: cached, loading: false });
+      return;
+    }
+
+    const controller = new AbortController();
+    const seq = ++checkpointSeqRef.current;
+    setCheckpointState({ cacheKey: checkpointCacheKey, loading: true });
+
+    getPageResult(resultsUrl, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
+          cachePageCheckpoint(checkpointCacheKey, result);
+          setCheckpointState({ cacheKey: checkpointCacheKey, result, loading: false });
+        }
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
+          setCheckpointState({
+            cacheKey: checkpointCacheKey,
+            error: error.message,
+            loading: false,
+          });
+        }
+      });
+
+    return () => controller.abort();
+  }, [resultsUrl, checkpointCacheKey, checkpointRetry]);
+
+  const activeCheckpointResult =
+    checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
+      ? checkpointState.result
+      : checkpointCacheKey
+        ? pageCheckpointCache.get(checkpointCacheKey)
+        : undefined;
+  const activeCheckpointError =
+    checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
+      ? checkpointState.error
+      : undefined;
+  const activeCheckpointLoading =
+    Boolean(checkpointCacheKey) &&
+    !activeCheckpointResult &&
+    !activeCheckpointError &&
+    checkpointState.loading;
+
+  const provenance = useMemo(
     () =>
-      resolveEvidenceOrigin({
+      resolveEvidenceProvenance({
+        page: selectedPage,
         selectedJob,
         auditPage,
         pageEvidence,
+        resultCheckpoint: activeCheckpointResult?.checkpoint,
       }),
-    [selectedJob, auditPage, pageEvidence]
+    [selectedPage, selectedJob, auditPage, pageEvidence, activeCheckpointResult?.checkpoint]
   );
+
+  const effectiveCoverage =
+    provenance.mode === 'current_result' || provenance.mode === 'archived_result'
+      ? (auditPage?.coverage ?? activeCheckpointResult?.coverage ?? selectedPage.coverage)
+      : selectedPage.coverage;
 
   const graphIndex = useMemo(() => buildProjectGraphIndex(graph), [graph]);
   const linkSummary = graphIndex.outgoingByPage.get(selectedPage.pageId);
@@ -356,7 +461,7 @@ export function PageInspectorPanel({
     );
   };
 
-  const actionableCount = selectedPage.coverage.failed + selectedPage.coverage.needsReview;
+  const actionableCount = effectiveCoverage.failed + effectiveCoverage.needsReview;
 
   return (
     <aside
@@ -382,7 +487,7 @@ export function PageInspectorPanel({
           </div>
         </div>
 
-        <CoverageBar coverage={selectedPage.coverage} />
+        <CoverageBar coverage={effectiveCoverage} />
       </div>
 
       {/* Restrained WAI-ARIA Tablist */}
@@ -427,46 +532,124 @@ export function PageInspectorPanel({
             renderFindingDetail(activeFinding, activeFindingIndex)
           ) : (
             <div className="divide-y divide-[#EFEBF7]">
-              {/* Explicit Evidence Origin Banner */}
+              {/* Explicit Evidence Provenance Banner */}
               <div className="px-4 py-2.5 text-[11px] bg-[#FAF9FC]">
-                {originInfo.origin === 'current_job_checkpoint' && selectedJob ? (
-                  <div className="flex items-center justify-between gap-2 text-[#0E6B47]">
-                    <span className="font-medium">
-                      Source: Current run ({selectedJob.job.jobId.slice(0, 12)})
-                    </span>
-                    <span className="font-mono text-[10.5px] text-[#5E5A78]">
-                      Verified checkpoint
-                    </span>
+                {provenance.mode === 'current_result' ? (
+                  <div
+                    role="note"
+                    aria-label="Current job result provenance"
+                    className="space-y-0.5 text-[#0E6B47]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Current result ·{' '}
+                        <code className="font-mono text-[10.5px]">
+                          {provenance.sourceJobId?.slice(0, 14) ?? 'checkpoint'}
+                        </code>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#5E5A78]">
+                        {provenance.revisionId ?? 'current revision'}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#5E5A78]">
+                      {provenance.completedAt
+                        ? `Completed ${formatUtcTimestamp(provenance.completedAt)}`
+                        : 'Verified checkpoint'}
+                      {provenance.isLegacyUnknownProvenance
+                        ? ' · Legacy result without stored checkpoint timestamp'
+                        : ''}
+                    </div>
                   </div>
-                ) : originInfo.origin === 'retained_previous_run' ? (
+                ) : provenance.mode === 'archived_result' ? (
+                  <div
+                    role="note"
+                    aria-label="Archived job result notice"
+                    className="rounded-lg border border-[#D4CAE8] bg-[#F6F4FB] px-2.5 py-2 text-[#4E3494] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span>
+                        Archived result ·{' '}
+                        <code className="font-mono text-[10.5px]">
+                          {provenance.sourceJobId?.slice(0, 14)}
+                        </code>
+                      </span>
+                      {provenance.newerJobId && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectJob(provenance.newerJobId!)}
+                          className="shrink-0 font-semibold underline"
+                        >
+                          Switch to latest run
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] text-[#5E5A78]">
+                      Revision <code className="font-mono">{provenance.revisionId}</code>
+                      {provenance.completedAt
+                        ? ` · Completed ${formatUtcTimestamp(provenance.completedAt)}`
+                        : ''}
+                      {provenance.newerJobId
+                        ? ` · Superseded by ${provenance.newerJobId.slice(0, 14)}${
+                            provenance.newerCompletedAt
+                              ? ` (${formatUtcTimestamp(provenance.newerCompletedAt)})`
+                              : ''
+                          }`
+                        : ''}
+                    </p>
+                  </div>
+                ) : provenance.mode === 'retained_previous_evidence' ? (
                   <div
                     role="note"
                     aria-label="Retained previous run evidence notice"
-                    className="rounded-lg border border-[#EED28C] bg-[#FFFBEB] px-2.5 py-2 text-[#784700] space-y-0.5"
+                    className="rounded-lg border border-[#EED28C] bg-[#FFFBEB] px-2.5 py-2 text-[#784700] space-y-1"
                   >
-                    <div className="flex items-center gap-1.5 font-semibold">
-                      <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>
-                        Retained previous result
-                        {selectedJob
-                          ? ` · current run (${selectedJob.job.jobId.slice(0, 10)}) ${
-                              auditPage ? auditPage.status : 'not in scope'
-                            }`
-                          : ''}
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span className="flex items-center gap-1.5">
+                        <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          Retained previous result
+                          {selectedJob
+                            ? ` · selected job (${selectedJob.job.jobId.slice(0, 10)}) ${
+                                auditPage ? auditPage.status : 'not in scope'
+                              }`
+                            : ''}
+                        </span>
                       </span>
+                      {provenance.sourceJobId &&
+                        provenance.sourceJobId !== selectedJob?.job.jobId && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectJob(provenance.sourceJobId!)}
+                            className="shrink-0 font-semibold underline"
+                          >
+                            Open source job
+                          </button>
+                        )}
                     </div>
-                    <p className="text-[10.5px]">
-                      Evidence below reflects the latest earlier completed snapshot
-                      {originInfo.latestRecordedAt
-                        ? ` (${originInfo.latestRecordedAt.slice(0, 19).replace('T', ' ')})`
-                        : ''}
-                      , not a checkpoint from the active/halted run.
-                    </p>
+                    {provenance.isLegacyUnknownProvenance ? (
+                      <p className="text-[10.5px]">
+                        Unknown job provenance (legacy snapshot
+                        {provenance.completedAt
+                          ? ` recorded ${formatUtcTimestamp(provenance.completedAt)}`
+                          : ''}
+                        ). Re-audit to record job and viewport provenance.
+                      </p>
+                    ) : (
+                      <p className="text-[10.5px]">
+                        Showing evidence from{' '}
+                        <code className="font-mono">{provenance.sourceJobId?.slice(0, 14)}</code> ·
+                        revision <code className="font-mono">{provenance.revisionId}</code>
+                        {provenance.completedAt
+                          ? ` · completed ${formatUtcTimestamp(provenance.completedAt)}`
+                          : ''}
+                        .
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div className="text-[#5E5A78]">
                     {selectedJob && auditPage
-                      ? `Selected job (${selectedJob.job.jobId.slice(0, 10)}) · Page ${auditPage.status}`
+                      ? `Selected job (${selectedJob.job.jobId.slice(0, 14)}) · Page ${auditPage.status} · No checkpoint committed`
                       : 'Not yet audited · 36 checks not evaluated'}
                   </div>
                 )}
@@ -474,10 +657,14 @@ export function PageInspectorPanel({
 
               {/* Section A: Granular Page Audit Checks (36 Metrics) */}
               <PageAuditEvidence
-                key={selectedPage.pageId + ':' + (auditPage?.resultsUrl ?? '')}
-                evidence={pageEvidence}
-                auditPage={auditPage}
-                origin={originInfo.origin}
+                key={`${selectedPage.pageId}:${jobId}:${checkpointCacheKey}`}
+                workspaceEvidence={pageEvidence}
+                activeJobId={jobId || undefined}
+                provenanceMode={provenance.mode}
+                checkpoint={activeCheckpointResult}
+                checkpointLoading={activeCheckpointLoading}
+                checkpointError={activeCheckpointError}
+                onRetryCheckpoint={() => setCheckpointRetry((count) => count + 1)}
               />
 
               {/* Section B: Consolidated Cross-Page Project Findings */}
@@ -838,90 +1025,107 @@ export function PageInspectorPanel({
 type MetricFilter = 'actionable' | 'all' | 'fail' | 'needsReview' | 'pass' | 'notApplicable';
 
 function PageAuditEvidence({
-  evidence,
-  auditPage,
-  origin,
+  workspaceEvidence,
+  activeJobId,
+  provenanceMode,
+  checkpoint,
+  checkpointLoading,
+  checkpointError,
+  onRetryCheckpoint,
 }: {
-  evidence: EvidenceRecord[];
-  auditPage?: JobResponse['pages'][number];
-  origin: 'current_job_checkpoint' | 'retained_previous_run' | 'never_audited';
+  workspaceEvidence: EvidenceRecord[];
+  activeJobId?: string;
+  provenanceMode: EvidenceProvenanceMode;
+  checkpoint?: PageResult;
+  checkpointLoading: boolean;
+  checkpointError?: string;
+  onRetryCheckpoint: () => void;
 }) {
-  const [checkpoint, setCheckpoint] = useState<PageResult>();
-  const [checkpointError, setCheckpointError] = useState<string>();
-  const [retry, setRetry] = useState(0);
   const [metricFilter, setMetricFilter] = useState<MetricFilter>('all');
-  const seqRef = useRef(0);
-  const resultsUrl = auditPage?.resultsUrl;
 
-  useEffect(() => {
-    if (!resultsUrl) {
-      setCheckpoint(undefined);
-      setCheckpointError(undefined);
-      return;
+  const jobScopedEvidence = useMemo(() => {
+    if (provenanceMode === 'current_result' || provenanceMode === 'archived_result') {
+      if (checkpoint?.evidence && checkpoint.evidence.length > 0) {
+        return checkpoint.evidence;
+      }
+      if (checkpoint?.evidence === null) {
+        // Legacy result without per-job evidence array: render from summary items cleanly
+        return [];
+      }
+      if (
+        provenanceMode === 'current_result' &&
+        activeJobId &&
+        workspaceEvidence.some((item) => item.auditCheckpoint?.jobId === activeJobId)
+      ) {
+        return workspaceEvidence.filter(
+          (item) => item.auditCheckpoint?.jobId === activeJobId
+        );
+      }
+      return [];
     }
-    const controller = new AbortController();
-    const seq = ++seqRef.current;
-    setCheckpointError(undefined);
-    getPageResult(resultsUrl, controller.signal)
-      .then((page) => {
-        if (!controller.signal.aborted && seq === seqRef.current) {
-          setCheckpoint(page);
-          setCheckpointError(undefined);
-        }
-      })
-      .catch((error: Error) => {
-        if (!controller.signal.aborted && seq === seqRef.current) {
-          setCheckpointError(error.message);
-        }
-      });
-    return () => controller.abort();
-  }, [resultsUrl, retry]);
+    if (provenanceMode === 'retained_previous_evidence') {
+      return workspaceEvidence;
+    }
+    return [];
+  }, [provenanceMode, checkpoint, activeJobId, workspaceEvidence]);
 
   const sortedEvidence = useMemo(() => {
     const metrics = new Map(checkpoint?.summary.items.map((item) => [item.id, item]));
-    const rows =
-      evidence.length > 0
-        ? evidence.map((item) => ({
-            key: item.evidenceId,
-            metricId: item.metricId,
-            status: item.status,
-            applicability: item.applicability,
-            measuredSummary: item.measuredSummary,
-            notEvaluatedReason: item.notEvaluatedReason,
-            selector: item.selector,
-            observed: item.observed,
-            metric: metrics.get(item.metricId),
-          }))
-        : (checkpoint?.summary.items ?? []).map((metric) => ({
-            key: `chk_${metric.id}`,
-            metricId: metric.id,
-            status:
-              metric.status === 'fail'
-                ? ('failed' as const)
-                : metric.status === 'needsReview'
-                  ? ('needs_review' as const)
+    const allowSummaryFallback =
+      jobScopedEvidence.length === 0 &&
+      (provenanceMode === 'current_result' || provenanceMode === 'archived_result') &&
+      Boolean(checkpoint?.summary.items.length);
+
+    const rows = !allowSummaryFallback
+      ? jobScopedEvidence.map((item) => ({
+          key: `${activeJobId ?? 'latest'}:${item.evidenceId}`,
+          metricId: item.metricId,
+          status: item.status,
+          applicability: item.applicability,
+          measuredSummary: item.measuredSummary,
+          notEvaluatedReason: item.notEvaluatedReason,
+          selector: item.selector,
+          observed: item.observed,
+          metric: metrics.get(item.metricId),
+          catalogDef: METRIC_CATALOG_BY_ID.get(item.metricId),
+        }))
+      : (checkpoint?.summary.items ?? []).map((metric) => ({
+          key: `${activeJobId ?? 'latest'}:chk_${metric.id}`,
+          metricId: metric.id,
+          status:
+            metric.status === 'fail'
+              ? ('failed' as const)
+              : metric.status === 'needsReview'
+                ? ('needs_review' as const)
+                : metric.status === 'notEvaluated'
+                  ? ('not_evaluated' as const)
                   : metric.status === 'notApplicable'
                     ? ('not_applicable' as const)
                     : ('passed' as const),
-            applicability:
-              metric.status === 'notApplicable'
-                ? ('not_applicable' as const)
-                : ('applicable' as const),
-            measuredSummary: metric.measuredSummary,
-            notEvaluatedReason: undefined,
-            selector: metric.rawSelectors?.[0],
-            observed: undefined,
-            metric,
-          }));
+          applicability:
+            metric.status === 'notApplicable'
+              ? ('not_applicable' as const)
+              : ('applicable' as const),
+          measuredSummary: metric.measuredSummary,
+          notEvaluatedReason: undefined,
+          selector: metric.rawSelectors?.[0],
+          observed: undefined,
+          metric,
+          catalogDef: METRIC_CATALOG_BY_ID.get(metric.id),
+        }));
 
     return rows
       .sort((a, b) => {
-        const pA = a.metric?.priority ?? 'P2';
-        const pB = b.metric?.priority ?? 'P2';
+        const pA = a.metric?.priority ?? a.catalogDef?.priority ?? 'P2';
+        const pB = b.metric?.priority ?? b.catalogDef?.priority ?? 'P2';
         const pDiff = PRIORITY_RANK[pA] - PRIORITY_RANK[pB];
         if (pDiff !== 0) return pDiff;
-        const mStatusA = a.metric ? METRIC_STATUS_RANK[a.metric.status] : FINDING_STATUS_RANK[a.status === 'not_applicable' ? 'passed' : a.status];
-        const mStatusB = b.metric ? METRIC_STATUS_RANK[b.metric.status] : FINDING_STATUS_RANK[b.status === 'not_applicable' ? 'passed' : b.status];
+        const mStatusA = a.metric
+          ? METRIC_STATUS_RANK[a.metric.status]
+          : FINDING_STATUS_RANK[a.status === 'not_applicable' ? 'passed' : a.status];
+        const mStatusB = b.metric
+          ? METRIC_STATUS_RANK[b.metric.status]
+          : FINDING_STATUS_RANK[b.status === 'not_applicable' ? 'passed' : b.status];
         if (mStatusA !== mStatusB) return mStatusA - mStatusB;
         return a.metricId.localeCompare(b.metricId);
       })
@@ -940,10 +1144,14 @@ function PageAuditEvidence({
         if (metricFilter === 'actionable') return effStatus === 'fail' || effStatus === 'needsReview';
         return effStatus === metricFilter;
       });
-  }, [evidence, checkpoint, metricFilter]);
+  }, [jobScopedEvidence, provenanceMode, checkpoint, activeJobId, metricFilter]);
 
   const totalCount =
-    evidence.length > 0 ? evidence.length : (checkpoint?.summary.items.length ?? 0);
+    jobScopedEvidence.length > 0
+      ? jobScopedEvidence.length
+      : provenanceMode === 'current_result' || provenanceMode === 'archived_result'
+        ? (checkpoint?.summary.items.length ?? 0)
+        : 0;
 
   return (
     <section className="space-y-2 py-2.5" aria-label="Page audit evidence">
@@ -952,9 +1160,21 @@ function PageAuditEvidence({
           Page audit evidence ({totalCount})
         </h3>
         <span className="text-[10.5px] text-[#7C7694]">
-          {origin === 'current_job_checkpoint' ? 'Current job metrics' : '36 checklist metrics'}
+          {provenanceMode === 'archived_result'
+            ? 'Archived job metrics'
+            : provenanceMode === 'current_result'
+              ? 'Current job metrics'
+              : provenanceMode === 'retained_previous_evidence'
+                ? 'Retained metrics'
+                : '36 checklist metrics'}
         </span>
       </div>
+
+      {checkpoint?.evidence === null && (
+        <p className="px-4 text-[11px] text-[#5E5A78]">
+          Legacy job result predates per-job evidence arrays; displaying recorded metric summaries.
+        </p>
+      )}
 
       {checkpoint &&
         'executionErrors' in checkpoint.summary &&
@@ -993,7 +1213,7 @@ function PageAuditEvidence({
         </div>
       )}
 
-      {resultsUrl && !checkpoint && !checkpointError && (
+      {checkpointLoading && (
         <p role="status" className="px-4 text-xs text-[#5E5A78]">
           Loading page results…
         </p>
@@ -1002,20 +1222,13 @@ function PageAuditEvidence({
       {checkpointError && (
         <div role="alert" className="px-4 text-xs text-[#B42318]">
           {checkpointError}{' '}
-          <button
-            type="button"
-            className="underline"
-            onClick={() => {
-              setCheckpointError(undefined);
-              setRetry((count) => count + 1);
-            }}
-          >
+          <button type="button" className="underline" onClick={onRetryCheckpoint}>
             Retry page results
           </button>
         </div>
       )}
 
-      {totalCount === 0 ? (
+      {checkpointLoading && totalCount === 0 ? null : totalCount === 0 ? (
         <p className="px-4 text-xs text-[#5E5A78]">No page audit evidence has been recorded.</p>
       ) : sortedEvidence.length === 0 ? (
         <p className="px-4 text-xs text-[#5E5A78]">
@@ -1023,7 +1236,7 @@ function PageAuditEvidence({
         </p>
       ) : (
         <ul className="divide-y divide-[#F1EDF8] px-4">
-          {sortedEvidence.map(({ key, metricId, status: itemStatus, applicability, measuredSummary, notEvaluatedReason, selector, observed, metric }) => {
+          {sortedEvidence.map(({ key, metricId, status: itemStatus, applicability, measuredSummary, notEvaluatedReason, selector, observed, metric, catalogDef }) => {
             const measurements = Array.isArray(
               (observed as Record<string, unknown> | undefined)?.viewportMeasurements
             )
@@ -1039,6 +1252,9 @@ function PageAuditEvidence({
                   : itemStatus.replaceAll('_', ' ');
             const dotStatus =
               itemStatus === 'not_applicable' ? ('passed' as const) : itemStatus;
+            const resolvedPriority = metric?.priority ?? catalogDef?.priority;
+            const resolvedTitle = metric?.title ?? catalogDef?.title ?? metricId;
+            const resolvedCriterion = metric?.criterion ?? catalogDef?.criterion;
 
             return (
               <li key={key}>
@@ -1046,17 +1262,19 @@ function PageAuditEvidence({
                   <summary className="flex cursor-pointer items-center justify-between gap-2 text-[#1F1B2E]">
                     <span className="flex min-w-0 items-center gap-2">
                       <StatusDot status={dotStatus} />
-                      {metric && <PriorityTag priority={metric.priority} />}
+                      {resolvedPriority && <PriorityTag priority={resolvedPriority} />}
                       <span className="truncate font-medium">
-                        {metric?.title ?? metricId}
+                        {resolvedTitle}
                       </span>
                     </span>
-                    <span className="shrink-0 text-[11px] text-[#5E5A78]">
-                      {status}
-                      {measurements.length === 0 && ' · Legacy result, viewport unverified. Re-audit to verify.'}
-                    </span>
+                    <span className="shrink-0 text-[11px] text-[#5E5A78]">{status}</span>
                   </summary>
                   <div className="mt-1.5 space-y-1 pl-4 text-[#5E5A78]">
+                    {measurements.length === 0 && (
+                      <p className="text-[11px] text-[#8C5300]">
+                        Legacy result, viewport unverified. Re-audit to verify.
+                      </p>
+                    )}
                     <p>{measuredSummary}</p>
                     {measurements.map(({ viewport, executionStatus, outcome, reason, applicability: vpApp }) => (
                       <p key={viewport.width} className="break-words text-[11px] text-[#5E5A78]">
@@ -1077,7 +1295,9 @@ function PageAuditEvidence({
                         {selector}
                       </p>
                     )}
-                    {metric && <p className="text-[11px] text-[#7C7694]">{metric.criterion}</p>}
+                    {resolvedCriterion && (
+                      <p className="text-[11px] text-[#7C7694]">{resolvedCriterion}</p>
+                    )}
                   </div>
                 </details>
               </li>

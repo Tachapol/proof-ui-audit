@@ -2,7 +2,7 @@
 
 import { X } from 'lucide-react';
 import type { ProjectJobRecord, ProjectPageNode, ProjectRevision } from '@/lib/project';
-import { isActiveJob, type JobResponse } from '@/lib/project-map/api';
+import { isActiveJob, type AuditSelection, type JobResponse } from '@/lib/project-map/api';
 import { countAuditOutcomes } from '@/lib/project-map/session-state';
 import { JOB_TASK_KIND_LABELS, type DevPanelTabId } from '@/lib/project-map/view-types';
 
@@ -17,6 +17,7 @@ export function DevPanel({
   onClose,
   activeTab,
   onTabChange,
+  auditSelection,
   job,
   jobs,
   onSelectJob,
@@ -27,6 +28,7 @@ export function DevPanel({
   onClose: () => void;
   activeTab: DevPanelTabId;
   onTabChange: (tab: DevPanelTabId) => void;
+  auditSelection?: AuditSelection;
   job?: JobResponse;
   jobs: ProjectJobRecord[];
   onSelectJob: (jobId: string) => void;
@@ -92,6 +94,14 @@ export function DevPanel({
               </p>
             ) : (
               <p>No audit has been started for this project.</p>
+            )}
+
+            {auditSelection && (
+              <p className="text-[11px] text-[#5E5A78]">
+                Active revision <code className="font-mono">{auditSelection.revisionId}</code> · Default:{' '}
+                <code className="font-mono">{auditSelection.defaultJobId ?? 'none'}</code> · Active:{' '}
+                <code className="font-mono">{auditSelection.activeJobId ?? 'none'}</code>
+              </p>
             )}
 
             {jobs.length > 0 && (

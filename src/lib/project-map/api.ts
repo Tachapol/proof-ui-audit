@@ -1,4 +1,6 @@
 import type {
+  AuditCheckpoint,
+  EvidenceRecord,
   PageCoverageSummary,
   ProjectGraph,
   ProjectJobRecord,
@@ -14,14 +16,28 @@ export interface ProjectListItem {
   pageCount: number;
 }
 
+export interface AuditSelection {
+  revisionId: string;
+  activeJobId: string | null;
+  defaultJobId: string | null;
+}
+
+export interface WorkspaceResponse {
+  project: ProjectWorkspaceDocument;
+  auditSelection?: AuditSelection;
+}
+
 export interface JobResponse {
   job: ProjectJobRecord;
+  jobUrl?: string;
+  cancelUrl?: string;
   progress: { totalPages: number; finishedPages: number; percent: number };
   pages: {
     pageId: string;
     status: ProjectJobRecord['tasks'][number]['status'];
     attemptCount: number;
     coverage?: PageCoverageSummary;
+    checkpoint?: AuditCheckpoint | null;
     resultsUrl?: string;
   }[];
   location?: string;
@@ -31,6 +47,14 @@ export interface PageResult {
   pageId: string;
   summary: ChecklistSummary | ProjectSummary;
   coverage: PageCoverageSummary;
+  checkpoint?: AuditCheckpoint | null;
+  evidence?: EvidenceRecord[] | null;
+}
+
+export interface ActiveJobConflictRef {
+  jobId: string;
+  revisionId?: string;
+  url?: string;
 }
 
 export const projectsPath = '/api/projects';
@@ -52,14 +76,19 @@ export function jobCheckpointFingerprint(response: JobResponse): string {
   const pageSig = pages
     .map(
       (page) =>
-        `${page.pageId}:${page.status}:${page.attemptCount}:${page.resultsUrl ?? ''}`
+        `${page.pageId}:${page.status}:${page.attemptCount}:${page.checkpoint?.completedAt ?? ''}:${page.resultsUrl ?? ''}`
     )
     .join(',');
   return `${job.jobId}|${job.status}|${job.cancellationRequestedAt ?? ''}|${pageSig}`;
 }
 
 export class ProjectRequestError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly code?: string,
+    readonly activeJob?: ActiveJobConflictRef
+  ) {
     super(message);
   }
 }
@@ -70,6 +99,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function malformedResponse(status?: number): never {
   throw new ProjectRequestError('The project server returned a malformed response.', status);
+}
+
+function isValidCheckpoint(value: unknown): value is AuditCheckpoint {
+  return (
+    isPlainRecord(value) &&
+    typeof value.jobId === 'string' &&
+    typeof value.revisionId === 'string' &&
+    typeof value.completedAt === 'string'
+  );
 }
 
 export function assertProjectListResponse(body: unknown, status?: number): { projects: ProjectListItem[] } {
@@ -92,7 +130,7 @@ export function assertWorkspaceResponse(
   body: unknown,
   expectedProjectId?: string,
   status?: number
-): { project: ProjectWorkspaceDocument } {
+): WorkspaceResponse {
   if (
     !isPlainRecord(body) ||
     !isPlainRecord(body.project) ||
@@ -107,7 +145,18 @@ export function assertWorkspaceResponse(
   if (expectedProjectId && body.project.projectId !== expectedProjectId) {
     throw new ProjectRequestError('Returned project ID does not match the requested project.', status);
   }
-  return body as { project: ProjectWorkspaceDocument };
+  if (body.auditSelection !== undefined) {
+    const sel = body.auditSelection;
+    if (
+      !isPlainRecord(sel) ||
+      typeof sel.revisionId !== 'string' ||
+      (sel.activeJobId !== null && typeof sel.activeJobId !== 'string') ||
+      (sel.defaultJobId !== null && typeof sel.defaultJobId !== 'string')
+    ) {
+      malformedResponse(status);
+    }
+  }
+  return body as unknown as WorkspaceResponse;
 }
 
 export function assertGraphResponse(
@@ -148,7 +197,9 @@ export function assertJobResponse(
     !isPlainRecord(body.progress) ||
     typeof body.progress.totalPages !== 'number' ||
     typeof body.progress.finishedPages !== 'number' ||
-    !Array.isArray(body.pages)
+    !Array.isArray(body.pages) ||
+    (body.jobUrl !== undefined && typeof body.jobUrl !== 'string') ||
+    (body.cancelUrl !== undefined && typeof body.cancelUrl !== 'string')
   ) {
     malformedResponse(status);
   }
@@ -157,6 +208,9 @@ export function assertJobResponse(
   }
   for (const page of body.pages) {
     if (!isPlainRecord(page) || typeof page.pageId !== 'string' || typeof page.status !== 'string') {
+      malformedResponse(status);
+    }
+    if (page.checkpoint !== undefined && page.checkpoint !== null && !isValidCheckpoint(page.checkpoint)) {
       malformedResponse(status);
     }
   }
@@ -173,10 +227,16 @@ export function assertPageResultResponse(body: unknown, status?: number): PageRe
   ) {
     malformedResponse(status);
   }
+  if (body.checkpoint !== undefined && body.checkpoint !== null && !isValidCheckpoint(body.checkpoint)) {
+    malformedResponse(status);
+  }
+  if (body.evidence !== undefined && body.evidence !== null && !Array.isArray(body.evidence)) {
+    malformedResponse(status);
+  }
   return body as unknown as PageResult;
 }
 
-function normalizeSameOriginLocation(rawLocation: string | null): string | undefined {
+export function normalizeSameOriginLocation(rawLocation: string | null | undefined): string | undefined {
   if (!rawLocation) return undefined;
   const trimmed = rawLocation.trim();
   if (trimmed.startsWith('/api/')) return trimmed;
@@ -201,17 +261,39 @@ async function rawRequestWithMeta<T>(
     if (options?.signal?.aborted) throw error;
     throw new ProjectRequestError('Could not reach the project server. Check your connection and try again.');
   });
+  const location = normalizeSameOriginLocation(response.headers.get('Location'));
   const body = await response.json().catch(() => undefined);
   if (!response.ok || !body) {
-    throw new ProjectRequestError(
-      body?.error?.message ?? 'The project server returned an unexpected response.',
-      response.status
-    );
+    const errorRecord = isPlainRecord(body) && isPlainRecord(body.error) ? body.error : undefined;
+    const message =
+      errorRecord && typeof errorRecord.message === 'string'
+        ? errorRecord.message
+        : 'The project server returned an unexpected response.';
+    const code =
+      errorRecord && typeof errorRecord.code === 'string' ? errorRecord.code : undefined;
+    const activeJobId =
+      errorRecord && typeof errorRecord.activeJobId === 'string'
+        ? errorRecord.activeJobId
+        : undefined;
+    const revisionId =
+      errorRecord && typeof errorRecord.revisionId === 'string'
+        ? errorRecord.revisionId
+        : undefined;
+    const activeJob: ActiveJobConflictRef | undefined =
+      activeJobId || location
+        ? {
+            jobId: activeJobId ?? '',
+            revisionId,
+            url: location,
+          }
+        : undefined;
+
+    throw new ProjectRequestError(message, response.status, code, activeJob);
   }
   return {
     body: body as T,
     status: response.status,
-    location: normalizeSameOriginLocation(response.headers.get('Location')),
+    location,
   };
 }
 
@@ -225,9 +307,9 @@ export async function getProjects(signal?: AbortSignal): Promise<ProjectListItem
   return assertProjectListResponse(body, status).projects;
 }
 
-export async function getWorkspace(id: string, signal?: AbortSignal): Promise<ProjectWorkspaceDocument> {
+export async function getWorkspace(id: string, signal?: AbortSignal): Promise<WorkspaceResponse> {
   const { body, status } = await rawRequestWithMeta<unknown>(projectPath(id), { signal });
-  return assertWorkspaceResponse(body, id, status).project;
+  return assertWorkspaceResponse(body, id, status);
 }
 
 export async function getGraph(id: string, signal?: AbortSignal): Promise<ProjectGraph> {
@@ -245,7 +327,8 @@ export async function getJobStatus(
   const projectScope = jobId ? urlOrProjectId : expectedProjectId;
   const { body, status, location } = await rawRequestWithMeta<unknown>(url, { signal });
   const parsed = assertJobResponse(body, projectScope, status);
-  return location ? { ...parsed, location } : parsed;
+  const pollUrl = normalizeSameOriginLocation(parsed.jobUrl) ?? location;
+  return pollUrl ? { ...parsed, location: pollUrl } : parsed;
 }
 
 export async function getPageResult(url: string, signal?: AbortSignal): Promise<PageResult> {
@@ -263,20 +346,25 @@ export async function postProjectJob(
     { ...jsonPost(payload), signal }
   );
   const parsed = assertJobResponse(body, projectId, status);
-  return location ? { ...parsed, location } : parsed;
+  const pollUrl = normalizeSameOriginLocation(parsed.jobUrl) ?? location;
+  return pollUrl ? { ...parsed, location: pollUrl } : parsed;
 }
 
 export async function postCancelJob(
   projectId: string,
   jobId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  cancelUrl?: string
 ): Promise<JobResponse> {
-  const { body, status, location } = await rawRequestWithMeta<unknown>(
-    `${jobPath(projectId, jobId)}/cancel`,
-    { method: 'POST', signal }
-  );
+  const targetUrl =
+    normalizeSameOriginLocation(cancelUrl) ?? `${jobPath(projectId, jobId)}/cancel`;
+  const { body, status, location } = await rawRequestWithMeta<unknown>(targetUrl, {
+    method: 'POST',
+    signal,
+  });
   const parsed = assertJobResponse(body, projectId, status);
-  return location ? { ...parsed, location } : parsed;
+  const pollUrl = normalizeSameOriginLocation(parsed.jobUrl) ?? location;
+  return pollUrl ? { ...parsed, location: pollUrl } : parsed;
 }
 
 export function jsonPost(value: unknown): RequestInit {

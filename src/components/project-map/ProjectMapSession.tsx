@@ -12,16 +12,19 @@ import {
   isTerminalJob,
   jobCheckpointFingerprint,
   jsonPost,
+  normalizeSameOriginLocation,
   postCancelJob,
   postProjectJob,
   ProjectRequestError,
   projectRequest,
   projectsPath,
+  type AuditSelection,
   type JobResponse,
   type ProjectListItem,
 } from '@/lib/project-map/api';
 import {
   createInitialSessionState,
+  formatActiveJobConflictMessage,
   pickDeterministicFallbackJob,
   projectSessionReducer,
 } from '@/lib/project-map/session-state';
@@ -232,30 +235,64 @@ function ActiveProject({
 
     async function load() {
       try {
-        const [project, graph] = await Promise.all([
+        const [workspace, graph] = await Promise.all([
           getWorkspace(id, signal),
           getGraph(id, signal),
         ]);
+        const project = workspace.project;
+        let currentSelection: AuditSelection | undefined = workspace.auditSelection;
         const currentGraph =
           graph.graphVersion >= project.graph.graphVersion ? graph : project.graph;
 
-        const chosenJobRecord = pickDeterministicFallbackJob(project.jobs, [
-          trackedJobIdRef.current,
-          initialJobId,
-          readStorage(selectedJobKeyName),
-        ]);
+        const chosenJobRecord = pickDeterministicFallbackJob(
+          project.jobs,
+          [
+            trackedJobIdRef.current,
+            initialJobId,
+            readStorage(selectedJobKeyName),
+          ],
+          {
+            revisionId: currentSelection?.revisionId ?? project.revision.revisionId,
+            auditSelection: currentSelection,
+          }
+        );
 
         let response: JobResponse | undefined;
-        let freshDocument = { ...project, graph: currentGraph };
+        let freshDocument: ProjectWorkspaceDocument = { ...project, graph: currentGraph };
         if (chosenJobRecord) {
-          response = await getJobStatus(id, chosenJobRecord.jobId, signal);
+          try {
+            response = await getJobStatus(id, chosenJobRecord.jobId, signal);
+          } catch (error) {
+            if (
+              error instanceof ProjectRequestError &&
+              error.status === 404 &&
+              currentSelection?.defaultJobId &&
+              currentSelection.defaultJobId !== chosenJobRecord.jobId
+            ) {
+              response = await getJobStatus(id, currentSelection.defaultJobId, signal);
+            } else {
+              throw error;
+            }
+          }
+
           // Only sync full workspace once on load if checkpoint finished concurrently between fetches
+          const recordFinished =
+            chosenJobRecord.coverage.completedTasks +
+            chosenJobRecord.coverage.failedTasks +
+            (chosenJobRecord.coverage.skippedTasks ?? 0);
           if (
             response.job.status !== chosenJobRecord.status ||
-            response.progress.finishedPages !==
-              chosenJobRecord.coverage.completedTasks + chosenJobRecord.coverage.failedTasks
+            response.progress.finishedPages !== recordFinished
           ) {
-            freshDocument = await getWorkspace(id, signal);
+            const latestWs = await getWorkspace(id, signal);
+            freshDocument = {
+              ...latestWs.project,
+              graph:
+                latestWs.project.graph.graphVersion >= currentGraph.graphVersion
+                  ? latestWs.project.graph
+                  : currentGraph,
+            };
+            currentSelection = latestWs.auditSelection ?? currentSelection;
           }
           lastFingerprintRef.current = jobCheckpointFingerprint(response);
           bindTrackedJob(response.job.jobId);
@@ -281,8 +318,10 @@ function ActiveProject({
           seq,
           projectId: id,
           document: freshDocument,
+          auditSelection: currentSelection,
           job: response,
-          pollUrl: response?.location,
+          pollUrl: normalizeSameOriginLocation(response?.jobUrl) ?? response?.location,
+          cancelUrl: normalizeSameOriginLocation(response?.cancelUrl),
           reconciledPendingKey,
           clearActionError,
         });
@@ -313,7 +352,7 @@ function ActiveProject({
 
   const activeJobId =
     !state.busy && isActiveJob(state.job?.job) ? state.job?.job.jobId : undefined;
-  const activePollUrl = state.jobPollUrl ?? (activeJobId ? undefined : undefined);
+  const activePollUrl = state.jobPollUrl;
 
   // M1: Poll ONLY the compact JobResponse endpoint; trigger one workspace sync on terminal transition.
   useEffect(() => {
@@ -342,18 +381,21 @@ function ActiveProject({
         }
 
         if (isTerminalJob(response.job)) {
-          // Fetch the final authoritative workspace snapshot BEFORE updating job state to terminal
-          // so effect cleanup from `activeJobId -> undefined` never aborts this final sync.
+          // Fetch the final authoritative workspace snapshot BEFORE transitioning job state to terminal
+          // so effect cleanup from `activeJobId -> undefined` never aborts the terminal sync.
           let synced = false;
           try {
-            const finalDoc = await getWorkspace(id, signal);
+            const finalWs = await getWorkspace(id, signal);
             if (!signal.aborted) {
               dispatch({
                 type: 'LOAD_SUCCEEDED',
                 seq: ++loadSeqRef.current,
                 projectId: id,
-                document: finalDoc,
+                document: finalWs.project,
+                auditSelection: finalWs.auditSelection,
                 job: response,
+                pollUrl: normalizeSameOriginLocation(response.jobUrl) ?? response.location,
+                cancelUrl: normalizeSameOriginLocation(response.cancelUrl),
                 reconciledPendingKey: false,
                 clearActionError: true,
               });
@@ -436,7 +478,12 @@ function ActiveProject({
     try {
       let response: JobResponse;
       if (cancel && state.job) {
-        response = await postCancelJob(id, state.job.job.jobId, controller.signal);
+        response = await postCancelJob(
+          id,
+          state.job.job.jobId,
+          controller.signal,
+          state.cancelUrl ?? state.job.cancelUrl
+        );
       } else {
         const key =
           pendingKey.current ??
@@ -461,7 +508,8 @@ function ActiveProject({
         type: 'MUTATE_SUCCEEDED',
         projectId: id,
         job: response,
-        pollUrl: response.location,
+        pollUrl: normalizeSameOriginLocation(response.jobUrl) ?? response.location,
+        cancelUrl: normalizeSameOriginLocation(response.cancelUrl),
       });
 
       if (!isActiveJob(response.job)) {
@@ -469,16 +517,69 @@ function ActiveProject({
         setRefresh((count) => count + 1);
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
-        if (!cancel && error instanceof ProjectRequestError && error.status && error.status < 500) {
+      if (controller.signal.aborted) return;
+
+      if (!cancel && error instanceof ProjectRequestError) {
+        if (error.status && error.status < 500) {
           savePendingKey(undefined);
         }
-        dispatch({
-          type: 'MUTATE_FAILED',
-          projectId: id,
-          message: errorText(error),
-        });
+
+        // H3 409 active_job_conflict: attach cleanly to the server-returned active job ID and polling URL
+        if (
+          error.status === 409 &&
+          error.code === 'active_job_conflict' &&
+          error.activeJob &&
+          (error.activeJob.url || error.activeJob.jobId)
+        ) {
+          try {
+            const activeEnvelope = error.activeJob.url
+              ? await getJobStatus(error.activeJob.url, undefined, controller.signal, id)
+              : await getJobStatus(id, error.activeJob.jobId, controller.signal);
+            if (!controller.signal.aborted) {
+              lastFingerprintRef.current = jobCheckpointFingerprint(activeEnvelope);
+              bindTrackedJob(activeEnvelope.job.jobId);
+              dispatch({
+                type: 'ACTIVE_CONFLICT_ATTACHED',
+                projectId: id,
+                job: activeEnvelope,
+                pollUrl:
+                  normalizeSameOriginLocation(activeEnvelope.jobUrl) ??
+                  activeEnvelope.location ??
+                  error.activeJob.url,
+                cancelUrl: normalizeSameOriginLocation(activeEnvelope.cancelUrl),
+                message: formatActiveJobConflictMessage(activeEnvelope),
+              });
+              return;
+            }
+          } catch {
+            // Fall through to MUTATE_FAILED below if attaching to active job fails
+          }
+        }
+
+        // Distinct 409 key-scope conflict: preserve explicit error & expose activeJob ref without adopting caller scope
+        if (error.status === 409 && error.code === 'conflict') {
+          dispatch({
+            type: 'MUTATE_FAILED',
+            projectId: id,
+            message: error.message,
+            conflict: error.activeJob?.jobId
+              ? {
+                  code: 'conflict',
+                  message: error.message,
+                  activeJobId: error.activeJob.jobId,
+                  activeJobUrl: error.activeJob.url,
+                }
+              : undefined,
+          });
+          return;
+        }
       }
+
+      dispatch({
+        type: 'MUTATE_FAILED',
+        projectId: id,
+        message: errorText(error),
+      });
     } finally {
       operationRef.current = null;
     }
@@ -490,14 +591,17 @@ function ActiveProject({
       pollControllerRef.current?.abort();
       pollSeqRef.current += 1;
       try {
-        const response = await getJobStatus(id, targetJobId);
+        const response = targetJobId.startsWith('/api/')
+          ? await getJobStatus(targetJobId, undefined, undefined, id)
+          : await getJobStatus(id, targetJobId);
         lastFingerprintRef.current = jobCheckpointFingerprint(response);
         bindTrackedJob(response.job.jobId);
         dispatch({
           type: 'SELECT_JOB',
           projectId: id,
           job: response,
-          pollUrl: response.location,
+          pollUrl: normalizeSameOriginLocation(response.jobUrl) ?? response.location,
+          cancelUrl: normalizeSameOriginLocation(response.cancelUrl),
         });
       } catch (error) {
         dispatch({
@@ -533,9 +637,14 @@ function ActiveProject({
   return (
     <ProjectMapWorkspace
       document={state.document}
+      auditSelection={state.auditSelection}
       job={state.job}
       busy={state.busy}
       error={state.actionError ?? state.pollError ?? state.loadError}
+      conflictNotice={state.conflictNotice}
+      onDismissConflict={() =>
+        dispatch({ type: 'DISMISS_CONFLICT_NOTICE', projectId: id })
+      }
       onRefresh={() => {
         clearActionOnLoadRef.current = true;
         setRefresh((count) => count + 1);

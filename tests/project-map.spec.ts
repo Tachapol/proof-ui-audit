@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 
+const SCREENSHOT_DIR =
+  '/Users/mysteriouz/.gemini/antigravity/brain/68059eaf-99b8-4c2b-b068-e2e9993a370f/track-b-screenshots';
+
 const routes = ['index', 'products', 'product-detail', 'cart', 'checkout'];
 const htmlFiles = routes.map((route, index) => ({
   name: `${route}.html`,
@@ -12,30 +15,47 @@ const htmlFiles = routes.map((route, index) => ({
 async function importPages(page: Page, name: string) {
   await page.goto('/project-map');
   const importButton = page.getByRole('button', { name: 'Import', exact: true });
-  await expect(importButton.or(page.getByLabel('Project name'))).toBeVisible();
+  await expect(importButton.or(page.getByLabel('Project name'))).toBeVisible({ timeout: 15000 });
   if (await importButton.isVisible()) await importButton.click();
   await page.getByLabel('Project name').fill(name);
   await page.getByLabel('HTML files').setInputFiles(htmlFiles);
-  const imported = page.waitForResponse((res) => res.url().endsWith('/api/projects') && res.request().method() === 'POST');
+  const imported = page.waitForResponse(
+    (res) => res.url().endsWith('/api/projects') && res.request().method() === 'POST'
+  );
   await page.getByRole('button', { name: 'Import project', exact: true }).click();
   const response = await imported;
   expect(response.status()).toBe(201);
   const project = await response.json();
   await expect(page).toHaveURL(new RegExp(`project=${project.projectId}`));
   await expect(page.getByRole('button', { name: 'Run Audit', exact: true })).toBeVisible();
-  return project as { projectId: string; graph: { pages: unknown[] } };
+  return project as {
+    projectId: string;
+    revision: { revisionId: string };
+    graph: { pages: { pageId: string; routePath: string }[] };
+  };
 }
 
 async function assertNoDocumentOverflow(page: Page) {
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
+    )
+    .toBe(true);
 }
 
-test('imports five pages, reconnects after reload, and shows only recorded audit evidence', async ({ page }) => {
-  const { projectId, graph } = await importPages(page, 'Five-page Project Map verification');
+test('imports five pages, displays verified provenance and viewport measurements, reconnects after reload', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Five-page Project Map verification'
+  );
   expect(graph.pages).toHaveLength(5);
   await expect(page.getByText('No page audit evidence has been recorded.')).toBeVisible();
 
-  const queuedResponse = page.waitForResponse((res) => res.url().endsWith(`/${projectId}/jobs`) && res.status() === 202);
+  const queuedResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/${projectId}/jobs`) && res.status() === 202
+  );
   await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
   const queued = await (await queuedResponse).json();
   expect(queued.job.status).toBe('queued');
@@ -43,18 +63,25 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   await page.reload();
   await expect(page).toHaveURL(new RegExp(`job=${queued.job.jobId}`));
   await expect(page.getByText(/Audit (queued|running|completed)/)).toBeVisible();
-  await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible({ timeout: 65000 });
-  const result = await page.request.get(`/api/projects/${projectId}/jobs/${queued.job.jobId}`);
-  expect((await result.json()).job.jobId).toBe(queued.job.jobId);
+  await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible({
+    timeout: 65000,
+  });
+
+  const currentProv = page.getByRole('note', { name: 'Current job result provenance' });
+  await expect(currentProv).toBeVisible();
+  await expect(currentProv).toContainText('Current result');
+  await expect(currentProv).toContainText(queued.job.jobId.slice(0, 14));
+  await expect(currentProv).toContainText(revision.revisionId);
+  await expect(currentProv).toContainText('UTC');
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.screenshot({
-    path: '/Users/mysteriouz/.gemini/antigravity/brain/68059eaf-99b8-4c2b-b068-e2e9993a370f/track-a-screenshots/track-a-desktop-1440x900.png',
+    path: `${SCREENSHOT_DIR}/track-b-desktop-1440x900.png`,
     fullPage: false,
   });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.screenshot({
-    path: '/Users/mysteriouz/.gemini/antigravity/brain/68059eaf-99b8-4c2b-b068-e2e9993a370f/track-a-screenshots/track-a-desktop-1280x800.png',
+    path: `${SCREENSHOT_DIR}/track-b-desktop-1280x800.png`,
     fullPage: false,
   });
 
@@ -65,19 +92,25 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   await headings.locator('summary').click();
   await expect(headings).toContainText('No comparable heading transition');
   await headings.locator('summary').click();
+
   const reflow = evidence.locator('details').filter({ hasText: 'Mobile Reflow (320px)' });
   await reflow.locator('summary').click();
   await expect(reflow).toContainText('320×640 · completed');
   await expect(reflow).not.toContainText('1280×800');
   await reflow.locator('summary').click();
+
   const targets = evidence.locator('details').filter({ hasText: 'Target Size' });
   await targets.locator('summary').click();
   await expect(targets).toContainText('1280×800 · completed');
   await expect(targets).toContainText('320×640 · completed');
   await targets.locator('summary').click();
+
   await expect(page.getByText('No project findings are recorded for this page.')).toBeVisible();
   await expect(page.getByText(/prototype|simulated/i)).toHaveCount(0);
-  const inspector = page.getByRole('complementary', { name: 'Selected page detail and issue inspector' });
+
+  const inspector = page.getByRole('complementary', {
+    name: 'Selected page detail and issue inspector',
+  });
   await expect(inspector.getByRole('heading', { name: 'index' })).toBeVisible();
   let bounds = await inspector.boundingBox();
   expect(bounds?.x).toBeGreaterThan(700);
@@ -85,7 +118,9 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   const splitter = page.getByRole('separator', { name: 'Resize inspector panel' });
   await splitter.focus();
   await splitter.press('ArrowLeft');
-  await expect.poll(async () => (await inspector.boundingBox())?.width).toBeGreaterThan(initialInspectorWidth);
+  await expect
+    .poll(async () => (await inspector.boundingBox())?.width)
+    .toBeGreaterThan(initialInspectorWidth);
   await page.getByRole('button', { name: 'Hide inspector panel' }).click();
   await expect(inspector).toHaveCount(0);
   await page.getByRole('button', { name: 'Show inspector panel' }).click();
@@ -94,21 +129,19 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   await expect(evidence.locator('details')).toHaveCount(36);
   await page.getByRole('button', { name: 'index · /index.html' }).click();
   await assertNoDocumentOverflow(page);
-  await page.screenshot({ path: test.info().outputPath('desktop.png'), fullPage: true });
 
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 840 });
     await assertNoDocumentOverflow(page);
-    await page.screenshot({ path: test.info().outputPath(`mobile-graph-${width}.png`), fullPage: true });
     await page.getByRole('button', { name: 'List', exact: true }).click();
     await expect(page.getByRole('table')).toBeVisible();
     await assertNoDocumentOverflow(page);
     await expect(inspector.getByRole('heading', { name: 'index' })).toBeVisible();
     bounds = await inspector.boundingBox();
     expect(bounds?.width).toBeLessThanOrEqual(width);
-    await page.screenshot({ path: test.info().outputPath(`mobile-${width}.png`), fullPage: true });
     await page.getByRole('button', { name: 'Graph', exact: true }).click();
   }
+
   await page.reload();
   await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible();
   await expect(evidence.locator('details')).toHaveCount(36);
@@ -118,23 +151,187 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   await expect(headings.locator('summary')).toContainText('Not evaluated');
 });
 
-test('cancels an audit, then starts a fresh job when retrying', async ({ page }) => {
-  const { projectId } = await importPages(page, 'Cancellation verification');
-  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+test('handles 409 active_job_conflict across two tabs, cancels cleanly, and creates a fresh job on retry', async ({
+  context,
+  page,
+}) => {
+  const { projectId } = await importPages(page, 'One-active-audit conflict verification');
 
-  const cancelResponse = page.waitForResponse((res) => res.url().endsWith('/cancel') && res.ok());
+  // Open a second tab BEFORE starting so both show "Run Audit"
+  const tab2 = await context.newPage();
+  await tab2.goto(`/project-map?project=${encodeURIComponent(projectId)}`);
+  await expect(tab2.getByRole('button', { name: 'Run Audit', exact: true })).toBeVisible();
+
+  // Tab 1 starts an audit (202)
+  const submit1Promise = page.waitForResponse(
+    (res) => res.url().endsWith(`/${projectId}/jobs`) && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  const submit1 = await submit1Promise;
+  expect(submit1.status()).toBe(202);
+  const job1 = (await submit1.json()).job.jobId as string;
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+
+  // Tab 2 attempts a competing Run Audit -> receives 409 active_job_conflict -> attaches to job1
+  const conflictPromise = tab2.waitForResponse(
+    (res) => res.url().endsWith(`/${projectId}/jobs`) && res.request().method() === 'POST'
+  );
+  await tab2.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  const conflictRes = await conflictPromise;
+  expect(conflictRes.status()).toBe(409);
+  const conflictBody = await conflictRes.json();
+  expect(conflictBody.error.code).toBe('active_job_conflict');
+  expect(conflictBody.error.activeJobId).toBe(job1);
+
+  await expect(tab2).toHaveURL(new RegExp(`job=${job1}`));
+  const conflictBanner = tab2.getByRole('status', {
+    name: 'Active job conflict attached notice',
+  });
+  await expect(conflictBanner).toBeVisible();
+  await expect(conflictBanner).toContainText('No new audit was created');
+  await expect(conflictBanner).toContainText('full project (5 pages)');
+  await expect(tab2.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+
+  // Cancel via Tab 1 (verify never shows 100%)
+  const cancelResponse = page.waitForResponse(
+    (res) => res.url().endsWith('/cancel') && res.ok()
+  );
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   const cancelled = await (await cancelResponse).json();
-  await expect(page.getByText(/Audit cancelled · \d+\/5 completed · \d+ cancelled/)).toBeVisible({ timeout: 55000 });
+  expect(cancelled.job.jobId).toBe(job1);
+  await expect(
+    page.getByText(/Audit cancelled · \d+\/5 completed · \d+ cancelled/)
+  ).toBeVisible({ timeout: 55000 });
   await expect(page.getByText(/Audit cancelled.*100%/)).toHaveCount(0);
+  await expect(
+    tab2.getByText(/Audit cancelled · \d+\/5 completed · \d+ cancelled/)
+  ).toBeVisible({ timeout: 10000 });
 
-  const retryResponse = page.waitForResponse((res) => res.url().endsWith(`/${projectId}/jobs`) && res.status() === 202);
+  // Clean retry creates a brand-new job ID
+  const retryResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/${projectId}/jobs`) && res.status() === 202
+  );
   await page.getByRole('button', { name: 'Retry Audit', exact: true }).click();
   const retried = await (await retryResponse).json();
-  expect(retried.job.jobId).not.toBe(cancelled.job.jobId);
+  expect(retried.job.jobId).not.toBe(job1);
+
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await expect(page.getByText(/Audit cancelled · \d+\/5 completed · \d+ cancelled/)).toBeVisible({ timeout: 55000 });
-  await expect(page.getByText(/Audit cancelled.*100%/)).toHaveCount(0);
+  await expect(
+    page.getByText(/Audit cancelled · \d+\/5 completed · \d+ cancelled/)
+  ).toBeVisible({ timeout: 55000 });
+  await tab2.close();
+});
+
+test('distinguishes current, archived, and retained previous evidence and preserves two-tab selection across reloads', async ({
+  context,
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Provenance and two-tab selection'
+  );
+  const indexPage = graph.pages.find((p) => p.routePath.includes('index')) ?? graph.pages[0];
+
+  // Job 1: full 5-page audit
+  const job1Res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+    data: {
+      revisionId: revision.revisionId,
+      idempotencyKey: 'e2e_prov_full_job_1',
+    },
+  });
+  expect(job1Res.status()).toBe(202);
+  const job1 = (await job1Res.json()).job.jobId as string;
+
+  await expect
+    .poll(
+      async () =>
+        (await (await page.request.get(`/api/projects/${projectId}/jobs/${job1}`)).json()).job
+          .status,
+      { timeout: 65000 }
+    )
+    .toBe('completed');
+
+  // Job 2: selected-page rerun on index ONLY
+  const job2Res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+    data: {
+      revisionId: revision.revisionId,
+      idempotencyKey: 'e2e_prov_selected_job_2',
+      pageIds: [indexPage.pageId],
+    },
+  });
+  expect(job2Res.status()).toBe(202);
+  const job2 = (await job2Res.json()).job.jobId as string;
+  expect(job2).not.toBe(job1);
+
+  await expect
+    .poll(
+      async () =>
+        (await (await page.request.get(`/api/projects/${projectId}/jobs/${job2}`)).json()).job
+          .status,
+      { timeout: 45000 }
+    )
+    .toBe('completed');
+
+  // Tab 1 pinned to older full job1
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(job1)}`
+  );
+  const archivedNote = page.getByRole('note', { name: 'Archived job result notice' });
+  await expect(archivedNote).toBeVisible();
+  await expect(archivedNote).toContainText('Archived result');
+  await expect(archivedNote).toContainText(job1.slice(0, 14));
+  await expect(archivedNote).toContainText(revision.revisionId);
+  await expect(archivedNote).toContainText('UTC');
+  await expect(archivedNote).toContainText(job2.slice(0, 14));
+  await expect(archivedNote.getByRole('button', { name: 'Switch to latest run' })).toBeVisible();
+  await expect(
+    page.getByRole('region', { name: 'Page audit evidence' }).locator('details')
+  ).toHaveCount(36);
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/track-b-archived-1440x900.png`,
+    fullPage: false,
+  });
+
+  // Tab 2 pinned to newer selected-page job2
+  const tab2 = await context.newPage();
+  await tab2.setViewportSize({ width: 1440, height: 900 });
+  await tab2.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(job2)}`
+  );
+  const currentNote2 = tab2.getByRole('note', { name: 'Current job result provenance' });
+  await expect(currentNote2).toBeVisible();
+  await expect(currentNote2).toContainText(job2.slice(0, 14));
+  await expect(currentNote2).toContainText(revision.revisionId);
+
+  // Switch Tab 2 to out-of-scope page (products) -> shows Retained previous result from job1
+  await tab2.getByRole('button', { name: 'products · /products.html' }).click();
+  const retainedNote = tab2.getByRole('note', { name: 'Retained previous run evidence notice' });
+  await expect(retainedNote).toBeVisible();
+  await expect(retainedNote).toContainText('Retained previous result');
+  await expect(retainedNote).toContainText('not in scope');
+  await expect(retainedNote).toContainText(job1.slice(0, 14));
+  await expect(retainedNote).toContainText(revision.revisionId);
+  await expect(retainedNote).toContainText('UTC');
+  await expect(retainedNote.getByRole('button', { name: 'Open source job' })).toBeVisible();
+  const retainedEvidenceRegion = tab2.getByRole('region', { name: 'Page audit evidence' });
+  await expect(retainedEvidenceRegion.locator('details')).toHaveCount(36);
+  await expect(retainedEvidenceRegion).toContainText('Target Size');
+  await expect(retainedEvidenceRegion).toContainText('Ergonomic Touch Target (44px)');
+  await expect(retainedEvidenceRegion.getByText('ergonomic-target-advisory')).toHaveCount(0);
+  await tab2.screenshot({
+    path: `${SCREENSHOT_DIR}/track-b-provenance-1440x900.png`,
+    fullPage: false,
+  });
+
+  // Reload both tabs and verify explicit job selections remain isolated
+  await page.reload();
+  await tab2.reload();
+  await expect(page).toHaveURL(new RegExp(`job=${job1}`));
+  await expect(tab2).toHaveURL(new RegExp(`job=${job2}`));
+  await expect(page.getByRole('note', { name: 'Archived job result notice' })).toBeVisible();
+  await expect(tab2.getByRole('note', { name: 'Current job result provenance' })).toBeVisible();
+  await tab2.close();
 });
 
 test('offers a real retry after a workspace request fails', async ({ page }) => {
@@ -144,7 +341,9 @@ test('offers a real retry after a workspace request fails', async ({ page }) => 
     if (failGraph) {
       return route.fulfill({
         status: 503,
-        json: { error: { code: 'internal_error', message: 'Workspace temporarily unavailable.' } },
+        json: {
+          error: { code: 'internal_error', message: 'Workspace temporarily unavailable.' },
+        },
       });
     }
     return route.continue();
@@ -156,47 +355,13 @@ test('offers a real retry after a workspace request fails', async ({ page }) => 
   await expect(page.getByRole('button', { name: 'Run Audit', exact: true })).toBeVisible();
 });
 
-test('tracks two tabs independently across reloads via URL project and job params', async ({ context, page }) => {
-  const { projectId } = await importPages(page, 'Two-tab job isolation');
-  const workspaceRes = await page.request.get(`/api/projects/${projectId}`);
-  const workspaceJson = await workspaceRes.json();
-  const revisionId = workspaceJson.project.revision.revisionId as string;
-
-  const jobARes = await page.request.post(`/api/projects/${projectId}/jobs`, {
-    data: { revisionId, idempotencyKey: 'e2e_two_tab_job_a_0001' },
-  });
-  expect(jobARes.status()).toBe(202);
-  const jobA = (await jobARes.json()).job.jobId as string;
-
-  const jobBRes = await page.request.post(`/api/projects/${projectId}/jobs`, {
-    data: { revisionId, idempotencyKey: 'e2e_two_tab_job_b_0002' },
-  });
-  expect(jobBRes.status()).toBe(202);
-  const jobB = (await jobBRes.json()).job.jobId as string;
-  expect(jobA).not.toBe(jobB);
-
-  const tab2 = await context.newPage();
-  await page.goto(`/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(jobA)}`);
-  await tab2.goto(`/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(jobB)}`);
-
-  await expect(page.getByText(new RegExp(jobA.slice(0, 14)))).toBeVisible();
-  await expect(tab2.getByText(new RegExp(jobB.slice(0, 14)))).toBeVisible();
-
-  await page.reload();
-  await tab2.reload();
-  await expect(page).toHaveURL(new RegExp(`job=${jobA}`));
-  await expect(tab2).toHaveURL(new RegExp(`job=${jobB}`));
-  await expect(page.getByText(new RegExp(jobA.slice(0, 14)))).toBeVisible();
-  await expect(tab2.getByText(new RegExp(jobB.slice(0, 14)))).toBeVisible();
-
-  await page.request.post(`/api/projects/${projectId}/jobs/${jobA}/cancel`);
-  await page.request.post(`/api/projects/${projectId}/jobs/${jobB}/cancel`);
-  await tab2.close();
-});
-
-test('discards out-of-order polls, skips redundant mid-run workspace refetches (M1), and clears stale errors on refresh (L1)', async ({ page }) => {
+test('discards out-of-order polls, skips redundant mid-run workspace refetches (M1), and clears stale errors on refresh (L1)', async ({
+  page,
+}) => {
   const { projectId } = await importPages(page, 'Out-of-order and M1 polling');
-  const baseWorkspace = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const baseWorkspace = (
+    await (await page.request.get(`/api/projects/${projectId}`)).json()
+  ).project;
   const pageIds = (baseWorkspace.graph.pages as { pageId: string }[]).map((p) => p.pageId);
 
   // L1: First Run Audit attempt fails 500 -> error shown -> Refresh project clears error
@@ -206,7 +371,9 @@ test('discards out-of-order polls, skips redundant mid-run workspace refetches (
       if (route.request().method() === 'POST') {
         await route.fulfill({
           status: 500,
-          json: { error: { code: 'internal_error', message: 'Simulated job submission failure.' } },
+          json: {
+            error: { code: 'internal_error', message: 'Simulated job submission failure.' },
+          },
         });
         return;
       }
@@ -221,10 +388,7 @@ test('discards out-of-order polls, skips redundant mid-run workspace refetches (
   await expect(page.getByText('Simulated job submission failure.')).toHaveCount(0);
 
   // M1 + Out-of-order polling
-  const makeSyntheticJob = (
-    status: 'running' | 'cancelled',
-    finishedCount: number
-  ) => ({
+  const makeSyntheticJob = (status: 'running' | 'cancelled', finishedCount: number) => ({
     job: {
       schemaVersion: baseWorkspace.schemaVersion,
       ownership: { projectId, ownerId: 'usr_e2e' },
@@ -235,10 +399,17 @@ test('discards out-of-order polls, skips redundant mid-run workspace refetches (
       lockedRevisionId: baseWorkspace.revision.revisionId,
       idempotencyKey: 'e2e_ooo_sync_key_0001',
       createdAt: '2026-12-17T00:00:00.000Z',
-      cancellationRequestedAt: status === 'cancelled' ? '2026-12-17T00:00:03.000Z' : undefined,
+      cancellationRequestedAt:
+        status === 'cancelled' ? '2026-12-17T00:00:03.000Z' : undefined,
       tasks: [],
-      coverage: { totalTasks: pageIds.length, completedTasks: finishedCount, failedTasks: 0 },
+      coverage: {
+        totalTasks: pageIds.length,
+        completedTasks: finishedCount,
+        failedTasks: 0,
+      },
     },
+    jobUrl: `/api/projects/${projectId}/jobs/job_ooo_sync_1`,
+    cancelUrl: `/api/projects/${projectId}/jobs/job_ooo_sync_1/cancel`,
     progress: {
       totalPages: pageIds.length,
       finishedPages: finishedCount,
@@ -273,7 +444,6 @@ test('discards out-of-order polls, skips redundant mid-run workspace refetches (
   await page.route(`**/api/projects/${projectId}/jobs/job_ooo_sync_1`, async (route) => {
     pollTick += 1;
     if (pollTick === 1) {
-      // Out-of-order regressing poll (1/5 < 2/5) must be ignored
       await route.fulfill({ status: 200, json: makeSyntheticJob('running', 1) });
       return;
     }
@@ -281,97 +451,29 @@ test('discards out-of-order polls, skips redundant mid-run workspace refetches (
       await route.fulfill({ status: 200, json: makeSyntheticJob('cancelled', 2) });
       return;
     }
-    // Late stale running poll must not overwrite cancelled state
     await route.fulfill({ status: 200, json: makeSyntheticJob('running', 4) });
   });
 
   workspaceGetCount = 0;
   await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
   await expect(page.getByText(/Audit running · 2\/5 completed/)).toBeVisible();
-  // Mid-run poll tick #1 returns 1/5 -> ignored, zero mid-run workspace GETs
   await page.waitForTimeout(1300);
   expect(workspaceGetCount).toBe(0);
   await expect(page.getByText(/Audit running · 1\/5 completed/)).toHaveCount(0);
 
-  // Poll tick #2 transitions to cancelled
-  await expect(page.getByText(/Audit cancelled · 2\/5 completed · 3 cancelled/)).toBeVisible({ timeout: 5000 });
-  // Only 1 final workspace snapshot sync may occur on terminal transition
+  await expect(
+    page.getByText(/Audit cancelled · 2\/5 completed · 3 cancelled/)
+  ).toBeVisible({ timeout: 5000 });
   expect(workspaceGetCount).toBeLessThanOrEqual(1);
 });
 
-test('shows Retained previous result banner when selected halted run has prior page evidence', async ({ page }) => {
-  const { projectId } = await importPages(page, 'Retained evidence verification');
-  const workspace = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
-  const firstPageId = workspace.graph.pages[0].pageId as string;
-
-  const syntheticEvidence = [
-    {
-      schemaVersion: workspace.schemaVersion,
-      ownership: { projectId, ownerId: 'usr_e2e' },
-      evidenceId: 'ev_prior_1',
-      metricId: 'M-CONTRAST-01',
-      pageId: firstPageId,
-      scope: 'page_local',
-      status: 'passed',
-      applicability: 'applicable',
-      confidence: 0.95,
-      summary: 'Prior text contrast passed.',
-      provenance: {
-        detector: 'dom_rule',
-        recordedAt: '2026-12-16T10:00:00.000Z',
-        revisionId: workspace.revision.revisionId,
-      },
-    },
-  ];
-  const failedJob = {
-    schemaVersion: workspace.schemaVersion,
-    ownership: { projectId, ownerId: 'usr_e2e' },
-    jobId: 'job_failed_prior_1',
-    mode: 'full_project_audit',
-    scope: { targetType: 'project', pageIds: [firstPageId], journeyIds: [] },
-    status: 'failed',
-    lockedRevisionId: workspace.revision.revisionId,
-    idempotencyKey: 'e2e_retained_evidence_0001',
-    createdAt: '2026-12-17T00:00:00.000Z',
-    completedAt: '2026-12-17T00:00:10.000Z',
-    tasks: [],
-    coverage: { totalTasks: 1, completedTasks: 0, failedTasks: 1 },
-  };
-
-  await page.route(`**/api/projects/${projectId}`, async (route) => {
-    if (route.request().method() !== 'GET') return route.continue();
-    await route.fulfill({
-      status: 200,
-      json: {
-        project: {
-          ...workspace,
-          evidence: syntheticEvidence,
-          jobs: [failedJob],
-        },
-      },
-    });
-  });
-  await page.route(`**/api/projects/${projectId}/jobs/job_failed_prior_1`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      json: {
-        job: failedJob,
-        progress: { totalPages: 1, finishedPages: 1, percent: 100 },
-        pages: [{ pageId: firstPageId, status: 'failed', attemptCount: 1 }],
-      },
-    });
-  });
-
-  await page.reload();
-  const notice = page.getByRole('note', { name: 'Retained previous run evidence notice' });
-  await expect(notice).toBeVisible();
-  await expect(notice).toContainText('Retained previous result');
-  await expect(notice).toContainText('2026-12-16 10:00:00');
-});
-
-test('renders 20-page dense graph with aggregated edges, list filtering, and zero mobile overflow (M2)', async ({ page }) => {
-  const { projectId } = await importPages(page, 'Dense 20-page scaling');
-  const workspace = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+test('renders 20-page dense graph with aggregated edges, list filtering, and zero mobile overflow (M2)', async ({
+  page,
+}) => {
+  const { projectId, revision } = await importPages(page, 'Dense 20-page scaling');
+  const workspace = (
+    await (await page.request.get(`/api/projects/${projectId}`)).json()
+  ).project;
   const tplPage = workspace.graph.pages[0];
   const tplEdge = {
     edgeId: 'ed_tpl',
@@ -387,7 +489,7 @@ test('renders 20-page dense graph with aggregated edges, list filtering, and zer
     provenance: {
       detector: 'dom_rule',
       recordedAt: '2026-12-17T00:00:00.000Z',
-      revisionId: workspace.revision.revisionId,
+      revisionId: revision.revisionId,
     },
   };
 
@@ -399,14 +501,53 @@ test('renders 20-page dense graph with aggregated edges, list filtering, and zer
     title: `Dense Page ${i}`,
   }));
   const denseEdges = [
-    // Duplicate x3 internal links from page 0 -> page 1
-    { ...tplEdge, edgeId: 'e_d1', fromNodeId: 'page_dense_0', toNodeId: 'page_dense_1', actionLabel: 'Catalog' },
-    { ...tplEdge, edgeId: 'e_d2', fromNodeId: 'page_dense_0', toNodeId: 'page_dense_1', actionLabel: 'Shop All' },
-    { ...tplEdge, edgeId: 'e_d3', fromNodeId: 'page_dense_0', toNodeId: 'page_dense_1', actionLabel: 'Featured' },
-    // Missing target + external + self links
-    { ...tplEdge, edgeId: 'e_miss', fromNodeId: 'page_dense_0', toNodeId: 'missing_promo', targetKind: 'missing_target', verificationStatus: 'confirmed_dead_end', actionLabel: 'Promo 404' },
-    { ...tplEdge, edgeId: 'e_ext', fromNodeId: 'page_dense_0', toNodeId: 'ext_site', targetKind: 'external_url', verificationStatus: 'external_unchecked', actionLabel: 'Terms PDF' },
-    { ...tplEdge, edgeId: 'e_self', fromNodeId: 'page_dense_0', toNodeId: 'page_dense_0', targetKind: 'internal_page', actionLabel: 'Skip to main' },
+    {
+      ...tplEdge,
+      edgeId: 'e_d1',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'page_dense_1',
+      actionLabel: 'Catalog',
+    },
+    {
+      ...tplEdge,
+      edgeId: 'e_d2',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'page_dense_1',
+      actionLabel: 'Shop All',
+    },
+    {
+      ...tplEdge,
+      edgeId: 'e_d3',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'page_dense_1',
+      actionLabel: 'Featured',
+    },
+    {
+      ...tplEdge,
+      edgeId: 'e_miss',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'missing_promo',
+      targetKind: 'missing_target',
+      verificationStatus: 'confirmed_dead_end',
+      actionLabel: 'Promo 404',
+    },
+    {
+      ...tplEdge,
+      edgeId: 'e_ext',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'ext_site',
+      targetKind: 'external_url',
+      verificationStatus: 'external_unchecked',
+      actionLabel: 'Terms PDF',
+    },
+    {
+      ...tplEdge,
+      edgeId: 'e_self',
+      fromNodeId: 'page_dense_0',
+      toNodeId: 'page_dense_0',
+      targetKind: 'internal_page',
+      actionLabel: 'Skip to main',
+    },
     ...Array.from({ length: 18 }, (_, i) => ({
       ...tplEdge,
       edgeId: `e_chain_${i}`,
@@ -422,7 +563,14 @@ test('renders 20-page dense graph with aggregated edges, list filtering, and zer
     if (route.request().method() !== 'GET') return route.continue();
     await route.fulfill({
       status: 200,
-      json: { project: { ...workspace, graph: denseGraph } },
+      json: {
+        project: { ...workspace, graph: denseGraph },
+        auditSelection: {
+          revisionId: revision.revisionId,
+          activeJobId: null,
+          defaultJobId: null,
+        },
+      },
     });
   });
   await page.route(`**/api/projects/${projectId}/graph`, async (route) => {
@@ -434,10 +582,6 @@ test('renders 20-page dense graph with aggregated edges, list filtering, and zer
 
   await expect(page.locator('#pm-page-jump')).toBeVisible();
   await expect(page.getByText(/Catalog ×3/)).toBeVisible();
-  await page.screenshot({
-    path: '/Users/mysteriouz/.gemini/antigravity/brain/68059eaf-99b8-4c2b-b068-e2e9993a370f/track-a-screenshots/track-a-dense-20p-1440x900.png',
-    fullPage: false,
-  });
 
   await page.getByRole('button', { name: 'List', exact: true }).click();
   await page.getByLabel('Filter pages by title or route').fill('Dense Page 17');

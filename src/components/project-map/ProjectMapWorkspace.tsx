@@ -3,8 +3,8 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import type { ProjectWorkspaceDocument } from '@/lib/project';
-import { isActiveJob, type JobResponse } from '@/lib/project-map/api';
-import { countAuditOutcomes } from '@/lib/project-map/session-state';
+import { isActiveJob, type AuditSelection, type JobResponse } from '@/lib/project-map/api';
+import { countAuditOutcomes, type ConflictNotice } from '@/lib/project-map/session-state';
 import type {
   DevPanelTabId,
   FindingScopeFilter,
@@ -33,9 +33,12 @@ import styles from './project-map.module.css';
 
 interface ProjectMapWorkspaceProps {
   document: ProjectWorkspaceDocument;
+  auditSelection?: AuditSelection;
   job?: JobResponse;
   busy: boolean;
   error?: string;
+  conflictNotice?: ConflictNotice;
+  onDismissConflict?: () => void;
   onRefresh: () => void;
   onStart: () => void;
   onCancel: () => void;
@@ -94,9 +97,12 @@ function formatJobStatusSummary(job: JobResponse): {
 
 export function ProjectMapWorkspace({
   document: initialDocument,
+  auditSelection,
   job,
   busy,
   error,
+  conflictNotice,
+  onDismissConflict,
   onRefresh,
   onStart,
   onCancel,
@@ -471,9 +477,41 @@ export function ProjectMapWorkspace({
           className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0B4A4] bg-[#FEF3F2] px-3.5 py-1.5 text-xs text-[#B42318]"
         >
           <span className="min-w-0 break-words">{error}</span>
-          <button type="button" onClick={onRefresh} className="font-semibold underline">
-            Refresh project
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {conflictNotice?.code === 'conflict' && conflictNotice.activeJobId && (
+              <button
+                type="button"
+                onClick={() =>
+                  onSelectJob(conflictNotice.activeJobUrl ?? conflictNotice.activeJobId!)
+                }
+                className="font-semibold underline"
+              >
+                Open active job ({conflictNotice.activeJobId.slice(0, 14)})
+              </button>
+            )}
+            <button type="button" onClick={onRefresh} className="font-semibold underline">
+              Refresh project
+            </button>
+          </div>
+        </div>
+      )}
+
+      {conflictNotice?.code === 'active_job_conflict' && (
+        <div
+          role="status"
+          aria-label="Active job conflict attached notice"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DDD6F3] bg-[#F5F3FC] px-3.5 py-1.5 text-xs text-[#4E3494]"
+        >
+          <span className="min-w-0 break-words">{conflictNotice.message}</span>
+          {onDismissConflict && (
+            <button
+              type="button"
+              onClick={onDismissConflict}
+              className="shrink-0 font-semibold underline"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
@@ -495,18 +533,29 @@ export function ProjectMapWorkspace({
           <span>
             {statusBanner.text} · <code className="font-mono">{job.job.jobId.slice(0, 14)}</code>
           </span>
-          {activeCount > 1 && (
-            <button
-              type="button"
-              onClick={() => {
-                setDevPanelTab('states');
-                setDevPanelOpen(true);
-              }}
-              className="font-medium underline"
-            >
-              {activeCount} active runs in queue
-            </button>
-          )}
+          <div className="flex items-center gap-3">
+            {auditSelection?.activeJobId && auditSelection.activeJobId !== job.job.jobId && (
+              <button
+                type="button"
+                onClick={() => onSelectJob(auditSelection.activeJobId!)}
+                className="font-medium text-[#4E3494] underline"
+              >
+                Active run · Open {auditSelection.activeJobId.slice(0, 14)}
+              </button>
+            )}
+            {activeCount > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDevPanelTab('states');
+                  setDevPanelOpen(true);
+                }}
+                className="font-medium underline"
+              >
+                {activeCount} active runs in queue
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -553,6 +602,7 @@ export function ProjectMapWorkspace({
             onClose={() => setDevPanelOpen(false)}
             activeTab={devPanelTab}
             onTabChange={setDevPanelTab}
+            auditSelection={auditSelection}
             job={job}
             jobs={initialDocument.jobs}
             onSelectJob={onSelectJob}
@@ -580,6 +630,7 @@ export function ProjectMapWorkspace({
             />
 
             <PageInspectorPanel
+              projectId={initialDocument.projectId}
               selectedPage={selectedPage}
               onSelectPage={handleSelectPage}
               selectedFindingId={selectedFindingId}
@@ -601,6 +652,7 @@ export function ProjectMapWorkspace({
               pages={initialDocument.graph.pages}
               selectedJob={job}
               auditPage={job?.pages.find((page) => page.pageId === selectedPage.pageId)}
+              onSelectJob={onSelectJob}
               widthPx={inspectorWidth}
             />
           </>

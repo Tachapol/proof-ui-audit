@@ -383,17 +383,33 @@ export function ProjectMapCanvas({
                 const selfCount = linkSummary?.selfLinks.length ?? 0;
 
                 const auditPage = auditPageMap.get(page.pageId);
-                const hasPriorCoverage = page.coverage.applicable > 0 || page.coverage.passed > 0 || page.coverage.failed > 0;
+                const pageIsArchived = Boolean(
+                  job &&
+                    auditPage?.status === 'completed' &&
+                    page.latestAuditCheckpoint &&
+                    page.latestAuditCheckpoint.jobId !== job.job.jobId
+                );
+                const effectiveCoverage =
+                  auditPage?.status === 'completed' && auditPage.coverage
+                    ? auditPage.coverage
+                    : page.coverage;
+                const hasPriorCoverage =
+                  Boolean(page.latestAuditCheckpoint) ||
+                  page.coverage.applicable > 0 ||
+                  page.coverage.passed > 0 ||
+                  page.coverage.failed > 0;
                 const nodeStatusTag =
                   auditPage?.status === 'running'
                     ? { label: 'Auditing…', tone: 'violet' as const }
                     : auditPage?.status === 'failed'
                       ? { label: 'Failed', tone: 'red' as const }
-                      : job && auditPage?.status !== 'completed' && hasPriorCoverage
-                        ? { label: 'Prev run', tone: 'muted' as const }
-                        : clusterDrifted
-                          ? { label: 'Drift', tone: 'amber' as const }
-                          : null;
+                      : pageIsArchived
+                        ? { label: 'Archived', tone: 'muted' as const }
+                        : job && auditPage?.status !== 'completed' && hasPriorCoverage
+                          ? { label: 'Prev run', tone: 'muted' as const }
+                          : clusterDrifted
+                            ? { label: 'Drift', tone: 'amber' as const }
+                            : null;
 
                 const actionableCue =
                   missingCount > 0
@@ -469,16 +485,16 @@ export function ProjectMapCanvas({
                         </div>
                       </div>
 
-                      <CoverageBar coverage={page.coverage} showCounts={false} />
+                      <CoverageBar coverage={effectiveCoverage} showCounts={false} />
 
                       <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
                         <span className="text-[#5E5A78]">
                           <strong className="font-semibold text-[#B42318]">
-                            {page.coverage.failed}
+                            {effectiveCoverage.failed}
                           </strong>{' '}
                           fail ·{' '}
                           <strong className="font-semibold text-[#B54708]">
-                            {page.coverage.needsReview}
+                            {effectiveCoverage.needsReview}
                           </strong>{' '}
                           rev
                         </span>
