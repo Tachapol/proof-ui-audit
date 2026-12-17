@@ -617,25 +617,36 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
         if (!rawNonText.length) execution.noCandidates.push('non-text-contrast');
 
         // 4. Measure Text Spacing candidates (capture baseline, apply minimum-preserving override, capture candidate, restore)
+        // Keep the original DOM nodes in the browser. Selectors describe the baseline
+        // for evidence, but a replacement node can have exactly the same selector.
+        const spacingTargets = await page.evaluateHandle(() => ({
+          selector: '[data-text-spacing-target="true"], [data-spacing-ambiguous="true"], [data-text-spacing-pass="true"]',
+          targets: [] as Element[],
+        }));
         try {
-          const baselineData = await page.evaluate(() => {
-            const targets = Array.from(
-              document.querySelectorAll(
-                '[data-text-spacing-target="true"], [data-spacing-ambiguous="true"], [data-text-spacing-pass="true"]'
-              )
-            );
-            const list: any[] = [];
+          const baselineData = await spacingTargets.evaluate(({ selector, targets }) => {
+            const list = [];
 
             function getSelector(el: Element): string {
-              if (el.id) return `#${el.id}`;
-              return el.tagName.toLowerCase();
+              const parts: string[] = [];
+              for (let node: Element | null = el; node; node = node.parentElement) {
+                const id = node.id && `#${CSS.escape(node.id)}`;
+                if (id && document.querySelectorAll(id).length === 1) {
+                  parts.unshift(id);
+                  break;
+                }
+                const index = node.parentElement ? Array.from(node.parentElement.children).indexOf(node) + 1 : 1;
+                parts.unshift(`${CSS.escape(node.localName)}:nth-child(${index})`);
+              }
+              return parts.join(' > ');
             }
 
             const docEl = document.documentElement;
             const docScrollW = docEl.scrollWidth;
             const docClientW = docEl.clientWidth;
 
-            for (const el of targets) {
+            for (const el of document.querySelectorAll(selector)) {
+              targets.push(el);
               const rect = el.getBoundingClientRect();
               const style = window.getComputedStyle(el);
               const isClipped =
@@ -738,24 +749,20 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
             // Brief wait for style re-layout
             await page.waitForTimeout(100);
 
-            const candidateData = await page.evaluate(() => {
-              const targets = Array.from(
-                document.querySelectorAll(
-                  '[data-text-spacing-target="true"], [data-spacing-ambiguous="true"], [data-text-spacing-pass="true"]'
-                )
-              );
-              const list: any[] = [];
-
-              function getSelector(el: Element): string {
-                if (el.id) return `#${el.id}`;
-                return el.tagName.toLowerCase();
-              }
+            const candidateData = await spacingTargets.evaluate(({ targets, selector }) => {
+              const remaining = new Set(document.querySelectorAll(selector));
+              const list = [];
 
               const docEl = document.documentElement;
               const docScrollW = docEl.scrollWidth;
               const docClientW = docEl.clientWidth;
 
+              // Consume each live target once, retaining baseline order even after a DOM reorder.
               for (const el of targets) {
+                if (!remaining.delete(el)) {
+                  list.push(null);
+                  continue;
+                }
                 const rect = el.getBoundingClientRect();
                 const style = window.getComputedStyle(el);
                 const isClipped =
@@ -791,7 +798,6 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
                 }
 
                 list.push({
-                  selector: getSelector(el),
                   docScrollW,
                   docClientW,
                   isControlObscured,
@@ -810,16 +816,17 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
                 });
               }
 
-              return list;
+              return { list, unmatched: remaining.size };
             });
 
-            // Match and evaluate each candidate
-            for (const base of baselineData) {
-              const cand = candidateData.find((c) => c.selector === base.selector);
-              if (!cand) {
-                execution.errors['text-spacing'] = 'An override measurement was missing for a baseline target.';
-                continue;
-              }
+            const missing = candidateData.list.filter((entry) => !entry).length;
+            if (missing || candidateData.unmatched) {
+              execution.errors['text-spacing'] =
+                `Text-spacing targets changed during override (${missing} missing, ${candidateData.unmatched} new).`;
+            }
+            for (const [index, base] of baselineData.entries()) {
+              const cand = candidateData.list[index];
+              if (!cand) continue;
 
               const isNewDocOverflow =
                 base.docScrollW <= base.docClientW + 1.0 &&
@@ -851,6 +858,7 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
           if (!execution.errors['text-spacing']) execution.completed.push('text-spacing');
           if (!baselineData.length) execution.noCandidates.push('text-spacing');
         } finally {
+          await spacingTargets.dispose().catch(() => {});
           // Guaranteed complete restoration: reset modified styles & clear state
           await page.evaluate(() => {
             const modified = (window as any).__proofui_spacing_modified || [];
