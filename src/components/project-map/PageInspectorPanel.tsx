@@ -17,7 +17,10 @@ import { CHECKLIST_METRICS, type ChecklistItemResult } from '@/lib/checklist/typ
 import { getPageResult, type JobResponse, type PageResult } from '@/lib/project-map/api';
 import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
 import {
+  bindEvidenceRecordsToCheckpoint,
+  matchesAuditCheckpoint,
   resolveEvidenceProvenance,
+  type BoundEvidenceResolution,
   type EvidenceProvenanceMode,
 } from '@/lib/project-map/session-state';
 import type {
@@ -196,16 +199,53 @@ export function PageInspectorPanel({
   const [checkpointRetry, setCheckpointRetry] = useState(0);
   const checkpointSeqRef = useRef(0);
 
-  const resultsUrl = auditPage?.resultsUrl;
-  const revisionId = auditPage?.checkpoint?.revisionId ?? selectedJob?.job.lockedRevisionId ?? '';
-  const jobId = auditPage?.checkpoint?.jobId ?? selectedJob?.job.jobId ?? '';
-  const completedAtKey = auditPage?.checkpoint?.completedAt ?? '';
-  const checkpointCacheKey = resultsUrl
-    ? `${projectId}:${revisionId}:${jobId}:${selectedPage.pageId}:${completedAtKey}`
+  // Determine provenance and whether workspace evidence already satisfies the expected
+  // immutable checkpoint tuple `(jobId, revisionId, completedAt)` before fetching.
+  const baseProvenance = useMemo(
+    () =>
+      resolveEvidenceProvenance({
+        page: selectedPage,
+        selectedJob,
+        auditPage,
+        pageEvidence,
+      }),
+    [selectedPage, selectedJob, auditPage, pageEvidence]
+  );
+
+  const preliminaryBinding = useMemo(
+    () =>
+      bindEvidenceRecordsToCheckpoint({
+        projectId,
+        pageId: selectedPage.pageId,
+        provenanceMode: baseProvenance.mode,
+        expectedCheckpoint: baseProvenance.expectedCheckpoint,
+        resultsUrl: auditPage?.resultsUrl,
+        workspaceEvidence: pageEvidence,
+      }),
+    [
+      projectId,
+      selectedPage.pageId,
+      baseProvenance.mode,
+      baseProvenance.expectedCheckpoint,
+      auditPage?.resultsUrl,
+      pageEvidence,
+    ]
+  );
+
+  const fetchUrl =
+    preliminaryBinding.status === 'needs_checkpoint_fetch'
+      ? preliminaryBinding.fetchUrl
+      : undefined;
+  const expectedCp = baseProvenance.expectedCheckpoint;
+  const revisionId = expectedCp?.revisionId ?? selectedJob?.job.lockedRevisionId ?? '';
+  const jobId = expectedCp?.jobId ?? selectedJob?.job.jobId ?? '';
+  const completedAtKey = expectedCp?.completedAt ?? '';
+  const checkpointCacheKey = fetchUrl
+    ? `${projectId}:${revisionId}:${jobId}:${selectedPage.pageId}:${completedAtKey}:${fetchUrl}`
     : '';
 
   useEffect(() => {
-    if (!resultsUrl || !checkpointCacheKey) {
+    if (!fetchUrl || !checkpointCacheKey) {
       setCheckpointState({ cacheKey: '', loading: false });
       return;
     }
@@ -220,12 +260,23 @@ export function PageInspectorPanel({
     const seq = ++checkpointSeqRef.current;
     setCheckpointState({ cacheKey: checkpointCacheKey, loading: true });
 
-    getPageResult(resultsUrl, controller.signal)
+    getPageResult(fetchUrl, controller.signal)
       .then((result) => {
-        if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
-          cachePageCheckpoint(checkpointCacheKey, result);
-          setCheckpointState({ cacheKey: checkpointCacheKey, result, loading: false });
+        if (controller.signal.aborted || seq !== checkpointSeqRef.current) return;
+        if (
+          result.pageId !== selectedPage.pageId ||
+          (expectedCp && result.checkpoint && !matchesAuditCheckpoint(result.checkpoint, expectedCp))
+        ) {
+          setCheckpointState({
+            cacheKey: checkpointCacheKey,
+            error:
+              'Checkpoint response did not match the expected page, job, revision, or completion timestamp.',
+            loading: false,
+          });
+          return;
         }
+        cachePageCheckpoint(checkpointCacheKey, result);
+        setCheckpointState({ cacheKey: checkpointCacheKey, result, loading: false });
       })
       .catch((error: Error) => {
         if (!controller.signal.aborted && seq === checkpointSeqRef.current) {
@@ -238,24 +289,18 @@ export function PageInspectorPanel({
       });
 
     return () => controller.abort();
-  }, [resultsUrl, checkpointCacheKey, checkpointRetry]);
+  }, [fetchUrl, checkpointCacheKey, checkpointRetry, selectedPage.pageId, expectedCp]);
 
   const activeCheckpointResult =
     checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
       ? checkpointState.result
-      : checkpointCacheKey
+      : checkpointCacheKey && checkpointRetry === 0
         ? pageCheckpointCache.get(checkpointCacheKey)
         : undefined;
   const activeCheckpointError =
     checkpointCacheKey && checkpointState.cacheKey === checkpointCacheKey
       ? checkpointState.error
       : undefined;
-  const activeCheckpointLoading =
-    Boolean(checkpointCacheKey) &&
-    !activeCheckpointResult &&
-    !activeCheckpointError &&
-    checkpointState.loading;
-
   const provenance = useMemo(
     () =>
       resolveEvidenceProvenance({
@@ -267,6 +312,37 @@ export function PageInspectorPanel({
       }),
     [selectedPage, selectedJob, auditPage, pageEvidence, activeCheckpointResult?.checkpoint]
   );
+
+  const boundEvidence = useMemo(
+    () =>
+      bindEvidenceRecordsToCheckpoint({
+        projectId,
+        pageId: selectedPage.pageId,
+        provenanceMode: provenance.mode,
+        expectedCheckpoint: provenance.expectedCheckpoint,
+        resultsUrl: auditPage?.resultsUrl,
+        workspaceEvidence: pageEvidence,
+        pageResult: activeCheckpointResult,
+        pageResultError: activeCheckpointError,
+      }),
+    [
+      projectId,
+      selectedPage.pageId,
+      provenance.mode,
+      provenance.expectedCheckpoint,
+      auditPage?.resultsUrl,
+      pageEvidence,
+      activeCheckpointResult,
+      activeCheckpointError,
+    ]
+  );
+
+  const activeCheckpointLoading =
+    boundEvidence.status === 'needs_checkpoint_fetch' ||
+    (Boolean(checkpointCacheKey) &&
+      !activeCheckpointResult &&
+      !activeCheckpointError &&
+      checkpointState.loading);
 
   const effectiveCoverage =
     provenance.mode === 'current_result' || provenance.mode === 'archived_result'
@@ -658,12 +734,11 @@ export function PageInspectorPanel({
               {/* Section A: Granular Page Audit Checks (36 Metrics) */}
               <PageAuditEvidence
                 key={`${selectedPage.pageId}:${jobId}:${checkpointCacheKey}`}
-                workspaceEvidence={pageEvidence}
                 activeJobId={jobId || undefined}
                 provenanceMode={provenance.mode}
+                boundEvidence={boundEvidence}
                 checkpoint={activeCheckpointResult}
                 checkpointLoading={activeCheckpointLoading}
-                checkpointError={activeCheckpointError}
                 onRetryCheckpoint={() => setCheckpointRetry((count) => count + 1)}
               />
 
@@ -1025,94 +1100,63 @@ export function PageInspectorPanel({
 type MetricFilter = 'actionable' | 'all' | 'fail' | 'needsReview' | 'pass' | 'notApplicable';
 
 function PageAuditEvidence({
-  workspaceEvidence,
   activeJobId,
   provenanceMode,
+  boundEvidence,
   checkpoint,
   checkpointLoading,
-  checkpointError,
   onRetryCheckpoint,
 }: {
-  workspaceEvidence: EvidenceRecord[];
   activeJobId?: string;
   provenanceMode: EvidenceProvenanceMode;
+  boundEvidence: BoundEvidenceResolution;
   checkpoint?: PageResult;
   checkpointLoading: boolean;
-  checkpointError?: string;
   onRetryCheckpoint: () => void;
 }) {
   const [metricFilter, setMetricFilter] = useState<MetricFilter>('all');
 
-  const jobScopedEvidence = useMemo(() => {
-    if (provenanceMode === 'current_result' || provenanceMode === 'archived_result') {
-      if (checkpoint?.evidence && checkpoint.evidence.length > 0) {
-        return checkpoint.evidence;
-      }
-      if (checkpoint?.evidence === null) {
-        // Legacy result without per-job evidence array: render from summary items cleanly
-        return [];
-      }
-      if (
-        provenanceMode === 'current_result' &&
-        activeJobId &&
-        workspaceEvidence.some((item) => item.auditCheckpoint?.jobId === activeJobId)
-      ) {
-        return workspaceEvidence.filter(
-          (item) => item.auditCheckpoint?.jobId === activeJobId
-        );
-      }
-      return [];
-    }
-    if (provenanceMode === 'retained_previous_evidence') {
-      return workspaceEvidence;
-    }
-    return [];
-  }, [provenanceMode, checkpoint, activeJobId, workspaceEvidence]);
-
   const sortedEvidence = useMemo(() => {
+    if (boundEvidence.status !== 'bound') return [];
     const metrics = new Map(checkpoint?.summary.items.map((item) => [item.id, item]));
-    const allowSummaryFallback =
-      jobScopedEvidence.length === 0 &&
-      (provenanceMode === 'current_result' || provenanceMode === 'archived_result') &&
-      Boolean(checkpoint?.summary.items.length);
-
-    const rows = !allowSummaryFallback
-      ? jobScopedEvidence.map((item) => ({
-          key: `${activeJobId ?? 'latest'}:${item.evidenceId}`,
-          metricId: item.metricId,
-          status: item.status,
-          applicability: item.applicability,
-          measuredSummary: item.measuredSummary,
-          notEvaluatedReason: item.notEvaluatedReason,
-          selector: item.selector,
-          observed: item.observed,
-          metric: metrics.get(item.metricId),
-          catalogDef: METRIC_CATALOG_BY_ID.get(item.metricId),
-        }))
-      : (checkpoint?.summary.items ?? []).map((metric) => ({
-          key: `${activeJobId ?? 'latest'}:chk_${metric.id}`,
-          metricId: metric.id,
-          status:
-            metric.status === 'fail'
-              ? ('failed' as const)
-              : metric.status === 'needsReview'
-                ? ('needs_review' as const)
-                : metric.status === 'notEvaluated'
-                  ? ('not_evaluated' as const)
-                  : metric.status === 'notApplicable'
-                    ? ('not_applicable' as const)
-                    : ('passed' as const),
-          applicability:
-            metric.status === 'notApplicable'
-              ? ('not_applicable' as const)
-              : ('applicable' as const),
-          measuredSummary: metric.measuredSummary,
-          notEvaluatedReason: undefined,
-          selector: metric.rawSelectors?.[0],
-          observed: undefined,
-          metric,
-          catalogDef: METRIC_CATALOG_BY_ID.get(metric.id),
-        }));
+    const rows =
+      !boundEvidence.isLegacySummaryOnly
+        ? boundEvidence.records.map((item) => ({
+            key: `${activeJobId ?? 'latest'}:${item.evidenceId}`,
+            metricId: item.metricId,
+            status: item.status,
+            applicability: item.applicability,
+            measuredSummary: item.measuredSummary,
+            notEvaluatedReason: item.notEvaluatedReason,
+            selector: item.selector,
+            observed: item.observed,
+            metric: metrics.get(item.metricId),
+            catalogDef: METRIC_CATALOG_BY_ID.get(item.metricId),
+          }))
+        : (boundEvidence.summaryItems ?? []).map((metric) => ({
+            key: `${activeJobId ?? 'latest'}:chk_${metric.id}`,
+            metricId: metric.id,
+            status:
+              metric.status === 'fail'
+                ? ('failed' as const)
+                : metric.status === 'needsReview'
+                  ? ('needs_review' as const)
+                  : metric.status === 'notEvaluated'
+                    ? ('not_evaluated' as const)
+                    : metric.status === 'notApplicable'
+                      ? ('not_applicable' as const)
+                      : ('passed' as const),
+            applicability:
+              metric.status === 'notApplicable'
+                ? ('not_applicable' as const)
+                : ('applicable' as const),
+            measuredSummary: metric.measuredSummary,
+            notEvaluatedReason: undefined,
+            selector: metric.rawSelectors?.[0],
+            observed: undefined,
+            metric,
+            catalogDef: METRIC_CATALOG_BY_ID.get(metric.id),
+          }));
 
     return rows
       .sort((a, b) => {
@@ -1144,14 +1188,16 @@ function PageAuditEvidence({
         if (metricFilter === 'actionable') return effStatus === 'fail' || effStatus === 'needsReview';
         return effStatus === metricFilter;
       });
-  }, [jobScopedEvidence, provenanceMode, checkpoint, activeJobId, metricFilter]);
+  }, [boundEvidence, checkpoint, activeJobId, metricFilter]);
 
   const totalCount =
-    jobScopedEvidence.length > 0
-      ? jobScopedEvidence.length
-      : provenanceMode === 'current_result' || provenanceMode === 'archived_result'
-        ? (checkpoint?.summary.items.length ?? 0)
-        : 0;
+    boundEvidence.status === 'bound'
+      ? boundEvidence.isLegacySummaryOnly
+        ? (boundEvidence.summaryItems?.length ?? 0)
+        : boundEvidence.records.length
+      : 0;
+  const unavailableError =
+    boundEvidence.status === 'unavailable' ? boundEvidence.reason : undefined;
 
   return (
     <section className="space-y-2 py-2.5" aria-label="Page audit evidence">
@@ -1170,7 +1216,7 @@ function PageAuditEvidence({
         </span>
       </div>
 
-      {checkpoint?.evidence === null && (
+      {boundEvidence.status === 'bound' && boundEvidence.isLegacySummaryOnly && (
         <p className="px-4 text-[11px] text-[#5E5A78]">
           Legacy job result predates per-job evidence arrays; displaying recorded metric summaries.
         </p>
@@ -1219,16 +1265,16 @@ function PageAuditEvidence({
         </p>
       )}
 
-      {checkpointError && (
+      {unavailableError && !checkpointLoading && (
         <div role="alert" className="px-4 text-xs text-[#B42318]">
-          {checkpointError}{' '}
+          {unavailableError}{' '}
           <button type="button" className="underline" onClick={onRetryCheckpoint}>
             Retry page results
           </button>
         </div>
       )}
 
-      {checkpointLoading && totalCount === 0 ? null : totalCount === 0 ? (
+      {checkpointLoading || unavailableError ? null : totalCount === 0 ? (
         <p className="px-4 text-xs text-[#5E5A78]">No page audit evidence has been recorded.</p>
       ) : sortedEvidence.length === 0 ? (
         <p className="px-4 text-xs text-[#5E5A78]">

@@ -8,9 +8,11 @@ import type {
 import {
   isActiveJob,
   isTerminalJob,
+  jobPath,
   normalizeSameOriginLocation,
   type AuditSelection,
   type JobResponse,
+  type PageResult,
 } from './api';
 
 export type EvidenceOrigin =
@@ -32,7 +34,28 @@ export interface EvidenceProvenanceInfo {
   isLegacyUnknownProvenance: boolean;
   newerJobId?: string;
   newerCompletedAt?: string;
+  expectedCheckpoint?: AuditCheckpoint;
 }
+
+export type BoundEvidenceResolution =
+  | {
+      status: 'bound';
+      records: EvidenceRecord[];
+      summaryItems?: PageResult['summary']['items'];
+      checkpoint?: AuditCheckpoint | null;
+      isLegacySummaryOnly: boolean;
+      isLegacyUnknownProvenance: boolean;
+    }
+  | {
+      status: 'needs_checkpoint_fetch';
+      fetchUrl: string;
+      expectedCheckpoint?: AuditCheckpoint;
+    }
+  | {
+      status: 'unavailable';
+      reason: string;
+      fetchUrl?: string;
+    };
 
 export interface AuditOutcomeCounts {
   total: number;
@@ -95,8 +118,9 @@ export function formatActiveJobConflictMessage(jobResponse: JobResponse): string
 
 /**
  * Resolves which job should be inspected when loading a project.
- * Respects explicit URL/tab selections on the current revision first, then backend
- * `auditSelection`, then FIFO active queue order.
+ * Reconciled lost-submission recovery takes highest priority on the matching revision,
+ * followed by explicit URL/tab selections on the current revision, backend `auditSelection`,
+ * and FIFO active queue order.
  */
 export function pickDeterministicFallbackJob(
   jobs: ProjectJobRecord[],
@@ -104,12 +128,21 @@ export function pickDeterministicFallbackJob(
   options?: {
     revisionId?: string;
     auditSelection?: AuditSelection;
+    reconciledJobId?: string;
   }
 ): ProjectJobRecord | undefined {
   const revisionId = options?.revisionId;
   const auditSelection = options?.auditSelection;
+  const reconciledJobId = options?.reconciledJobId;
   const matchesRevision = (job: ProjectJobRecord) =>
     !revisionId || job.lockedRevisionId === revisionId;
+
+  if (reconciledJobId) {
+    const recovered = jobs.find(
+      (item) => item.jobId === reconciledJobId && matchesRevision(item)
+    );
+    if (recovered) return recovered;
+  }
 
   for (const preferredId of preferredJobIds) {
     if (!preferredId) continue;
@@ -144,6 +177,18 @@ export function pickDeterministicFallbackJob(
     const bTime = b.completedAt ?? b.createdAt;
     return bTime.localeCompare(aTime);
   })[0];
+}
+
+export function matchesAuditCheckpoint(
+  actual: AuditCheckpoint | null | undefined,
+  expected: AuditCheckpoint
+): boolean {
+  if (!actual) return false;
+  return (
+    actual.jobId === expected.jobId &&
+    actual.revisionId === expected.revisionId &&
+    actual.completedAt === expected.completedAt
+  );
 }
 
 function isNewerOrEqualCheckpoint(
@@ -248,7 +293,7 @@ export function resolveEvidenceOrigin(input: {
  * Classifies per-page evidence provenance per H3 backend contract:
  * - `current_result`: selected job holds a committed checkpoint matching latest page checkpoint
  * - `archived_result`: selected job holds a committed checkpoint superseded by a newer job
- * - `retained_previous_evidence`: selected job has no checkpoint for this page, falling back to latest project evidence
+ * - `retained_previous_evidence`: selected job has no checkpoint for this page, falling back to latest checkpoint/evidence
  * - `never_audited`: no committed checkpoint or retained evidence exists for this page
  */
 export function resolveEvidenceProvenance(input: {
@@ -299,6 +344,7 @@ export function resolveEvidenceProvenance(input: {
         isLegacyUnknownProvenance: !resolvedCheckpoint,
         newerJobId: latestCp.jobId,
         newerCompletedAt: latestCp.completedAt,
+        expectedCheckpoint: resolvedCheckpoint,
       };
     }
 
@@ -308,20 +354,44 @@ export function resolveEvidenceProvenance(input: {
       revisionId,
       completedAt,
       isLegacyUnknownProvenance: !resolvedCheckpoint,
+      expectedCheckpoint: resolvedCheckpoint,
     };
   }
 
-  const retainedCheckpoint =
-    page.latestAuditCheckpoint ??
-    pageEvidence.find((ev) => ev.auditCheckpoint)?.auditCheckpoint;
-
-  if (retainedCheckpoint) {
+  if (page.latestAuditCheckpoint) {
+    const cp = page.latestAuditCheckpoint;
     return {
       mode: 'retained_previous_evidence',
-      sourceJobId: retainedCheckpoint.jobId,
-      revisionId: retainedCheckpoint.revisionId,
-      completedAt: retainedCheckpoint.completedAt,
+      sourceJobId: cp.jobId,
+      revisionId: cp.revisionId,
+      completedAt: cp.completedAt,
       isLegacyUnknownProvenance: false,
+      expectedCheckpoint: cp,
+    };
+  }
+
+  const evidenceCheckpoints = pageEvidence
+    .map((ev) => ev.auditCheckpoint)
+    .filter((cp): cp is AuditCheckpoint => Boolean(cp));
+
+  if (evidenceCheckpoints.length > 0) {
+    const first = evidenceCheckpoints[0];
+    const uniform =
+      evidenceCheckpoints.length === pageEvidence.length &&
+      evidenceCheckpoints.every((cp) => matchesAuditCheckpoint(cp, first));
+    if (uniform) {
+      return {
+        mode: 'retained_previous_evidence',
+        sourceJobId: first.jobId,
+        revisionId: first.revisionId,
+        completedAt: first.completedAt,
+        isLegacyUnknownProvenance: false,
+        expectedCheckpoint: first,
+      };
+    }
+    return {
+      mode: 'retained_previous_evidence',
+      isLegacyUnknownProvenance: true,
     };
   }
 
@@ -344,6 +414,214 @@ export function resolveEvidenceProvenance(input: {
   };
 }
 
+/**
+ * Strictly binds displayed evidence records to their actual job, revision, page, and
+ * checkpoint completion timestamp so stale workspace records are never relabeled under
+ * newer checkpoint metadata.
+ */
+export function bindEvidenceRecordsToCheckpoint(input: {
+  projectId: string;
+  pageId: string;
+  provenanceMode: EvidenceProvenanceMode;
+  expectedCheckpoint?: AuditCheckpoint;
+  resultsUrl?: string;
+  workspaceEvidence: EvidenceRecord[];
+  pageResult?: PageResult;
+  pageResultError?: string;
+}): BoundEvidenceResolution {
+  const {
+    projectId,
+    pageId,
+    provenanceMode,
+    expectedCheckpoint,
+    resultsUrl,
+    workspaceEvidence,
+    pageResult,
+    pageResultError,
+  } = input;
+
+  if (provenanceMode === 'never_audited') {
+    return {
+      status: 'bound',
+      records: [],
+      isLegacySummaryOnly: false,
+      isLegacyUnknownProvenance: false,
+    };
+  }
+
+  const normalizedResultsUrl = normalizeSameOriginLocation(resultsUrl);
+  const fetchUrl =
+    normalizedResultsUrl ??
+    (expectedCheckpoint
+      ? `${jobPath(projectId, expectedCheckpoint.jobId)}/results/${encodeURIComponent(pageId)}`
+      : undefined);
+
+  const validatePageResult = (result: PageResult): BoundEvidenceResolution => {
+    if (result.pageId !== pageId) {
+      return {
+        status: 'unavailable',
+        reason: `Returned checkpoint belongs to page ${result.pageId} instead of ${pageId}.`,
+        fetchUrl,
+      };
+    }
+
+    if (
+      expectedCheckpoint &&
+      result.checkpoint &&
+      !matchesAuditCheckpoint(result.checkpoint, expectedCheckpoint)
+    ) {
+      return {
+        status: 'unavailable',
+        reason: 'Returned checkpoint metadata does not match the expected job, revision, or completion timestamp.',
+        fetchUrl,
+      };
+    }
+
+    if (result.evidence === null) {
+      return {
+        status: 'bound',
+        records: [],
+        summaryItems: result.summary.items,
+        checkpoint: result.checkpoint,
+        isLegacySummaryOnly: true,
+        isLegacyUnknownProvenance: !result.checkpoint,
+      };
+    }
+
+    if (Array.isArray(result.evidence)) {
+      const targetCp = expectedCheckpoint ?? result.checkpoint ?? undefined;
+      for (const item of result.evidence) {
+        if (item.pageId !== pageId) {
+          return {
+            status: 'unavailable',
+            reason: `Returned evidence belongs to page ${item.pageId} instead of ${pageId}.`,
+            fetchUrl,
+          };
+        }
+        if (targetCp && !matchesAuditCheckpoint(item.auditCheckpoint, targetCp)) {
+          return {
+            status: 'unavailable',
+            reason:
+              'Returned checkpoint evidence does not match the expected job, revision, and completion timestamp.',
+            fetchUrl,
+          };
+        }
+      }
+      return {
+        status: 'bound',
+        records: result.evidence,
+        summaryItems: result.summary.items,
+        checkpoint: result.checkpoint,
+        isLegacySummaryOnly: false,
+        isLegacyUnknownProvenance: !result.checkpoint,
+      };
+    }
+
+    return {
+      status: 'unavailable',
+      reason: 'Checkpoint response omitted attributable per-job evidence records.',
+      fetchUrl,
+    };
+  };
+
+  if (provenanceMode === 'current_result' || provenanceMode === 'archived_result') {
+    if (pageResult) {
+      return validatePageResult(pageResult);
+    }
+    if (pageResultError) {
+      return {
+        status: 'unavailable',
+        reason: pageResultError,
+        fetchUrl,
+      };
+    }
+    if (fetchUrl) {
+      return {
+        status: 'needs_checkpoint_fetch',
+        fetchUrl,
+        expectedCheckpoint,
+      };
+    }
+    return {
+      status: 'unavailable',
+      reason: 'Checkpoint result URL is unavailable for the selected job.',
+    };
+  }
+
+  // retained_previous_evidence
+  const pageScoped = workspaceEvidence.filter((item) => item.pageId === pageId);
+
+  if (expectedCheckpoint) {
+    if (
+      pageScoped.length > 0 &&
+      pageScoped.every((item) => matchesAuditCheckpoint(item.auditCheckpoint, expectedCheckpoint))
+    ) {
+      return {
+        status: 'bound',
+        records: pageScoped,
+        checkpoint: expectedCheckpoint,
+        isLegacySummaryOnly: false,
+        isLegacyUnknownProvenance: false,
+      };
+    }
+
+    if (pageResult) {
+      return validatePageResult(pageResult);
+    }
+    if (pageResultError) {
+      return {
+        status: 'unavailable',
+        reason: pageResultError,
+        fetchUrl,
+      };
+    }
+    if (fetchUrl) {
+      return {
+        status: 'needs_checkpoint_fetch',
+        fetchUrl,
+        expectedCheckpoint,
+      };
+    }
+    return {
+      status: 'unavailable',
+      reason:
+        'Workspace evidence does not match the latest committed checkpoint and no immutable checkpoint URL is available.',
+    };
+  }
+
+  // Legacy workspace snapshot with no `latestAuditCheckpoint`
+  const withCp = pageScoped.filter((item) => Boolean(item.auditCheckpoint));
+  if (withCp.length > 0 && withCp.length !== pageScoped.length) {
+    return {
+      status: 'unavailable',
+      reason: 'Retained workspace evidence mixes attributable and legacy records.',
+    };
+  }
+  if (withCp.length > 0) {
+    const firstCp = withCp[0].auditCheckpoint!;
+    if (!withCp.every((item) => matchesAuditCheckpoint(item.auditCheckpoint, firstCp))) {
+      return {
+        status: 'unavailable',
+        reason: 'Retained workspace evidence contains conflicting checkpoint metadata.',
+      };
+    }
+    return {
+      status: 'bound',
+      records: pageScoped,
+      checkpoint: firstCp,
+      isLegacySummaryOnly: false,
+      isLegacyUnknownProvenance: false,
+    };
+  }
+
+  return {
+    status: 'bound',
+    records: pageScoped,
+    isLegacySummaryOnly: false,
+    isLegacyUnknownProvenance: true,
+  };
+}
+
 export interface ProjectSessionState {
   projectId: string;
   document?: ProjectWorkspaceDocument;
@@ -359,6 +637,9 @@ export interface ProjectSessionState {
   conflictNotice?: ConflictNotice;
   latestLoadSeq: number;
   latestPollSeq: number;
+  latestSeq: number;
+  selectionEpoch: number;
+  pollResumeNonce: number;
 }
 
 export type ProjectSessionAction =
@@ -370,6 +651,7 @@ export type ProjectSessionAction =
   | {
       type: 'LOAD_SUCCEEDED';
       seq: number;
+      selectionEpoch?: number;
       projectId: string;
       document: ProjectWorkspaceDocument;
       auditSelection?: AuditSelection;
@@ -382,21 +664,35 @@ export type ProjectSessionAction =
   | {
       type: 'LOAD_FAILED';
       seq: number;
+      selectionEpoch?: number;
       projectId: string;
       message: string;
     }
   | {
       type: 'POLL_SUCCEEDED';
       seq: number;
+      selectionEpoch?: number;
       projectId: string;
       job: JobResponse;
     }
   | {
       type: 'POLL_FAILED';
       seq: number;
+      selectionEpoch?: number;
       projectId: string;
       jobId: string;
       message: string;
+    }
+  | {
+      type: 'TERMINAL_SYNC_SUCCEEDED';
+      seq: number;
+      selectionEpoch?: number;
+      projectId: string;
+      document: ProjectWorkspaceDocument;
+      auditSelection?: AuditSelection;
+      job: JobResponse;
+      pollUrl?: string;
+      cancelUrl?: string;
     }
   | {
       type: 'MUTATE_STARTED';
@@ -404,19 +700,27 @@ export type ProjectSessionAction =
     }
   | {
       type: 'MUTATE_SUCCEEDED';
+      seq?: number;
+      selectionEpoch?: number;
       projectId: string;
+      document?: ProjectWorkspaceDocument;
+      auditSelection?: AuditSelection;
       job: JobResponse;
       pollUrl?: string;
       cancelUrl?: string;
     }
   | {
       type: 'MUTATE_FAILED';
+      seq?: number;
+      selectionEpoch?: number;
       projectId: string;
       message: string;
       conflict?: ConflictNotice;
     }
   | {
       type: 'ACTIVE_CONFLICT_ATTACHED';
+      seq?: number;
+      selectionEpoch?: number;
       projectId: string;
       job: JobResponse;
       pollUrl?: string;
@@ -429,10 +733,23 @@ export type ProjectSessionAction =
     }
   | {
       type: 'SELECT_JOB';
+      seq?: number;
+      selectionEpoch?: number;
       projectId: string;
       job: JobResponse;
       pollUrl?: string;
       cancelUrl?: string;
+    }
+  | {
+      type: 'SELECT_JOB_FAILED';
+      seq?: number;
+      selectionEpoch?: number;
+      projectId: string;
+      message: string;
+    }
+  | {
+      type: 'RESUME_POLLING';
+      projectId: string;
     };
 
 export function createInitialSessionState(
@@ -445,6 +762,9 @@ export function createInitialSessionState(
     busy: false,
     latestLoadSeq: 0,
     latestPollSeq: 0,
+    latestSeq: 0,
+    selectionEpoch: 0,
+    pollResumeNonce: 0,
   };
 }
 
@@ -505,7 +825,13 @@ export function projectSessionReducer(
       return createInitialSessionState(action.projectId, action.preferredJobId);
 
     case 'LOAD_SUCCEEDED': {
-      if (action.projectId !== state.projectId || action.seq < state.latestLoadSeq) {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        action.seq < state.latestLoadSeq ||
+        action.seq < state.latestSeq
+      ) {
         return state;
       }
 
@@ -535,6 +861,8 @@ export function projectSessionReducer(
       return {
         ...state,
         latestLoadSeq: action.seq,
+        latestSeq: action.seq,
+        selectionEpoch: epoch,
         document: nextDoc,
         auditSelection: syncAuditSelectionWithJob(
           action.auditSelection ?? state.auditSelection,
@@ -555,19 +883,29 @@ export function projectSessionReducer(
       };
     }
 
-    case 'LOAD_FAILED':
-      if (action.projectId !== state.projectId || action.seq < state.latestLoadSeq) {
+    case 'LOAD_FAILED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        action.seq < state.latestLoadSeq ||
+        action.seq < state.latestSeq
+      ) {
         return state;
       }
       return {
         ...state,
         latestLoadSeq: action.seq,
+        latestSeq: action.seq,
         loadError: action.message,
       };
+    }
 
     case 'POLL_SUCCEEDED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        epoch !== state.selectionEpoch ||
         action.seq < state.latestPollSeq ||
         (state.trackedJobId && action.job.job.jobId !== state.trackedJobId)
       ) {
@@ -585,6 +923,7 @@ export function projectSessionReducer(
       return {
         ...state,
         latestPollSeq: action.seq,
+        latestSeq: Math.max(state.latestSeq, action.seq),
         document: nextDoc,
         auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
         job: action.job,
@@ -599,9 +938,11 @@ export function projectSessionReducer(
       };
     }
 
-    case 'POLL_FAILED':
+    case 'POLL_FAILED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        epoch !== state.selectionEpoch ||
         action.seq < state.latestPollSeq ||
         (state.trackedJobId && action.jobId !== state.trackedJobId)
       ) {
@@ -610,8 +951,46 @@ export function projectSessionReducer(
       return {
         ...state,
         latestPollSeq: action.seq,
+        latestSeq: Math.max(state.latestSeq, action.seq),
         pollError: action.message,
       };
+    }
+
+    case 'TERMINAL_SYNC_SUCCEEDED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      if (
+        action.projectId !== state.projectId ||
+        epoch !== state.selectionEpoch ||
+        action.seq < state.latestSeq ||
+        (state.trackedJobId && action.job.job.jobId !== state.trackedJobId)
+      ) {
+        return state;
+      }
+      const nextDoc = applyJobCoverageToDocument(action.document, action.job);
+      return {
+        ...state,
+        latestLoadSeq: Math.max(state.latestLoadSeq, action.seq),
+        latestSeq: action.seq,
+        document: nextDoc,
+        auditSelection: syncAuditSelectionWithJob(
+          action.auditSelection ?? state.auditSelection,
+          action.job,
+          action.document.revision.revisionId
+        ),
+        job: action.job,
+        trackedJobId: action.job.job.jobId,
+        jobPollUrl:
+          action.pollUrl ??
+          normalizeSameOriginLocation(action.job.jobUrl) ??
+          action.job.location ??
+          state.jobPollUrl,
+        cancelUrl: normalizeSameOriginLocation(action.job.cancelUrl) ?? state.cancelUrl,
+        loadError: undefined,
+        pollError: undefined,
+        actionError: undefined,
+        conflictNotice: undefined,
+      };
+    }
 
     case 'MUTATE_STARTED':
       if (action.projectId !== state.projectId) return state;
@@ -622,15 +1001,28 @@ export function projectSessionReducer(
       };
 
     case 'MUTATE_SUCCEEDED': {
-      if (action.projectId !== state.projectId) return state;
-      const nextDoc = state.document
-        ? applyJobCoverageToDocument(state.document, action.job)
-        : undefined;
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      const seq = action.seq ?? state.latestSeq;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        seq < state.latestSeq
+      ) {
+        return state;
+      }
+      const baseDoc = action.document ?? state.document;
+      const nextDoc = baseDoc ? applyJobCoverageToDocument(baseDoc, action.job) : undefined;
       return {
         ...state,
         busy: false,
+        latestSeq: seq,
+        selectionEpoch: epoch,
         document: nextDoc,
-        auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
+        auditSelection: syncAuditSelectionWithJob(
+          action.auditSelection ?? state.auditSelection,
+          action.job,
+          baseDoc?.revision.revisionId
+        ),
         job: action.job,
         trackedJobId: action.job.job.jobId,
         jobPollUrl:
@@ -645,17 +1037,37 @@ export function projectSessionReducer(
       };
     }
 
-    case 'MUTATE_FAILED':
-      if (action.projectId !== state.projectId) return state;
+    case 'MUTATE_FAILED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      const seq = action.seq ?? state.latestSeq;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        seq < state.latestSeq
+      ) {
+        return state;
+      }
       return {
         ...state,
         busy: false,
+        latestSeq: seq,
+        selectionEpoch: epoch,
         actionError: action.message,
         conflictNotice: action.conflict ?? state.conflictNotice,
+        pollResumeNonce: state.pollResumeNonce + 1,
       };
+    }
 
     case 'ACTIVE_CONFLICT_ATTACHED': {
-      if (action.projectId !== state.projectId) return state;
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      const seq = action.seq ?? state.latestSeq;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        seq < state.latestSeq
+      ) {
+        return state;
+      }
       const nextDoc = state.document
         ? applyJobCoverageToDocument(state.document, action.job)
         : undefined;
@@ -666,6 +1078,8 @@ export function projectSessionReducer(
       return {
         ...state,
         busy: false,
+        latestSeq: seq,
+        selectionEpoch: epoch,
         document: nextDoc,
         auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
         job: action.job,
@@ -691,12 +1105,22 @@ export function projectSessionReducer(
       };
 
     case 'SELECT_JOB': {
-      if (action.projectId !== state.projectId) return state;
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      const seq = action.seq ?? state.latestSeq;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        seq < state.latestSeq
+      ) {
+        return state;
+      }
       const nextDoc = state.document
         ? applyJobCoverageToDocument(state.document, action.job)
         : undefined;
       return {
         ...state,
+        latestSeq: seq,
+        selectionEpoch: epoch,
         document: nextDoc,
         auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
         job: action.job,
@@ -706,9 +1130,36 @@ export function projectSessionReducer(
           normalizeSameOriginLocation(action.job.jobUrl) ??
           action.job.location,
         cancelUrl: normalizeSameOriginLocation(action.job.cancelUrl),
+        actionError: undefined,
         pollError: undefined,
         conflictNotice: undefined,
       };
     }
+
+    case 'SELECT_JOB_FAILED': {
+      const epoch = action.selectionEpoch ?? state.selectionEpoch;
+      const seq = action.seq ?? state.latestSeq;
+      if (
+        action.projectId !== state.projectId ||
+        epoch < state.selectionEpoch ||
+        seq < state.latestSeq
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        latestSeq: seq,
+        selectionEpoch: epoch,
+        actionError: action.message,
+        pollResumeNonce: state.pollResumeNonce + 1,
+      };
+    }
+
+    case 'RESUME_POLLING':
+      if (action.projectId !== state.projectId) return state;
+      return {
+        ...state,
+        pollResumeNonce: state.pollResumeNonce + 1,
+      };
   }
 }

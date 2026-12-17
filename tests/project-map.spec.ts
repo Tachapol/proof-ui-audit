@@ -407,6 +407,13 @@ test('recovers a lost submit response and ignores a job link from another projec
     const accepted = await route.fetch();
     expect(accepted.status()).toBe(202);
     acceptedJobId = (await accepted.json()).job.jobId;
+    // Simulate outage blocking both the submit reply and the immediate recovery probe
+    await page.route(`**/api/projects/${projectId}`, (wsRoute) => {
+      if (wsRoute.request().method() === 'GET') {
+        return wsRoute.fulfill({ status: 503, json: { error: { code: 'internal_error', message: 'Temporary outage.' } } });
+      }
+      return wsRoute.continue();
+    }, { times: 1 });
     await route.fulfill({ status: 502, json: { error: { code: 'internal_error', message: 'Audit response was lost.' } } });
   });
 
@@ -702,3 +709,414 @@ for (const pageCount of [20, 50]) {
     }
   });
 }
+
+test('H3/M2: refuses to relabel stale job1 evidence under job2 metadata and fetches matching immutable checkpoint', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Strict checkpoint evidence binding'
+  );
+  const firstPage = graph.pages[0];
+  const cp1 = {
+    jobId: 'job_stale_1',
+    revisionId: revision.revisionId,
+    completedAt: '2026-12-17T10:00:00.000Z',
+  };
+  const cp2 = {
+    jobId: 'job_newer_2',
+    revisionId: revision.revisionId,
+    completedAt: '2026-12-17T12:00:00.000Z',
+  };
+
+  const baseWs = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const staleEvidence = [
+    {
+      schemaVersion: baseWs.schemaVersion,
+      ownership: { projectId, ownerId: 'usr_e2e', revisionId: revision.revisionId },
+      evidenceId: 'ev_target_size',
+      auditCheckpoint: cp1,
+      metricId: 'target-size',
+      pageId: firstPage.pageId,
+      scope: 'page_local',
+      status: 'failed',
+      applicability: 'applicable',
+      confidence: 1,
+      measuredSummary: 'STALE_JOB1_EVIDENCE_SHOULD_NOT_SHOW',
+      provenance: {
+        detector: 'dom_rule',
+        recordedAt: cp1.completedAt,
+        revisionId: revision.revisionId,
+      },
+    },
+  ];
+  const cancelledJob3 = {
+    schemaVersion: baseWs.schemaVersion,
+    ownership: { projectId, ownerId: 'usr_e2e', revisionId: revision.revisionId },
+    jobId: 'job_cancelled_3',
+    mode: 'quick_audit',
+    scope: { targetType: 'project', pageIds: [firstPage.pageId], journeyIds: [] },
+    status: 'cancelled',
+    lockedRevisionId: revision.revisionId,
+    idempotencyKey: 'e2e_stale_binding_job3',
+    createdAt: '2026-12-17T12:05:00.000Z',
+    completedAt: '2026-12-17T12:05:10.000Z',
+    tasks: [],
+    coverage: { totalTasks: 1, completedTasks: 0, failedTasks: 0, skippedTasks: 0 },
+  };
+
+  // Workspace graph latestAuditCheckpoint = cp2 while doc.evidence still holds stale cp1 records
+  await page.route(`**/api/projects/${projectId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await route.fulfill({
+      status: 200,
+      json: {
+        project: {
+          ...baseWs,
+          graph: {
+            ...baseWs.graph,
+            pages: baseWs.graph.pages.map((p: Record<string, unknown>, i: number) =>
+              i === 0 ? { ...p, latestAuditCheckpoint: cp2 } : p
+            ),
+          },
+          evidence: staleEvidence,
+          jobs: [cancelledJob3],
+        },
+        auditSelection: {
+          revisionId: revision.revisionId,
+          activeJobId: null,
+          defaultJobId: cancelledJob3.jobId,
+        },
+      },
+    });
+  });
+  await page.route(`**/api/projects/${projectId}/graph`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: {
+        graph: {
+          ...baseWs.graph,
+          pages: baseWs.graph.pages.map((p: Record<string, unknown>, i: number) =>
+            i === 0 ? { ...p, latestAuditCheckpoint: cp2 } : p
+          ),
+        },
+      },
+    });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs/${cancelledJob3.jobId}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: {
+        job: cancelledJob3,
+        progress: { totalPages: 1, finishedPages: 1, percent: 100 },
+        pages: [{ pageId: firstPage.pageId, status: 'cancelled', attemptCount: 0 }],
+      },
+    });
+  });
+
+  let failCheckpointFetch = true;
+  await page.route(
+    `**/api/projects/${projectId}/jobs/${cp2.jobId}/results/${firstPage.pageId}`,
+    async (route) => {
+      if (failCheckpointFetch) {
+        await route.fulfill({
+          status: 500,
+          json: { error: { code: 'internal_error', message: 'Checkpoint store temporarily unavailable.' } },
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        json: {
+          pageId: firstPage.pageId,
+          summary: {
+            totalPassed: 1,
+            totalFailed: 0,
+            totalNeedsReview: 0,
+            totalNotApplicable: 0,
+            totalMetrics: 1,
+            passRate: 100,
+            ux: { passed: 1, total: 1 },
+            ui: { passed: 0, total: 0 },
+            pillars: [],
+            items: [],
+            priorityList: [],
+          },
+          coverage: {
+            applicable: 1,
+            passed: 1,
+            failed: 0,
+            needsReview: 0,
+            notEvaluated: 0,
+            notApplicable: 0,
+          },
+          checkpoint: cp2,
+          evidence: [
+            {
+              ...staleEvidence[0],
+              auditCheckpoint: cp2,
+              status: 'passed',
+              measuredSummary: 'FRESH_JOB2_CHECKPOINT_EVIDENCE',
+              provenance: {
+                detector: 'dom_rule',
+                recordedAt: cp2.completedAt,
+                revisionId: revision.revisionId,
+              },
+            },
+          ],
+        },
+      });
+    }
+  );
+
+  await page.reload();
+  const evidenceRegion = page.getByRole('region', { name: 'Page audit evidence' });
+  await expect(evidenceRegion.getByRole('button', { name: 'Retry page results' })).toBeVisible();
+  await expect(page.getByText('STALE_JOB1_EVIDENCE_SHOULD_NOT_SHOW')).toHaveCount(0);
+
+  failCheckpointFetch = false;
+  await evidenceRegion.getByRole('button', { name: 'Retry page results' }).click();
+  await expect(evidenceRegion).toContainText('Target Size');
+  await evidenceRegion.locator('details').first().locator('summary').click();
+  await expect(evidenceRegion).toContainText('FRESH_JOB2_CHECKPOINT_EVIDENCE');
+  await expect(page.getByText('STALE_JOB1_EVIDENCE_SHOULD_NOT_SHOW')).toHaveCount(0);
+});
+
+test('H3/M1: latest overlapping job switch wins even when an earlier switch resolves later', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Overlapping job switch ordering'
+  );
+  const firstPage = graph.pages[0];
+
+  const startAndWait = async (key: string) => {
+    const res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+      data: { revisionId: revision.revisionId, idempotencyKey: key, pageIds: [firstPage.pageId] },
+    });
+    expect(res.status()).toBe(202);
+    const jobId = (await res.json()).job.jobId as string;
+    await expect
+      .poll(
+        async () =>
+          (await (await page.request.get(`/api/projects/${projectId}/jobs/${jobId}`)).json()).job
+            .status,
+        { timeout: 30000 }
+      )
+      .toBe('completed');
+    return jobId;
+  };
+
+  const jobA = await startAndWait('e2e_overlap_job_a');
+  const jobB = await startAndWait('e2e_overlap_job_b');
+  const jobC = await startAndWait('e2e_overlap_job_c');
+
+  await page.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(jobC)}`
+  );
+  await expect(page.getByText(new RegExp(jobC.slice(0, 14))).first()).toBeVisible();
+
+  // Delay Job A response by 800ms; Job B returns immediately
+  await page.route(`**/api/projects/${projectId}/jobs/${jobA}`, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await route.continue();
+  });
+
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+  await drawer.locator('li').filter({ hasText: jobA }).getByRole('button', { name: 'Switch' }).click();
+  await page.waitForTimeout(50);
+  await drawer.locator('li').filter({ hasText: jobB }).getByRole('button', { name: 'Switch' }).click();
+
+  await expect(page).toHaveURL(new RegExp(`job=${jobB}`));
+  await page.waitForTimeout(1000);
+  await expect(page).toHaveURL(new RegExp(`job=${jobB}`));
+  await expect(page.getByText(new RegExp(jobB.slice(0, 14))).first()).toBeVisible();
+});
+
+test('H3/M1: resumes active polling immediately when an attempted job switch fails', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Failed job switch resumes polling'
+  );
+  const firstPage = graph.pages[0];
+
+  const job1Res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+    data: { revisionId: revision.revisionId, idempotencyKey: 'e2e_resume_done_1', pageIds: [firstPage.pageId] },
+  });
+  expect(job1Res.status()).toBe(202);
+  const job1 = (await job1Res.json()).job.jobId as string;
+  await expect
+    .poll(
+      async () =>
+        (await (await page.request.get(`/api/projects/${projectId}/jobs/${job1}`)).json()).job
+          .status,
+      { timeout: 30000 }
+    )
+    .toBe('completed');
+
+  // Reload so Dev drawer already lists job1 before starting job2
+  await page.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(job1)}`
+  );
+  await expect(page.getByText(new RegExp(job1.slice(0, 14))).first()).toBeVisible();
+
+  // Start full 5-page active job2
+  const job2ResPromise = page.waitForResponse(
+    (res) => res.url().endsWith(`/${projectId}/jobs`) && res.status() === 202
+  );
+  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  const job2 = (await (await job2ResPromise).json()).job.jobId as string;
+  await expect(page.getByText(/Audit (queued|running)/)).toBeVisible();
+
+  // Open Dev drawer and fail switching to job1 while job2 is actively running
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+  await expect(drawer.locator('li').filter({ hasText: job1 })).toBeVisible();
+
+  await page.route(`**/api/projects/${projectId}/jobs/${job1}`, async (route) => {
+    await route.fulfill({
+      status: 500,
+      json: { error: { code: 'internal_error', message: 'Failed to inspect prior job.' } },
+    });
+  });
+
+  await drawer.locator('li').filter({ hasText: job1 }).getByRole('button', { name: 'Switch' }).click();
+  await expect(page.getByText('Failed to inspect prior job.')).toBeVisible();
+
+  // Active polling on job2 MUST resume and reach completion without user intervention
+  await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible({
+    timeout: 65000,
+  });
+  await expect(page).toHaveURL(new RegExp(`job=${job2}`));
+});
+
+test('H3/M1: prevents delayed workspace refresh from clobbering a newer user job switch', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Delayed refresh ordering'
+  );
+  const firstPage = graph.pages[0];
+
+  const runShortJob = async (key: string) => {
+    const res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+      data: { revisionId: revision.revisionId, idempotencyKey: key, pageIds: [firstPage.pageId] },
+    });
+    expect(res.status()).toBe(202);
+    const jobId = (await res.json()).job.jobId as string;
+    await expect
+      .poll(
+        async () =>
+          (await (await page.request.get(`/api/projects/${projectId}/jobs/${jobId}`)).json()).job
+            .status,
+        { timeout: 30000 }
+      )
+      .toBe('completed');
+    return jobId;
+  };
+
+  const job1 = await runShortJob('e2e_refresh_race_1');
+  const job2 = await runShortJob('e2e_refresh_race_2');
+
+  await page.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(job1)}`
+  );
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+
+  // Trigger an error alert to reveal Refresh project
+  await page.route(
+    `**/api/projects/${projectId}/jobs/${job2}`,
+    async (route) => {
+      await route.fulfill({
+        status: 500,
+        json: { error: { code: 'internal_error', message: 'Transient switch blip.' } },
+      });
+    },
+    { times: 1 }
+  );
+  await drawer.locator('li').filter({ hasText: job2 }).getByRole('button', { name: 'Switch' }).click();
+  await expect(page.getByText('Transient switch blip.')).toBeVisible();
+
+  // Delay refresh's job1 status fetch by 900ms while user switches to job2
+  await page.route(
+    `**/api/projects/${projectId}/jobs/${job1}`,
+    async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      await route.continue();
+    },
+    { times: 1 }
+  );
+
+  await page.getByRole('button', { name: 'Refresh project', exact: true }).click();
+  await page.waitForTimeout(120);
+  await drawer.locator('li').filter({ hasText: job2 }).getByRole('button', { name: 'Switch' }).click();
+  await expect(page).toHaveURL(new RegExp(`job=${job2}`));
+
+  await page.waitForTimeout(1100);
+  await expect(page).toHaveURL(new RegExp(`job=${job2}`));
+});
+
+test('H3/M1: recovers accepted audit submission after dropped response even when prior job was selected', async ({
+  page,
+}) => {
+  const { projectId, revision, graph } = await importPages(
+    page,
+    'Lost submit recovery with prior job'
+  );
+  const firstPage = graph.pages[0];
+
+  const job1Res = await page.request.post(`/api/projects/${projectId}/jobs`, {
+    data: { revisionId: revision.revisionId, idempotencyKey: 'e2e_lost_prior_1', pageIds: [firstPage.pageId] },
+  });
+  expect(job1Res.status()).toBe(202);
+  const job1 = (await job1Res.json()).job.jobId as string;
+  await expect
+    .poll(
+      async () =>
+        (await (await page.request.get(`/api/projects/${projectId}/jobs/${job1}`)).json()).job
+          .status,
+      { timeout: 30000 }
+    )
+    .toBe('completed');
+
+  await page.goto(
+    `/project-map?project=${encodeURIComponent(projectId)}&job=${encodeURIComponent(job1)}`
+  );
+  await expect(page.getByText(new RegExp(job1.slice(0, 14))).first()).toBeVisible();
+
+  // Forward real POST /jobs so backend accepts job2, then simulate dropped 502 to browser
+  let acceptedJob2 = '';
+  await page.route(
+    `**/api/projects/${projectId}/jobs`,
+    async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const realResponse = await route.fetch();
+      const body = await realResponse.json();
+      acceptedJob2 = body.job.jobId as string;
+      await route.fulfill({
+        status: 502,
+        json: { error: { code: 'internal_error', message: 'Simulated dropped response after persist.' } },
+      });
+    },
+    { times: 1 }
+  );
+
+  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  await expect
+    .poll(() => acceptedJob2, { timeout: 10000 })
+    .not.toBe('');
+  await expect(page).toHaveURL(new RegExp(`job=${acceptedJob2}`), { timeout: 10000 });
+  await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible({
+    timeout: 65000,
+  });
+
+  // Verify no duplicate job was created (exactly job1 and job2 exist)
+  const finalWs = await (await page.request.get(`/api/projects/${projectId}`)).json();
+  expect(finalWs.project.jobs).toHaveLength(2);
+});
