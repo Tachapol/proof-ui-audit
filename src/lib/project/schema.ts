@@ -90,6 +90,13 @@ export const PageCoverageSummarySchema = z.object({
 });
 export type PageCoverageSummary = z.infer<typeof PageCoverageSummarySchema>;
 
+export const AuditCheckpointSchema = z.object({
+  jobId: JobIdSchema,
+  revisionId: RevisionIdSchema,
+  completedAt: z.string().datetime(),
+});
+export type AuditCheckpoint = z.infer<typeof AuditCheckpointSchema>;
+
 export const ProjectPageNodeSchema = z.object({
   pageId: PageNodeIdSchema,
   routePath: z.string().min(1),
@@ -99,6 +106,7 @@ export const ProjectPageNodeSchema = z.object({
   contentHash: Sha256HexSchema,
   sourceMode: SourceModeSchema,
   viewportsAudited: z.array(ViewportSchema).default([]),
+  latestAuditCheckpoint: AuditCheckpointSchema.optional(),
   sharedComponentIds: z.array(ComponentClusterIdSchema).default([]),
   legacyAuditRefs: z
     .object({
@@ -346,6 +354,7 @@ export const EvidenceRecordSchema = z
     schemaVersion: ProjectSchemaVersionSchema,
     ownership: ProjectOwnershipSchema,
     evidenceId: EvidenceIdSchema,
+    auditCheckpoint: AuditCheckpointSchema.optional(),
     evidenceKind: z.enum([
       'dom_measurement',
       'wcag_rule',
@@ -375,6 +384,13 @@ export const EvidenceRecordSchema = z
     cacheKey: CacheKeyDescriptorSchema.optional(),
   })
   .superRefine((ev, ctx) => {
+    if (ev.auditCheckpoint && ev.auditCheckpoint.revisionId !== ev.ownership.revisionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['auditCheckpoint', 'revisionId'],
+        message: 'Audit checkpoint revision must match evidence ownership.',
+      });
+    }
     if (
       ev.status === 'not_evaluated' &&
       ev.applicability !== 'not_applicable' &&

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { ProjectSummary } from '@/lib/project/backend/measurements';
 import type { ChecklistSummary } from '@/lib/checklist/types';
 import { ProjectIdSchema } from '../ids';
-import { PageCoverageSummarySchema, ProjectWorkspaceDocumentSchema } from '../schema';
+import { AuditCheckpointSchema, EvidenceRecordSchema, PageCoverageSummarySchema, ProjectWorkspaceDocumentSchema } from '../schema';
 import { ProjectApiError } from './contracts';
 
 const SnapshotSchema = z.object({
@@ -15,6 +15,8 @@ const SnapshotSchema = z.object({
     summary: z.custom<ChecklistSummary | ProjectSummary>((value) =>
       typeof value === 'object' && value !== null && 'items' in value && Array.isArray(value.items)),
     coverage: PageCoverageSummarySchema,
+    checkpoint: AuditCheckpointSchema.optional(),
+    evidence: z.array(EvidenceRecordSchema).optional(),
   }))),
 });
 

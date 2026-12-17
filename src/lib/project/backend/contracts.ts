@@ -39,6 +39,7 @@ const errors = {
   invalid_request: 400,
   not_found: 404,
   conflict: 409,
+  active_job_conflict: 409,
   payload_too_large: 413,
   worker_disabled: 503,
 } as const;
@@ -46,7 +47,11 @@ const errors = {
 export class ProjectApiError extends Error {
   readonly status: number;
 
-  constructor(readonly code: keyof typeof errors, message: string) {
+  constructor(
+    readonly code: keyof typeof errors,
+    message: string,
+    readonly activeJob?: { jobId: string; revisionId: string; url: string },
+  ) {
     super(message);
     this.status = errors[code];
   }

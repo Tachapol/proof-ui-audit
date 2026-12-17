@@ -12,7 +12,11 @@ export async function respond(run: () => Promise<Response>) {
     return await run();
   } catch (error) {
     if (error instanceof ProjectApiError) {
-      return json({ error: { code: error.code, message: error.message } }, error.status);
+      return json({ error: {
+        code: error.code,
+        message: error.message,
+        ...(error.activeJob && { activeJobId: error.activeJob.jobId, revisionId: error.activeJob.revisionId }),
+      } }, error.status, error.activeJob?.url);
     }
     console.error('Project API failure', error);
     return json({ error: { code: 'internal_error', message: 'Project operation failed.' } }, 500);

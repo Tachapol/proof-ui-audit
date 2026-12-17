@@ -3,7 +3,7 @@ import { ImportRequestSchema, MAX_REQUEST_BYTES, ProjectApiError, StartAuditSche
 import { projectAuditOrigin } from '@/lib/project/backend/config';
 import { buildImportedProject } from '@/lib/project/backend/import';
 import { json, parse, parseBody, respond } from '@/lib/project/backend/http';
-import { cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath } from '@/lib/project/backend/jobs';
+import { auditSelection, cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath, pageAuditResult } from '@/lib/project/backend/jobs';
 import { ProjectStore } from '@/lib/project/backend/store';
 
 export const runtime = 'nodejs';
@@ -33,7 +33,7 @@ export function GET(_request: Request, context: RouteContext) {
 
     const [id, resource, jobParam, action, pageParam] = parts;
     const snapshot = await store.read(parse(ProjectIdSchema, id));
-    if (parts.length === 1) return json({ project: snapshot.project });
+    if (parts.length === 1) return json({ project: snapshot.project, auditSelection: auditSelection(snapshot) });
     if (parts.length === 2 && resource === 'graph') return json({ graph: snapshot.project.graph });
     if (resource !== 'jobs' || (parts.length !== 3 && !(parts.length === 5 && action === 'results'))) {
       return notFound();
@@ -42,9 +42,9 @@ export function GET(_request: Request, context: RouteContext) {
     const job = getJob(snapshot, parse(JobIdSchema, jobParam));
     if (parts.length === 3) return json(jobEnvelope(snapshot, job));
     const pageId = parse(PageNodeIdSchema, pageParam);
-    const result = snapshot.results[job.jobId]?.[pageId];
+    const result = pageAuditResult(snapshot, job, pageId);
     if (!result) return notFound();
-    return json({ pageId, ...result });
+    return json(result);
   });
 }
 

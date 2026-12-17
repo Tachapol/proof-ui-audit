@@ -108,7 +108,11 @@ describe('P0 project API and durable jobs', () => {
     expect(responses.map((response) => response.status).sort()).toEqual([200, 202]);
     const [{ job }, replay] = await Promise.all(responses.map((response) => response.json()));
     expect(replay.job.jobId).toBe(job.jobId);
-    expect((await call('POST', [projectId, 'jobs'], { ...request, pageIds: [graph.pages[0].pageId] })).status).toBe(409);
+    const incompatible = await call('POST', [projectId, 'jobs'], { ...request, pageIds: [graph.pages[0].pageId] });
+    expect(incompatible.status).toBe(409);
+    expect(await incompatible.json()).toMatchObject({
+      error: { code: 'conflict', activeJobId: job.jobId, revisionId: revision.revisionId },
+    });
     const location = [projectId, 'jobs', job.jobId];
     const pageId = graph.pages[0].pageId;
     expect((await call('GET', [...location, 'results', pageId])).status).toBe(404);
@@ -136,6 +140,189 @@ describe('P0 project API and durable jobs', () => {
     const { project } = await (await call('GET', [projectId])).json();
     expect(project.evidence).toHaveLength(36);
     expect(project.graph.pages[1].coverage.notEvaluated).toBe(36);
+  });
+
+  it('admits only one active job for concurrent distinct keys and recovers job selection', async () => {
+    const { projectId, revision, graph } = await importBundle();
+    const request = { revisionId: revision.revisionId };
+    const jobs = [projectId, 'jobs'];
+    const requests = graph.pages.map((page: { pageId: string }, index: number) => ({
+      ...request, idempotencyKey: `client-key-${index}`, pageIds: [page.pageId],
+    }));
+    const responses = await Promise.all(requests.map((body: unknown) => call('POST', jobs, body)));
+    expect(responses.map((response) => response.status).sort()).toEqual([202, 409]);
+    const winner = responses.findIndex((response) => response.status === 202);
+    const accepted = await responses[winner].json();
+    const rejected = responses[1 - winner];
+    expect(rejected.headers.get('location')).toBe(accepted.jobUrl);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: 'active_job_conflict', activeJobId: accepted.job.jobId, revisionId: revision.revisionId },
+    });
+
+    const replay = await call('POST', jobs, requests[winner]);
+    expect(replay.status).toBe(200);
+    expect((await replay.json()).job.jobId).toBe(accepted.job.jobId);
+    const { project, auditSelection } = await (await call('GET', [projectId])).json();
+    expect(project.jobs).toHaveLength(1);
+    expect(auditSelection).toEqual({
+      revisionId: revision.revisionId, activeJobId: accepted.job.jobId, defaultJobId: accepted.job.jobId,
+    });
+
+    const oldLocation = [...jobs, accepted.job.jobId];
+    const cancelled = await (await call('POST', [...oldLocation, 'cancel'])).json();
+    expect(cancelled.job.status).toBe('cancelled');
+    expect(cancelled.pages[0]).not.toHaveProperty('resultsUrl');
+
+    const retryResponse = await call('POST', jobs, { ...requests[winner], idempotencyKey: 'user-retry' });
+    expect(retryResponse.status).toBe(202);
+    const retry = await retryResponse.json();
+    expect(retry.job.jobId).not.toBe(accepted.job.jobId);
+    const replayOld = await call('POST', jobs, requests[winner]);
+    expect(replayOld.status).toBe(200);
+    expect(await replayOld.json()).toEqual(cancelled);
+    expect(await (await call('POST', [...oldLocation, 'cancel'])).json()).toEqual(cancelled);
+
+    const reopened = await (await call('GET', [projectId])).json();
+    expect(reopened.auditSelection).toMatchObject({ activeJobId: retry.job.jobId, defaultJobId: retry.job.jobId });
+    expect((await (await call('GET', [...jobs, retry.job.jobId])).json()).job.status).toBe('queued');
+    await new ProjectAuditWorker(new ProjectStore(directory), async () => measurements).runOnce();
+    const completed = await (await call('GET', [projectId])).json();
+    expect(completed.auditSelection).toMatchObject({ activeJobId: null, defaultJobId: retry.job.jobId });
+    expect(await (await call('GET', oldLocation)).json()).toEqual(cancelled);
+  });
+
+  it('isolates current-job checkpoints from retained evidence after a cancelled rerun', async () => {
+    const { projectId, revision, graph } = await importBundle();
+    const [home, cart] = graph.pages;
+    const start = (idempotencyKey: string) => call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey,
+    });
+    const jobs = [projectId, 'jobs'];
+    const baseline = await (await start('initial-audit')).json();
+    const store = new ProjectStore(directory);
+    const firstWorker = new ProjectAuditWorker(store, async () => measurements);
+    await firstWorker.runOnce();
+    await firstWorker.runOnce();
+
+    const baselinePath = [...jobs, baseline.job.jobId];
+    const original = await (await call('GET', [...baselinePath, 'results', home.pageId])).json();
+    const originalJob = await (await call('GET', baselinePath)).json();
+    expect(original.checkpoint).toEqual({
+      jobId: baseline.job.jobId, revisionId: revision.revisionId, completedAt: originalJob.job.tasks[0].completedAt,
+    });
+    expect(original.evidence).toHaveLength(36);
+    for (const row of original.evidence) expect(row.auditCheckpoint).toEqual(original.checkpoint);
+
+    const rerun = await (await start('second-audit')).json();
+    const rerunPath = [...jobs, rerun.job.jobId];
+    expect((await call('GET', [...rerunPath, 'results', home.pageId])).status).toBe(404);
+    expect(rerun.pages[0]).not.toHaveProperty('checkpoint');
+    const beforeRerun = await (await call('GET', [projectId])).json();
+    expect(beforeRerun.project.graph.pages[0].latestAuditCheckpoint).toEqual(original.checkpoint);
+
+    let release!: (result: PageMeasurements) => void;
+    let signal!: () => void;
+    const started = new Promise<void>((resolve) => { signal = resolve; });
+    const audit = new Promise<PageMeasurements>((resolve) => { release = resolve; });
+    const tick = new ProjectAuditWorker(store, () => { signal(); return audit; }).runOnce();
+    await started;
+    try {
+      const cancelling = await (await call('POST', [...rerunPath, 'cancel'])).json();
+      expect(cancelling.job.status).toBe('running');
+      expect(cancelling.pages[1]).toMatchObject({ status: 'cancelled' });
+      const conflict = await start('third-audit');
+      expect(conflict.status).toBe(409);
+      expect((await conflict.json()).error.activeJobId).toBe(rerun.job.jobId);
+    } finally {
+      release({ ...measurements, findings: { 'document-metadata': {
+        ...measurements.findings['document-metadata'], status: 'fail', measuredSummary: 'Updated result',
+      } } });
+      await tick;
+    }
+
+    const end = await (await call('GET', rerunPath)).json();
+    expect(end.job.status).toBe('cancelled');
+    expect(end.progress.percent).toBe(100);
+    const updated = await (await call('GET', [...rerunPath, 'results', home.pageId])).json();
+    expect(end.pages[0].checkpoint).toEqual(updated.checkpoint);
+    expect(updated.checkpoint).toEqual({
+      jobId: rerun.job.jobId, revisionId: revision.revisionId, completedAt: end.job.tasks[0].completedAt,
+    });
+    expect(updated.evidence).toContainEqual(expect.objectContaining({
+      metricId: 'document-metadata', status: 'failed', auditCheckpoint: updated.checkpoint,
+    }));
+    expect(end.pages[1]).not.toHaveProperty('resultsUrl');
+    expect((await call('GET', [...rerunPath, 'results', cart.pageId])).status).toBe(404);
+    expect(await (await call('GET', [...baselinePath, 'results', home.pageId])).json()).toEqual(original);
+
+    const reopened = await (await call('GET', [projectId])).json();
+    expect(reopened.project.graph.pages.map((page: { latestAuditCheckpoint: { jobId: string } }) =>
+      page.latestAuditCheckpoint.jobId)).toEqual([rerun.job.jobId, baseline.job.jobId]);
+    expect(reopened.project.evidence).toHaveLength(72);
+    expect(reopened.project.evidence).toContainEqual(expect.objectContaining({
+      pageId: cart.pageId, auditCheckpoint: expect.objectContaining({ jobId: baseline.job.jobId }),
+    }));
+    expect(reopened.auditSelection.activeJobId).toBeNull();
+  });
+
+  it('keeps historical summaries readable without assigning a job to legacy workspace evidence', async () => {
+    const { projectId, revision, graph } = await importBundle();
+    const pageId = graph.pages[0].pageId;
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'legacy-audit', pageIds: [pageId],
+    })).json();
+    const store = new ProjectStore(directory);
+    await new ProjectAuditWorker(store, async () => measurements).runOnce();
+    const location = [projectId, 'jobs', job.jobId, 'results', pageId];
+    const current = await (await call('GET', location)).json();
+    await store.update(projectId, (snapshot) => {
+      const { project, results } = snapshot;
+      delete results[job.jobId][pageId].checkpoint;
+      delete results[job.jobId][pageId].evidence;
+      delete project.graph.pages[0].latestAuditCheckpoint;
+      for (const row of project.evidence) delete row.auditCheckpoint;
+      return { changed: true, value: undefined };
+    });
+    const historical = await (await call('GET', location)).json();
+    expect(historical).toEqual({ ...current, evidence: null });
+    const { project } = await (await call('GET', [projectId])).json();
+    expect(project.evidence[0]).not.toHaveProperty('auditCheckpoint');
+    expect(project.graph.pages[0]).not.toHaveProperty('latestAuditCheckpoint');
+  });
+
+  it('discards a late result from an interrupted attempt after a retry checkpoints', async () => {
+    const { projectId, revision, graph } = await importBundle();
+    const pageId = graph.pages[0].pageId;
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'late-attempt', pageIds: [pageId],
+    })).json();
+    let release!: (result: PageMeasurements) => void;
+    let signal!: () => void;
+    const started = new Promise<void>((resolve) => { signal = resolve; });
+    const audit = new Promise<PageMeasurements>((resolve) => { release = resolve; });
+    const tick = new ProjectAuditWorker(new ProjectStore(directory), () => { signal(); return audit; }).runOnce();
+    await started;
+    const jobLocation = [projectId, 'jobs', job.jobId];
+    const resultLocation = [...jobLocation, 'results', pageId];
+    let checkpoint;
+    let final;
+    try {
+      const recovered = new ProjectAuditWorker(new ProjectStore(directory), async () => measurements);
+      await recovered.runOnce();
+      checkpoint = await (await call('GET', resultLocation)).json();
+      final = await (await call('GET', jobLocation)).json();
+      expect(final.pages[0]).toMatchObject({ attemptCount: 2, status: 'completed' });
+      expect(final.job.status).toBe('completed');
+    } finally {
+      release({ ...measurements, findings: { 'document-metadata': {
+        ...measurements.findings['document-metadata'], status: 'fail',
+      } } });
+      await tick;
+    }
+    expect(await (await call('GET', resultLocation)).json()).toEqual(checkpoint);
+    expect(await (await call('GET', jobLocation)).json()).toEqual(final);
+    const { project } = await (await call('GET', [projectId])).json();
+    expect(project.evidence).toEqual(checkpoint.evidence);
   });
 
   it('rejects a loaded page with no measurements even when the checklist has 36 definitions', () => {

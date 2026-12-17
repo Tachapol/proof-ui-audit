@@ -4,7 +4,7 @@ import { CHECKLIST_METRICS } from '@/lib/checklist/types';
 import { PageMeasurementError, summarizeProjectMeasurements, type PageMeasurements } from './measurements';
 import { adaptChecklistSummaryToEvidence } from '../adapters';
 import { createDeterministicId, PROJECT_SCHEMA_VERSION } from '../ids';
-import type { JobTaskItem, ProjectJobRecord } from '../schema';
+import type { AuditCheckpoint, JobTaskItem, ProjectJobRecord } from '../schema';
 import { ProjectApiError, type StartAuditSchema } from './contracts';
 import type { ProjectSnapshot, ProjectStore } from './store';
 
@@ -35,20 +35,58 @@ function updateProgress(job: ProjectJobRecord) {
   job.completedAt = now();
 }
 
+function firstActiveJob(jobs: ProjectJobRecord[], revisionId: string) {
+  return jobs.filter((job) => job.lockedRevisionId === revisionId && active(job))
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt))[0];
+}
+
+export function auditSelection({ project }: ProjectSnapshot) {
+  const revisionId = project.revision.revisionId;
+  const activeJob = firstActiveJob(project.jobs, revisionId);
+  const latestJob = project.jobs.findLast((job) => job.lockedRevisionId === revisionId);
+  return {
+    revisionId,
+    activeJobId: activeJob?.jobId ?? null,
+    defaultJobId: (activeJob ?? latestJob)?.jobId ?? null,
+  };
+}
+
+function committedPageResult(snapshot: ProjectSnapshot, job: ProjectJobRecord, task: JobTaskItem) {
+  const result = snapshot.results[job.jobId]?.[task.targetId];
+  if (task.status !== 'completed' || task.kind !== 'audit_page' || !result) return undefined;
+
+  // Older checkpoints are stored by job and page. The completed task supplies their timestamp.
+  const checkpoint = result.checkpoint ?? (task.completedAt ? {
+    jobId: job.jobId, revisionId: job.lockedRevisionId, completedAt: task.completedAt,
+  } : null);
+  return { pageId: task.targetId, ...result, checkpoint, evidence: result.evidence ?? null };
+}
+
+export function pageAuditResult(snapshot: ProjectSnapshot, job: ProjectJobRecord, pageId: string) {
+  const task = job.tasks.find((item) => item.targetId === pageId);
+  return task && committedPageResult(snapshot, job, task);
+}
+
 export function jobEnvelope(snapshot: ProjectSnapshot, job: ProjectJobRecord) {
   const { tasks } = job;
   const finishedPages = tasks.filter((task) => task.status !== 'pending' && task.status !== 'running').length;
   const path = jobPath(snapshot.project.projectId, job.jobId);
   return {
     job,
+    jobUrl: path,
+    cancelUrl: `${path}/cancel`,
     progress: { totalPages: tasks.length, finishedPages, percent: Math.floor(finishedPages * 100 / tasks.length) },
-    pages: tasks.map((task) => ({
-      pageId: task.targetId,
-      status: task.status,
-      attemptCount: task.attemptCount,
-      coverage: snapshot.results[job.jobId]?.[task.targetId]?.coverage,
-      resultsUrl: task.checkpointRef ? `${path}/results/${task.targetId}` : undefined,
-    })),
+    pages: tasks.map((task) => {
+      const result = committedPageResult(snapshot, job, task);
+      return {
+        pageId: task.targetId,
+        status: task.status,
+        attemptCount: task.attemptCount,
+        coverage: result?.coverage,
+        checkpoint: result?.checkpoint,
+        resultsUrl: result ? `${path}/results/${task.targetId}` : undefined,
+      };
+    }),
   };
 }
 
@@ -69,12 +107,21 @@ export async function enqueueAudit(store: ProjectStore, projectId: string, input
     if (pageIds && pageIds.length !== targets.length) {
       throw new ProjectApiError('invalid_request', 'Page IDs must be unique and part of the revision.');
     }
+    // Resolve idempotent replays before applying the active-job constraint.
+    const activeJob = firstActiveJob(project.jobs, revisionId);
+    const activeJobLink = activeJob && {
+      jobId: activeJob.jobId, revisionId, url: jobPath(projectId, activeJob.jobId),
+    };
     const existing = project.jobs.find((job) => job.idempotencyKey === idempotencyKey);
     if (existing) {
-      if (existing.scope.targetType !== targetType || existing.scope.pageIds.join() !== targets.join()) {
-        throw new ProjectApiError('conflict', 'Idempotency key already used for a different scope.');
+      if (existing.lockedRevisionId !== revisionId ||
+          existing.scope.targetType !== targetType || existing.scope.pageIds.join() !== targets.join()) {
+        throw new ProjectApiError('conflict', 'Idempotency key already used for a different revision or scope.', activeJobLink);
       }
       return { changed: false, value: { created: false, envelope: jobEnvelope(snapshot, existing) } };
+    }
+    if (activeJobLink) {
+      throw new ProjectApiError('active_job_conflict', 'An audit is already active for this project revision.', activeJobLink);
     }
     const jobId = 'job_' + randomUUID();
     const job: ProjectJobRecord = {
@@ -158,11 +205,11 @@ export class ProjectAuditWorker {
       task.startedAt = now();
       task.attemptCount++;
       const html = snapshot.htmlByPage[task.targetId];
-      return { changed: true, value: { pageId: task.targetId, html, ownership: job.ownership } };
+      return { changed: true, value: { pageId: task.targetId, html, ownership: job.ownership, attemptCount: task.attemptCount } };
     });
     if (!claim) return true;
 
-    const { pageId, html, ownership } = claim;
+    const { pageId, html, ownership, attemptCount } = claim;
     let failure = 'Page audit could not be completed.';
     const result = await this.evaluate(html, pageId, ownership).catch((error: unknown) => {
       if (error instanceof PageMeasurementError) failure = error.message;
@@ -173,9 +220,17 @@ export class ProjectAuditWorker {
     await this.store.update(projectId, (snapshot) => {
       const job = getJob(snapshot, jobId);
       const task = job.tasks.find((item) => item.targetId === pageId)!;
+      // A late result from a superseded attempt must never publish a checkpoint.
+      if (!active(job) || task.status !== 'running' || task.attemptCount !== attemptCount) {
+        return { changed: false, value: undefined };
+      }
+
+      const completedAt = now();
       if (result) {
-        const { summary, coverage, evidence } = result;
-        (snapshot.results[jobId] ??= {})[pageId] = { summary, coverage };
+        const { summary, coverage } = result;
+        const checkpoint: AuditCheckpoint = { jobId, revisionId: job.lockedRevisionId, completedAt };
+        const evidence = result.evidence.map((item) => ({ ...item, auditCheckpoint: checkpoint }));
+        (snapshot.results[jobId] ??= {})[pageId] = { summary, coverage, checkpoint, evidence };
         task.status = 'completed';
         task.error = undefined;
         task.checkpointRef = `${jobId}/${pageId}`;
@@ -184,14 +239,15 @@ export class ProjectAuditWorker {
         const page = project.graph.pages.find((item) => item.pageId === pageId)!;
         page.coverage = coverage;
         page.viewportsAudited = result.viewports;
-        project.graph.updatedAt = now();
+        page.latestAuditCheckpoint = checkpoint;
+        project.graph.updatedAt = completedAt;
         project.graph.graphVersion++;
       } else {
         task.status = job.cancellationRequestedAt ? 'cancelled' :
           task.attemptCount < task.maxAttempts ? 'pending' : 'failed';
         task.error = failure;
       }
-      if (task.status !== 'pending') task.completedAt = now();
+      if (task.status !== 'pending') task.completedAt = completedAt;
       updateProgress(job);
       return { changed: true, value: undefined };
     });
