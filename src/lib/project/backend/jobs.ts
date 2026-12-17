@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
-import { CHECKLIST_METRICS, type ChecklistSummary } from '@/lib/checklist/types';
+import { CHECKLIST_METRICS } from '@/lib/checklist/types';
+import { PageMeasurementError, summarizeProjectMeasurements, type PageMeasurements } from './measurements';
 import { adaptChecklistSummaryToEvidence } from '../adapters';
 import { createDeterministicId, PROJECT_SCHEMA_VERSION } from '../ids';
 import type { JobTaskItem, ProjectJobRecord } from '../schema';
@@ -108,7 +109,7 @@ export function cancelAudit(store: ProjectStore, projectId: string, jobId: strin
   });
 }
 
-type AuditPage = (html: string) => Promise<ChecklistSummary>;
+type AuditPage = (html: string) => Promise<PageMeasurements>;
 
 export class ProjectAuditWorker {
   private tick: Promise<boolean> | undefined;
@@ -162,7 +163,9 @@ export class ProjectAuditWorker {
     if (!claim) return true;
 
     const { pageId, html, ownership } = claim;
+    let failure = 'Page audit could not be completed.';
     const result = await this.evaluate(html, pageId, ownership).catch((error: unknown) => {
+      if (error instanceof PageMeasurementError) failure = error.message;
       console.error('Project page audit failed', projectId, jobId, pageId, error);
       return undefined;
     });
@@ -180,13 +183,13 @@ export class ProjectAuditWorker {
         project.evidence = project.evidence.filter((item) => item.pageId !== pageId).concat(evidence);
         const page = project.graph.pages.find((item) => item.pageId === pageId)!;
         page.coverage = coverage;
-        page.viewportsAudited = [{ width: 1280, height: 800 }, { width: 320, height: 640 }];
+        page.viewportsAudited = result.viewports;
         project.graph.updatedAt = now();
         project.graph.graphVersion++;
       } else {
         task.status = job.cancellationRequestedAt ? 'cancelled' :
           task.attemptCount < task.maxAttempts ? 'pending' : 'failed';
-        task.error = 'Page audit could not be completed.';
+        task.error = failure;
       }
       if (task.status !== 'pending') task.completedAt = now();
       updateProgress(job);
@@ -197,7 +200,17 @@ export class ProjectAuditWorker {
 
   private async evaluate(html: string, pageId: string, ownership: ProjectJobRecord['ownership']) {
     if (!html) throw new Error('Imported page HTML is missing.');
-    const summary = await this.auditPage(html);
+    const input = await this.auditPage(html);
+    const summary = summarizeProjectMeasurements(input);
+    const viewports = new Map<string, { width: number; height: number }>();
+    for (const item of summary.items) {
+      for (const measurement of item.measurements) {
+        if (measurement.executionStatus === 'completed' || measurement.executionStatus === 'partial') {
+          const { viewport } = measurement;
+          viewports.set(`${viewport.width}x${viewport.height}`, viewport);
+        }
+      }
+    }
     const ids = new Set(summary.items.map(({ id }) => id));
     if (summary.items.length !== this.metricIds.size || ids.size !== this.metricIds.size ||
         [...ids].some((id) => !this.metricIds.has(id))) {
@@ -214,6 +227,6 @@ export class ProjectAuditWorker {
       else if (item.status === 'needs_review') coverage.needsReview++;
       else coverage[item.status]++;
     }
-    return { summary, coverage, evidence };
+    return { summary, coverage, evidence, viewports: [...viewports.values()] };
   }
 }

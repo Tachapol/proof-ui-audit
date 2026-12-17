@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import type { ProjectSummary } from '@/lib/project/backend/measurements';
 import type { ChecklistSummary } from '@/lib/checklist/types';
 import { ProjectIdSchema } from '../ids';
 import { PageCoverageSummarySchema, ProjectWorkspaceDocumentSchema } from '../schema';
@@ -11,7 +12,7 @@ const SnapshotSchema = z.object({
   project: ProjectWorkspaceDocumentSchema,
   htmlByPage: z.record(z.string()),
   results: z.record(z.record(z.object({
-    summary: z.custom<ChecklistSummary>((value) =>
+    summary: z.custom<ChecklistSummary | ProjectSummary>((value) =>
       typeof value === 'object' && value !== null && 'items' in value && Array.isArray(value.items)),
     coverage: PageCoverageSummarySchema,
   }))),

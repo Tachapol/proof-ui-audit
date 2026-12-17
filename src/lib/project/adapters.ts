@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { ProjectSummary } from './backend/measurements';
 import {
   CHECKLIST_METRICS,
   type BatchAuditReport,
@@ -111,15 +112,20 @@ export function adaptChecklistMetricDefinitions(): OperationalMetricMeta[] {
 export function adaptChecklistSummaryToEvidence(params: {
   ownership: ProjectOwnership;
   pageId: PageNodeId;
-  summary: ChecklistSummary;
+  summary: ChecklistSummary | ProjectSummary;
   viewport?: Viewport;
   recordedAt?: string;
 }): EvidenceRecord[] {
   const recordedAt = params.recordedAt ?? new Date().toISOString();
-  const viewport = params.viewport ?? { width: 1280, height: 800 };
 
   return params.summary.items.map((item) => {
-    const mapped = mapChecklistStatusToEvaluation(item.status);
+    const details = 'measurements' in item ? item : undefined;
+    const mapped = item.status === 'notEvaluated'
+      ? { status: 'not_evaluated', applicability: item.applicability, notEvaluatedReason: item.measuredSummary }
+      : mapChecklistStatusToEvaluation(item.status);
+    const measured = details?.measurements.filter((entry) =>
+      entry.executionStatus === 'completed' || entry.executionStatus === 'partial');
+    const viewport = details ? (measured?.length === 1 ? measured[0].viewport : undefined) : params.viewport;
     const metricDef = CHECKLIST_METRICS.find((m) => m.id === item.id);
     const evidenceKind =
       metricDef?.source === 'audit-rule'
@@ -143,12 +149,16 @@ export function adaptChecklistSummaryToEvidence(params: {
       metricVersion: 'v1.0-semester1',
       status: mapped.status,
       applicability: mapped.applicability,
-      notEvaluatedReason: mapped.notEvaluatedReason,
+      notEvaluatedReason: details && item.status === 'notApplicable' ? item.measuredSummary : mapped.notEvaluatedReason,
       observed: {
         affectedCount: item.affectedCount,
         samples: item.samples,
         rawSelectors: item.rawSelectors ?? [],
         viewportLabel: item.viewport,
+        ...(details && {
+          viewportMeasurements: details.measurements,
+          occurrences: details.occurrences,
+        }),
       },
       expected: {
         criterion: item.criterion,
@@ -161,7 +171,7 @@ export function adaptChecklistSummaryToEvidence(params: {
       provenance: {
         sourceKind: 'observed',
         method: 'deterministic_dom',
-        confidence: item.status === 'needsReview' ? 0.6 : 1,
+        confidence: item.status === 'notEvaluated' ? 0 : item.status === 'needsReview' ? 0.6 : 1,
         producerVersion: 'v1.0-semester1',
         recordedAt,
       },

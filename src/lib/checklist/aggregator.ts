@@ -164,6 +164,10 @@ export function buildChecklistSummary(
     };
   });
 
+  return summarizeChecklistItems(items);
+}
+
+export function summarizeChecklistItems(items: ChecklistItemResult[]): ChecklistSummary {
   const pillars = CHECKLIST_PILLARS.map((p) => {
     const pillarItems = items.filter((i) => i.pillar === p.id);
     const applicable = pillarItems.filter((i) => i.status !== 'notApplicable');

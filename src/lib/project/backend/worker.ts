@@ -1,4 +1,4 @@
-import { runFullChecklistAudit } from '@/lib/checklist/dom-evaluators';
+import { measureProjectPage } from './audit-page';
 import { projectAuditOrigin } from './config';
 import { ProjectAuditWorker } from './jobs';
 import { ProjectStore } from './store';
@@ -9,9 +9,7 @@ export function startProjectWorker() {
   const origin = projectAuditOrigin();
   if (!origin || workerGlobals.proofuiProjectWorkerStarted) return;
   workerGlobals.proofuiProjectWorkerStarted = true;
-  const worker = new ProjectAuditWorker(new ProjectStore(), async (html) =>
-    (await runFullChecklistAudit({ html, localOrigin: origin })).summary,
-  );
+  const worker = new ProjectAuditWorker(new ProjectStore(), (html) => measureProjectPage(html, origin));
   const poll = async () => {
     let processed = false;
     try {

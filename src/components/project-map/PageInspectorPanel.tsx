@@ -11,6 +11,7 @@ import type {
   UserJourneyEvaluation,
   UserJourneyManifest,
 } from '@/lib/project';
+import type { Measurement } from '@/lib/project/backend/measurements';
 import { projectRequest, type JobResponse, type PageResult } from '@/lib/project-map/api';
 import {
   type FindingScopeFilter,
@@ -717,6 +718,9 @@ function PageAuditEvidence({ evidence, auditPage }: { evidence: EvidenceRecord[]
     <section className="space-y-2 border-t border-[#EFEBF7] px-4 py-3" aria-label="Page audit evidence">
       <h3 className="text-xs font-semibold text-[#1F1B2E]">Page audit evidence</h3>
       {auditPage && <p className="text-[11px] text-[#5E5A78]">Latest job page status · {auditPage.status}</p>}
+      {checkpoint && 'executionErrors' in checkpoint.summary && checkpoint.summary.executionErrors.map((error) => (
+        <p key={error} className="break-words text-xs text-[#B42318]">{error}</p>
+      ))}
       {resultsUrl && !checkpoint && !checkpointError && <p role="status" className="text-xs">Loading page results…</p>}
       {checkpointError && <div role="alert" className="text-xs text-[#B42318]">
         {checkpointError}{' '}
@@ -728,15 +732,25 @@ function PageAuditEvidence({ evidence, auditPage }: { evidence: EvidenceRecord[]
         <ul className="divide-y divide-[#EFEBF7]">
           {evidence.map((item) => {
             const metric = metrics.get(item.metricId);
+            const measurements = Array.isArray(item.observed.viewportMeasurements)
+              ? item.observed.viewportMeasurements as Measurement[] : [];
             const status = item.applicability === 'not_applicable' ? 'Not applicable' :
               item.status === 'not_evaluated' ? 'Not evaluated' : item.status.replaceAll('_', ' ');
             return <li key={item.evidenceId}>
               <details className="py-2 text-xs">
                 <summary className="cursor-pointer text-[#1F1B2E]">
                   {metric?.title ?? item.metricId} <span className="text-[#5E5A78]">· {status}</span>
+                  {!measurements.length && <span> · Legacy result, viewport unverified. Re-audit to verify.</span>}
                 </summary>
                 <p className="mt-1 text-[#5E5A78]">{item.measuredSummary}</p>
-                {item.notEvaluatedReason && <p className="mt-1 text-[#5E5A78]">{item.notEvaluatedReason}</p>}
+                {measurements.map(({ viewport, executionStatus, outcome, reason, applicability }) => (
+                  <p key={viewport.width} className="mt-1 break-words text-[#5E5A78]">
+                    {viewport.width}×{viewport.height} · {executionStatus} · {applicability === 'not_applicable'
+                      ? 'Not applicable' : outcome === 'needsReview' ? 'Needs review' : outcome ?? 'Not evaluated'}
+                    {reason && executionStatus !== 'completed' && ` · ${reason}`}
+                  </p>
+                ))}
+                {item.notEvaluatedReason && item.notEvaluatedReason !== item.measuredSummary && <p className="mt-1 text-[#5E5A78]">{item.notEvaluatedReason}</p>}
                 {item.selector && <p className="mt-1 font-mono text-[11px] text-[#5E5A78]">{item.selector}</p>}
                 {metric && <p className="mt-1 text-[#5E5A78]">{metric.criterion}</p>}
               </details>

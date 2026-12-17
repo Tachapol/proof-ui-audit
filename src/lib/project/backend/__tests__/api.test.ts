@@ -1,13 +1,30 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { chromium } from '@playwright/test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { evaluateTargetSize } from '@/lib/audit/rules/target-size';
+import { evaluateReflow } from '@/lib/audit/rules/reflow';
+import { unavailablePilotMetric } from '@/lib/audit/pilot-metrics';
+import { evaluateDomChecklistMetrics } from '@/lib/checklist/dom-evaluators';
 import { GET, POST } from '@/app/api/projects/[[...parts]]/route';
-import { buildChecklistSummary } from '@/lib/checklist/aggregator';
+import { desktop, mobile, summarizeProjectMeasurements, type PageMeasurements } from '../measurements';
+import { measureProjectPage } from '../audit-page';
 import { ProjectAuditWorker } from '../jobs';
 import { ProjectStore } from '../store';
 
-const auditSummary = buildChecklistSummary([], {});
+const measurements: PageMeasurements = {
+  issues: [], metricResults: [], errors: [],
+  executions: [desktop, mobile].map((viewport) => ({ viewport, loaded: true, completed: [], noCandidates: [], errors: {} })),
+  findings: {
+    'document-metadata': {
+      id: 'document-metadata', status: 'pass', measuredSummary: 'Title and language present.',
+      affectedCount: 0, samples: [], recommendation: 'Keep title and language.',
+    },
+  },
+};
 const bundle = {
   projectName: 'Storefront',
   entryRoute: '/store/',
@@ -98,7 +115,7 @@ describe('P0 project API and durable jobs', () => {
 
     const run = vi.fn(async (html: string) => {
       if (html.includes('<title>Cart')) throw new Error('injected browser failure');
-      return auditSummary;
+      return measurements;
     });
     const firstWorker = new ProjectAuditWorker(new ProjectStore(directory), run);
     await Promise.all([firstWorker.runOnce(), firstWorker.runOnce()]);
@@ -114,11 +131,201 @@ describe('P0 project API and durable jobs', () => {
     expect(final.progress).toEqual({ totalPages: 2, finishedPages: 2, percent: 100 });
     expect(final.pages[1]).toMatchObject({ status: 'failed', attemptCount: 2 });
     const result = await (await call('GET', [...location, 'results', pageId])).json();
-    expect(result.summary).toEqual(auditSummary);
+    expect(result.summary).toEqual(summarizeProjectMeasurements(measurements));
     expect(result.coverage.applicable + result.coverage.notApplicable + result.coverage.notEvaluated).toBe(36);
     const { project } = await (await call('GET', [projectId])).json();
     expect(project.evidence).toHaveLength(36);
     expect(project.graph.pages[1].coverage.notEvaluated).toBe(36);
+  });
+
+  it('rejects a loaded page with no measurements even when the checklist has 36 definitions', () => {
+    expect(() => summarizeProjectMeasurements({ ...measurements, findings: {} })).toThrow('No usable browser measurements');
+  });
+
+  it('preserves within-viewport violations and incomplete pilot coverage after interruption', () => {
+    const result = summarizeProjectMeasurements({
+      ...measurements, focusPending: true, domError: 'Keyboard probe interrupted',
+      findings: {
+        'focus-visible': { id: 'focus-visible', status: 'fail', measuredSummary: 'Outline suppressed',
+          affectedCount: 1, samples: ['button'], recommendation: 'Restore the outline.' },
+      },
+      executions: [{ ...measurements.executions[0], error: 'Target measurement interrupted' }],
+      issues: [evaluateTargetSize({ selector: '#a', element: 'button', width: 12, height: 12,
+        x: 0, y: 0, isInline: false, hasSufficientSpacing: false }, '/', desktop)],
+      metricResults: [{
+        ...unavailablePilotMetric('heading-hierarchy', '/', desktop, 'error', 'Invalid heading level'),
+        applicability: 'applicable', executionStatus: 'partial', measurements: [{ level: 2, outcome: 'pass' }],
+      }],
+    });
+    expect(result.totalPassed).toBe(0);
+    expect(result.totalFailed).toBe(2);
+    expect(result.totalNotEvaluated).toBe(34);
+    for (const id of ['focus-visible', 'target-size']) {
+      const metric = result.items.find((item) => item.id === id)!;
+      expect(metric.status).toBe('fail');
+      expect(metric.measurements[0]).toMatchObject({ executionStatus: 'partial', outcome: 'fail', viewport: desktop });
+      expect(metric.measurements[0].reason).toContain('interrupted');
+    }
+    const pilot = result.items.find((item) => item.id === 'heading-hierarchy')!;
+    expect(pilot.status).toBe('notEvaluated');
+    expect(pilot.measuredSummary).toContain('Invalid heading level');
+    expect(pilot.measurements[0].measurements).toEqual([{ level: 2, outcome: 'pass' }]);
+  });
+
+  it('reports a measured keyboard violation when a later Tab sample fails', async () => {
+    const browser = {
+      newContext: vi.fn().mockResolvedValue({
+        newPage: vi.fn().mockResolvedValue({
+          goto: vi.fn().mockResolvedValue({ ok: () => true }),
+          content: vi.fn().mockResolvedValue('<button id="save">Save</button>'),
+          evaluate: vi.fn()
+            .mockResolvedValueOnce({
+              'focus-visible': { id: 'focus-visible', status: 'pass', measuredSummary: 'No suppression found' },
+            })
+            .mockResolvedValueOnce({ selector: '#save', hasIndicator: false }),
+          keyboard: { press: vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Tab interrupted')) },
+        }),
+      }),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(chromium, 'launch').mockResolvedValue(browser as unknown as Awaited<ReturnType<typeof chromium.launch>>);
+    const onMeasured = vi.fn();
+
+    await expect(evaluateDomChecklistMetrics('http://localhost/', 'http://localhost', onMeasured)).rejects.toThrow('Tab interrupted');
+
+    expect(onMeasured.mock.calls[0]).toEqual([{}, true]);
+    expect(onMeasured).toHaveBeenLastCalledWith({
+      'focus-visible': expect.objectContaining({ status: 'fail', affectedCount: 1, samples: ['#save'] }),
+    }, true);
+  });
+
+  it.each(['HTTP 404', 'Browser launch failure'])('retries %s without publishing a false checkpoint', async (error) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { projectId, revision, graph } = await importBundle();
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'render-failure',
+    })).json();
+
+    // Return a valid-looking document with a failing status to exercise both real navigation checks.
+    const server = createServer((_request, response) => {
+      response.writeHead(404, { 'Content-Type': 'text/html' });
+      response.end('<html lang="en"><title>Missing page</title><main><h1>Missing page</h1></main></html>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a TCP test server.');
+      const origin = `http://127.0.0.1:${address.port}`;
+      if (error === 'Browser launch failure') {
+        vi.spyOn(chromium, 'launch').mockRejectedValue(new Error('Injected browser launch failure'));
+      }
+      const worker = new ProjectAuditWorker(new ProjectStore(directory), async (html) =>
+        html.includes('<title>Cart') ? measureProjectPage(html, origin) : measurements);
+      for (let i = 0; i < 3; i++) expect(await worker.runOnce()).toBe(true);
+      const location = [projectId, 'jobs', job.jobId];
+      const final = await (await call('GET', location)).json();
+      expect(final.job.status).toBe('completed_partial');
+      expect(final.job.tasks[1]).toMatchObject({ status: 'failed', attemptCount: 2, error: expect.stringContaining(error) });
+      if (error === 'HTTP 404') {
+        expect(final.job.tasks[1].error).toContain('DOM render failed (HTTP 404)');
+        expect(final.job.tasks[1].error).toContain('at 320px (HTTP 404)');
+      }
+      expect((await call('GET', [...location, 'results', graph.pages[1].pageId])).status).toBe(404);
+      const { project } = await new ProjectStore(directory).read(projectId);
+      expect(project.evidence).toHaveLength(36);
+      expect(project.graph.pages[1].viewportsAudited).toEqual([]);
+      expect(project.graph.pages[1].coverage.notEvaluated).toBe(36);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  }, 15_000);
+
+  it('retains a partial failure but never certifies a partial pass or an absent measurement', async () => {
+    const { projectId, revision } = await importBundle();
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'incomplete',
+    })).json();
+    const worker = new ProjectAuditWorker(new ProjectStore(directory), async (html) => {
+      const size = html.includes('<title>Cart') ? 48 : 12;
+      return {
+        ...measurements,
+        executions: [
+          { ...measurements.executions[0], completed: ['target-size'] },
+          { ...measurements.executions[1], errors: { reflow: '320px extraction failed' }, error: 'Comparison interrupted' },
+        ],
+        issues: [evaluateTargetSize({ selector: '#a', element: 'button', width: size, height: size,
+          x: 0, y: 0, isInline: false, hasSufficientSpacing: false }, '/', desktop)],
+        metricResults: [desktop, mobile].flatMap((viewport) => [
+          unavailablePilotMetric('heading-hierarchy', '/', viewport, 'error', 'Heading extraction failed'),
+          { ...unavailablePilotMetric('touch-target-spacing', '/', viewport, 'skipped', 'No pairs'),
+            applicability: 'not_applicable' as const },
+        ]),
+      };
+    });
+    await worker.runOnce();
+    await worker.runOnce();
+    const { project } = await new ProjectStore(directory).read(projectId);
+    for (const [index, page] of project.graph.pages.entries()) {
+      const record = (id: string) => project.evidence.find((e) => e.pageId === page.pageId && e.metricId === id)!;
+      expect(record('document-metadata')).toMatchObject({ status: 'passed', viewport: desktop });
+      expect(record('focus-visible').notEvaluatedReason).toContain('DOM measurement missing');
+      expect(record('reflow')).toMatchObject({ status: 'not_evaluated', applicability: 'unknown' });
+      expect(record('reflow').viewport).toBeUndefined();
+      expect(record('reflow').notEvaluatedReason).toContain('320px extraction failed');
+      expect(record('heading-hierarchy').notEvaluatedReason).toContain('Heading extraction failed');
+      expect(record('touch-target-spacing').applicability).toBe('not_applicable');
+      expect(record('target-size')).toMatchObject({
+        status: index ? 'not_evaluated' : 'failed', applicability: 'applicable', viewport: desktop,
+      });
+      expect(page.viewportsAudited).toEqual([desktop]);
+      expect(page.coverage).toEqual({ passed: 1, failed: index ? 0 : 1, needsReview: 0, applicable: 2,
+        notApplicable: 1, notEvaluated: index ? 34 : 33 });
+      const checkpoint = await (await call('GET', [projectId, 'jobs', job.jobId, 'results', page.pageId])).json();
+      expect(checkpoint.coverage).toEqual(page.coverage);
+      expect(checkpoint.summary.executionErrors).toContain('320px extraction failed');
+      expect(checkpoint.summary.totalNotEvaluated).toBe(page.coverage.notEvaluated);
+    }
+  });
+
+  it('persists mobile reflow and mixed target observations once per page and metric', async () => {
+    const { projectId, revision } = await (await call('POST', [], {
+      projectName: 'Viewport control', pages: Array.from({ length: 5 }, (_, i) => ({
+        filename: i + '.html', routePath: '/' + i + '.html', html: '<title>Example</title>',
+      })),
+    })).json();
+    const { job } = await (await call('POST', [projectId, 'jobs'], {
+      revisionId: revision.revisionId, idempotencyKey: 'viewports',
+    })).json();
+    const worker = new ProjectAuditWorker(new ProjectStore(directory), async () => ({
+      ...measurements,
+      executions: measurements.executions.map((e) => ({ ...e, completed: ['target-size', 'reflow'] })),
+      issues: [
+        ...evaluateReflow({ viewport: mobile, scrollWidth: 640, clientWidth: 320, horizontalOverflowPx: 320,
+          hasDocumentHorizontalScroll: true, overflowingElements: [] }, '/'),
+        ...[desktop, mobile].map((viewport) => evaluateTargetSize({ selector: '#a', element: 'button',
+          width: viewport === mobile ? 12 : 44, height: 44, x: 0, y: 0, isInline: false,
+          hasSufficientSpacing: false }, '/', viewport)),
+      ],
+    }));
+    for (let i = 0; i < 5; i++) await worker.runOnce();
+    const { project, results } = await new ProjectStore(directory).read(projectId);
+    expect(project.evidence).toHaveLength(180);
+    expect(new Set(project.evidence.map((e) => e.evidenceId)).size).toBe(180);
+    for (const { pageId } of project.graph.pages) {
+      const evidence = project.evidence.filter((e) => e.pageId === pageId);
+      const summary = results[job.jobId][pageId].summary;
+      expect(new Set(evidence.map((e) => e.metricId))).toEqual(new Set(summary.items.map((i) => i.id)));
+      expect(evidence.find((e) => e.metricId === 'reflow')).toMatchObject({ status: 'failed', viewport: mobile });
+      const target = evidence.find((e) => e.metricId === 'target-size')!;
+      expect(target.viewport).toBeUndefined();
+      expect(target.observed.occurrences).toMatchObject([
+        { viewport: desktop, status: 'pass', measured: { width: 44 } },
+        { viewport: mobile, status: 'candidateFail', measured: { width: 12 } },
+      ]);
+      expect(target.status).toBe('failed');
+      expect(summary.totalFailed).toBe(2);
+    }
   });
 
   it('isolates projects, page evidence, jobs and idempotency keys', async () => {
@@ -154,7 +361,7 @@ describe('P0 project API and durable jobs', () => {
     expect(cancelled.job.status).toBe('cancelled');
     expect(cancelled.pages[0]).toMatchObject({ status: 'cancelled', attemptCount: 0 });
 
-    const audit = vi.fn(async () => auditSummary);
+    const audit = vi.fn(async () => measurements);
     const worker = new ProjectAuditWorker(new ProjectStore(directory), audit);
     expect(await worker.runOnce()).toBe(true);
     expect(await worker.runOnce()).toBe(false);
@@ -185,10 +392,10 @@ describe('P0 project API and durable jobs', () => {
       project.jobs[0].tasks[0].attemptCount = 1;
       return { changed: true, value: undefined };
     });
-    let finish!: (value: typeof auditSummary) => void;
+    let finish!: (value: typeof measurements) => void;
     let signal!: () => void;
     const started = new Promise<void>((resolve) => { signal = resolve; });
-    const audit = new Promise<typeof auditSummary>((resolve) => { finish = resolve; });
+    const audit = new Promise<typeof measurements>((resolve) => { finish = resolve; });
     const worker = new ProjectAuditWorker(store, () => { signal(); return audit; });
     const tick = worker.runOnce();
     await started;
@@ -196,7 +403,7 @@ describe('P0 project API and durable jobs', () => {
     const during = await (await call('POST', [...location, 'cancel'])).json();
     expect(during.job.status).toBe('running');
     expect(during.pages.map((page: { status: string }) => page.status)).toEqual(['running', 'cancelled']);
-    finish(auditSummary);
+    finish(measurements);
     await tick;
     const end = await (await call('POST', [...location, 'cancel'])).json();
     expect(end.job.status).toBe('cancelled');

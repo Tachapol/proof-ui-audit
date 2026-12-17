@@ -27,7 +27,8 @@ function resolveTarget(input: { html?: string; url?: string; localOrigin: string
  */
 export async function evaluateDomChecklistMetrics(
   targetUrl: string,
-  localOrigin: string
+  localOrigin: string,
+  onMeasured?: (findings: Record<string, DomCheckFinding>, focusPending: boolean) => void
 ): Promise<{
   findings: Record<string, DomCheckFinding>;
   pageHtml: string;
@@ -46,10 +47,13 @@ export async function evaluateDomChecklistMetrics(
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
-    await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 15000 }).catch(async () => {
-      await page.goto(targetUrl, { waitUntil: 'load', timeout: 15000 });
+    const response = await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 15000 }).catch(async () => {
+      return page.goto(targetUrl, { waitUntil: 'load', timeout: 15000 });
     });
 
+    if (onMeasured && !response?.ok()) {
+      throw new Error(`DOM render failed (HTTP ${response?.status() ?? 'no response'}).`);
+    }
     const pageHtml = await page.content();
 
     const findings = await page.evaluate((): Record<string, DomCheckFinding> => {
@@ -703,29 +707,56 @@ export async function evaluateDomChecklistMetrics(
       return result;
     });
 
-    // Live keyboard Tab verification for focus-visible
-    const tabSamples: Array<{ selector: string; hasIndicator: boolean }> = [];
-    for (let t = 0; t < 3; t++) {
-      await page.keyboard.press('Tab');
-      const activeCheck = await page.evaluate(() => {
-        const el = document.activeElement;
-        if (!el || el === document.body || el === document.documentElement) return null;
-        const hasFocusStyle = (node: Element | null) => {
-          if (!node) return false;
-          const s = window.getComputedStyle(node);
-          const outlineOk = s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0;
-          const shadowOk = s.boxShadow !== 'none' && s.boxShadow.trim() !== '';
-          return outlineOk || shadowOk;
-        };
-        const parentHasFocus =
-          (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && hasFocusStyle(el.parentElement);
-        const selector = el.id ? `#${el.id}` : el.tagName.toLowerCase();
-        return { selector, hasIndicator: hasFocusStyle(el) || parentHasFocus };
-      });
-      if (activeCheck) tabSamples.push(activeCheck);
+    // A stylesheet violation is evidence even if the keyboard probe is interrupted.
+    if (onMeasured) {
+      const partial = { ...findings };
+      if (partial['focus-visible']?.status !== 'fail') delete partial['focus-visible'];
+      onMeasured(partial, true);
     }
 
-    if (tabSamples.length === 0) {
+    // Live keyboard Tab verification for focus-visible
+    const tabSamples: Array<{ selector: string; hasIndicator: boolean }> = [];
+    const missingFocusFinding = (): DomCheckFinding | undefined => {
+      const missingFocus = tabSamples.filter((sample) => !sample.hasIndicator);
+      if (!missingFocus.length) return undefined;
+      return {
+        id: 'focus-visible',
+        status: 'fail',
+        measuredSummary: `${missingFocus.length}/${tabSamples.length} Tab-focused element(s) lack visible outline or box-shadow`,
+        affectedCount: missingFocus.length,
+        samples: missingFocus.map((sample) => sample.selector),
+        recommendation: 'Add visible :focus-visible { outline: 2px solid ...; outline-offset: 2px; } styles.',
+      };
+    };
+    try {
+      for (let t = 0; t < 3; t++) {
+        await page.keyboard.press('Tab');
+        const activeCheck = await page.evaluate(() => {
+          const el = document.activeElement;
+          if (!el || el === document.body || el === document.documentElement) return null;
+          const hasFocusStyle = (node: Element | null) => {
+            if (!node) return false;
+            const s = window.getComputedStyle(node);
+            const outlineOk = s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0;
+            const shadowOk = s.boxShadow !== 'none' && s.boxShadow.trim() !== '';
+            return outlineOk || shadowOk;
+          };
+          const parentHasFocus =
+            (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && hasFocusStyle(el.parentElement);
+          const selector = el.id ? `#${el.id}` : el.tagName.toLowerCase();
+          return { selector, hasIndicator: hasFocusStyle(el) || parentHasFocus };
+        });
+        if (activeCheck) tabSamples.push(activeCheck);
+      }
+    } catch (error) {
+      const violation = missingFocusFinding();
+      if (onMeasured && violation) {
+        onMeasured({ ...findings, 'focus-visible': violation }, true);
+      }
+      throw error;
+    }
+
+    if (tabSamples.length === 0 && !(onMeasured && findings['focus-visible']?.status === 'fail')) {
       findings['focus-visible'] = {
         id: 'focus-visible',
         status: 'needsReview',
@@ -735,16 +766,9 @@ export async function evaluateDomChecklistMetrics(
         recommendation: 'Verify keyboard Tab order and :focus-visible indicators manually.',
       };
     } else {
-      const missingFocus = tabSamples.filter((s) => !s.hasIndicator);
-      if (missingFocus.length > 0) {
-        findings['focus-visible'] = {
-          id: 'focus-visible',
-          status: 'fail',
-          measuredSummary: `${missingFocus.length}/${tabSamples.length} Tab-focused element(s) lack visible outline or box-shadow`,
-          affectedCount: missingFocus.length,
-          samples: missingFocus.map((s) => s.selector),
-          recommendation: 'Add visible :focus-visible { outline: 2px solid ...; outline-offset: 2px; } styles.',
-        };
+      const violation = missingFocusFinding();
+      if (violation) {
+        findings['focus-visible'] = violation;
       } else if (findings['focus-visible']?.status === 'pass') {
         findings['focus-visible'] = {
           ...findings['focus-visible'],
@@ -752,6 +776,8 @@ export async function evaluateDomChecklistMetrics(
         };
       }
     }
+
+    onMeasured?.(findings, false);
 
     // Capture 1280x800 desktop nav labels & screenshot before resizing to 320px
     const desktopNavLabels = await page.evaluate(() => {

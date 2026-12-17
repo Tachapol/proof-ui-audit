@@ -48,6 +48,21 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
 
   const evidence = page.getByRole('region', { name: 'Page audit evidence' });
   await expect(evidence.locator('details')).toHaveCount(36);
+  const headings = evidence.locator('details').filter({ hasText: 'Heading Hierarchy' });
+  await expect(headings.locator('summary')).toContainText('Not evaluated');
+  await headings.locator('summary').click();
+  await expect(headings).toContainText('No comparable heading transition');
+  await headings.locator('summary').click();
+  const reflow = evidence.locator('details').filter({ hasText: 'Mobile Reflow (320px)' });
+  await reflow.locator('summary').click();
+  await expect(reflow).toContainText('320×640 · completed');
+  await expect(reflow).not.toContainText('1280×800');
+  await reflow.locator('summary').click();
+  const targets = evidence.locator('details').filter({ hasText: 'Target Size' });
+  await targets.locator('summary').click();
+  await expect(targets).toContainText('1280×800 · completed');
+  await expect(targets).toContainText('320×640 · completed');
+  await targets.locator('summary').click();
   await expect(page.getByText('No project findings are recorded for this page.')).toBeVisible();
   await expect(page.getByText(/prototype|simulated/i)).toHaveCount(0);
   const inspector = page.getByRole('complementary', { name: 'Selected page detail and issue inspector' });
@@ -85,6 +100,10 @@ test('imports five pages, reconnects after reload, and shows only recorded audit
   await page.reload();
   await expect(page.getByText('Audit completed · 5/5 pages finished · 100%')).toBeVisible();
   await expect(evidence.locator('details')).toHaveCount(36);
+  await reflow.locator('summary').click();
+  await expect(reflow).toContainText('320×640 · completed');
+  await expect(reflow).not.toContainText('1280×800');
+  await expect(headings.locator('summary')).toContainText('Not evaluated');
 });
 
 test('cancels an audit, then starts a fresh job when retrying', async ({ page }) => {

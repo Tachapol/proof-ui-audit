@@ -1,4 +1,5 @@
 import type { ProjectGraph, ProjectJobRecord, ProjectWorkspaceDocument, PageCoverageSummary } from '@/lib/project';
+import type { ProjectSummary } from '@/lib/project/backend/measurements';
 import type { ChecklistSummary } from '@/lib/checklist/types';
 
 export interface ProjectListItem {
@@ -22,7 +23,7 @@ export interface JobResponse {
 
 export interface PageResult {
   pageId: string;
-  summary: ChecklistSummary;
+  summary: ChecklistSummary | ProjectSummary;
   coverage: PageCoverageSummary;
 }
 

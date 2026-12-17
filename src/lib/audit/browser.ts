@@ -18,7 +18,17 @@ import { evaluateTouchTargetSpacing, evaluateHeadingHierarchy, unavailablePilotM
 
 const SCREENSHOTS_DIR = path.resolve(process.cwd(), 'public/screenshots');
 
+export interface ViewportExecution {
+  viewport: Viewport;
+  loaded: boolean;
+  completed: string[];
+  noCandidates: string[];
+  errors: Record<string, string>;
+  error?: string;
+}
+
 export interface AuditOptions {
+  onExecution?: (execution: ViewportExecution) => void;
   pilotScope?: PilotScope;
   enablePilotMetrics?: boolean;
   url: string;
@@ -64,6 +74,7 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
     });
 
     for (const viewport of viewports) {
+      const execution: ViewportExecution = { viewport, loaded: false, completed: [], noCandidates: [], errors: {} };
       let context: BrowserContext | null = null;
       let page: Page | null = null;
 
@@ -156,22 +167,27 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
 
         if (ssrfViolation) {
           errors.push(`Blocked navigation: ${ssrfViolation} on ${viewport.width}px.`);
+          execution.error = errors.at(-1);
           continue;
         }
 
         if (!response || !response.ok()) {
           errors.push(`Failed to load ${options.url} at ${viewport.width}px (HTTP ${response?.status() || 'No response'})`);
+          execution.error = errors.at(-1);
           continue;
         }
 
+        execution.loaded = true;
         await page.waitForTimeout(300);
 
         if (viewport.width === 320) {
           try {
             const measurement = await page.evaluate(extractReflowMeasurement, { viewport, selector: options.pilotScope?.selector });
             issues.push(...evaluateReflow(measurement, options.url));
+            execution.completed.push('reflow');
           } catch (error) {
             errors.push(`Reflow extraction at 320px failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+            execution.errors.reflow = errors.at(-1)!;
           }
         }
 
@@ -340,6 +356,9 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
           await captureIssueScreenshot(issue);
           issues.push(issue);
         }
+
+        execution.completed.push('target-size');
+        if (!rawTargets.length) execution.noCandidates.push('target-size');
 
         // 2. Measure Text Contrast candidates with full ancestor compositing
         const rawTexts = await page.evaluate(() => {
@@ -531,6 +550,9 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
           issues.push(issue);
         }
 
+        execution.completed.push('text-contrast');
+        if (!rawTexts.length) execution.noCandidates.push('text-contrast');
+
         // 3. Measure Non-text Contrast candidates
         const rawNonText = await page.evaluate(() => {
           const components = Array.from(
@@ -590,6 +612,9 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
           await captureIssueScreenshot(issue);
           issues.push(issue);
         }
+
+        execution.completed.push('non-text-contrast');
+        if (!rawNonText.length) execution.noCandidates.push('non-text-contrast');
 
         // 4. Measure Text Spacing candidates (capture baseline, apply minimum-preserving override, capture candidate, restore)
         try {
@@ -791,7 +816,10 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
             // Match and evaluate each candidate
             for (const base of baselineData) {
               const cand = candidateData.find((c) => c.selector === base.selector);
-              if (!cand) continue;
+              if (!cand) {
+                execution.errors['text-spacing'] = 'An override measurement was missing for a baseline target.';
+                continue;
+              }
 
               const isNewDocOverflow =
                 base.docScrollW <= base.docClientW + 1.0 &&
@@ -820,6 +848,8 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
               issues.push(issue);
             }
           }
+          if (!execution.errors['text-spacing']) execution.completed.push('text-spacing');
+          if (!baselineData.length) execution.noCandidates.push('text-spacing');
         } finally {
           // Guaranteed complete restoration: reset modified styles & clear state
           await page.evaluate(() => {
@@ -833,7 +863,9 @@ export async function runBrowserAudit(options: AuditOptions): Promise<{
         }
       } catch (err: any) {
         errors.push(`Error auditing ${options.url} at ${viewport.width}px: ${err.message}`);
+        execution.error = errors.at(-1);
       } finally {
+        options.onExecution?.(execution);
         // Safe browser resource cleanup on success and failure (Item A.7)
         if (page) await page.close().catch(() => {});
         if (context) await context.close().catch(() => {});
