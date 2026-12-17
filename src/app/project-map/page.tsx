@@ -9,7 +9,13 @@ export const metadata: Metadata = {
 export default async function ProjectMapPage({
   searchParams,
 }: {
-  searchParams: Promise<{ project?: string }>;
+  searchParams: Promise<{ project?: string; job?: string }>;
 }) {
-  return <ProjectMapSession initialProjectId={(await searchParams).project} />;
+  const params = await searchParams;
+  return (
+    <ProjectMapSession
+      initialProjectId={params.project}
+      initialJobId={params.job}
+    />
+  );
 }

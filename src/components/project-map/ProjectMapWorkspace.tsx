@@ -4,12 +4,13 @@ import { useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import type { ProjectWorkspaceDocument } from '@/lib/project';
 import { isActiveJob, type JobResponse } from '@/lib/project-map/api';
-import {
-  type DevPanelTabId,
-  type FindingScopeFilter,
-  type InspectorTabId,
-  type JourneyOverlayMode,
-  type MapViewMode,
+import { countAuditOutcomes } from '@/lib/project-map/session-state';
+import type {
+  DevPanelTabId,
+  FindingScopeFilter,
+  InspectorTabId,
+  JourneyOverlayMode,
+  MapViewMode,
 } from '@/lib/project-map/view-types';
 import {
   ArrowLeft,
@@ -38,12 +39,70 @@ interface ProjectMapWorkspaceProps {
   onRefresh: () => void;
   onStart: () => void;
   onCancel: () => void;
+  onSelectJob: (jobId: string) => void;
   onImport: () => void;
   projectPicker: ReactNode;
 }
 
+function formatJobStatusSummary(job: JobResponse): {
+  tone: 'neutral' | 'violet' | 'amber' | 'red' | 'green';
+  text: string;
+} {
+  const counts = countAuditOutcomes(job);
+  const cancelling = Boolean(job.job.cancellationRequestedAt) && isActiveJob(job.job);
+
+  if (cancelling) {
+    return {
+      tone: 'amber',
+      text: `Audit cancelling · ${counts.completed}/${counts.total} completed before halt`,
+    };
+  }
+
+  switch (job.job.status) {
+    case 'queued':
+      return {
+        tone: 'neutral',
+        text: `Audit queued · 0/${counts.total} pages audited`,
+      };
+    case 'running':
+      return {
+        tone: 'violet',
+        text: `Audit running · ${counts.completed}/${counts.total} completed`,
+      };
+    case 'completed':
+      return {
+        tone: 'green',
+        text: `Audit completed · ${counts.completed}/${counts.total} pages audited`,
+      };
+    case 'completed_partial':
+      return {
+        tone: 'amber',
+        text: `Audit partially completed · ${counts.completed}/${counts.total} audited · ${counts.failed} failed`,
+      };
+    case 'failed':
+      return {
+        tone: 'red',
+        text: `Audit failed · ${counts.completed}/${counts.total} completed · ${counts.failed} failed`,
+      };
+    case 'cancelled':
+      return {
+        tone: 'amber',
+        text: `Audit cancelled · ${counts.completed}/${counts.total} completed · ${counts.cancelled} cancelled`,
+      };
+  }
+}
+
 export function ProjectMapWorkspace({
-  document: initialDocument, job, busy, error, onRefresh, onStart, onCancel, onImport, projectPicker,
+  document: initialDocument,
+  job,
+  busy,
+  error,
+  onRefresh,
+  onStart,
+  onCancel,
+  onSelectJob,
+  onImport,
+  projectPicker,
 }: ProjectMapWorkspaceProps) {
   const [viewMode, setViewMode] = useState<MapViewMode>('graph');
   const [selectedPageId, setSelectedPageId] = useState<string>(
@@ -60,16 +119,16 @@ export function ProjectMapWorkspace({
 
   // Studio Zoom / Fit state (null = responsive Fit to container)
   const [zoom, setZoom] = useState<number | null>(null);
-  const [computedFitZoom, setComputedFitZoom] = useState<number>(0.84);
+  const [computedFitZoom, setComputedFitZoom] = useState<number>(0.82);
   const [fitNonce, setFitNonce] = useState<number>(0);
 
-  // Resizable & Collapsible Docked Inspector
+  // Resizable & Collapsible Docked Inspector (424px default for readable issue rows)
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
-  const [inspectorWidth, setInspectorWidth] = useState<number>(368);
-  const inspectorWidthRef = useRef<number>(368);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(424);
+  const inspectorWidthRef = useRef<number>(424);
   const [isResizingInspector, setIsResizingInspector] = useState<boolean>(false);
 
-  // Collapsible Developer Panel (closed by default)
+  // Collapsible Developer / Job Drawer (closed by default)
   const [devPanelOpen, setDevPanelOpen] = useState<boolean>(false);
   const [devPanelTab, setDevPanelTab] = useState<DevPanelTabId>('states');
 
@@ -83,13 +142,12 @@ export function ProjectMapWorkspace({
     }
   };
 
-  // Resizable Inspector Pointer & Keyboard Handlers
   const clampInspectorWidth = (w: number) => {
     const maxW =
       typeof window !== 'undefined'
-        ? Math.min(540, Math.max(360, Math.round(window.innerWidth * 0.44)))
-        : 520;
-    return Math.max(320, Math.min(maxW, w));
+        ? Math.min(580, Math.max(360, Math.round(window.innerWidth * 0.46)))
+        : 540;
+    return Math.max(340, Math.min(maxW, w));
   };
 
   const handleSplitterPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -153,7 +211,19 @@ export function ProjectMapWorkspace({
 
   const effectiveZoomDisplay = Math.round((zoom ?? computedFitZoom) * 100);
   const isRunning = isActiveJob(job?.job);
-  const needsRetry = job?.job.status === 'failed' || job?.job.status === 'completed_partial' || job?.job.status === 'cancelled';
+  const isQueued = job?.job.status === 'queued';
+  const needsRetry =
+    job?.job.status === 'failed' ||
+    job?.job.status === 'completed_partial' ||
+    job?.job.status === 'cancelled';
+
+  const statusBanner = job ? formatJobStatusSummary(job) : undefined;
+  const activeCount = initialDocument.jobs.filter(isActiveJob).length;
+  const outcomes = job ? countAuditOutcomes(job) : undefined;
+  const completedPercent =
+    outcomes && outcomes.total > 0
+      ? Math.round((outcomes.completed / outcomes.total) * 100)
+      : 0;
 
   return (
     <div className={`studio-workspace ${styles.workspaceRoot} [color-scheme:light]`}>
@@ -161,10 +231,10 @@ export function ProjectMapWorkspace({
         Skip to Project Map workspace
       </a>
 
-      {/* Slim Single-Row Desktop Inspection Toolbar (48px on desktop, wraps cleanly on narrow mobile) */}
+      {/* Slim Single-Row Desktop Inspection Toolbar */}
       <header className="relative min-h-12 lg:h-12 shrink-0 border-b border-[#E5DFEF] bg-white px-3.5 py-1.5 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 overflow-hidden">
-        {/* Left: Back + Title + Unobtrusive Prototype Badge */}
-        <div className="flex items-center gap-2.5 min-w-0">
+        {/* Left: Studio back + Project picker + Import */}
+        <div className="flex items-center gap-2 min-w-0">
           <Link
             href="/"
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-2 text-[11px] font-medium text-[#5E5A78] hover:border-[#CFC4EC] hover:text-[#1F1B2E]"
@@ -178,13 +248,16 @@ export function ProjectMapWorkspace({
 
           <h1 className="sr-only">Project Map · {initialDocument.projectName}</h1>
           {projectPicker}
-          <button type="button" onClick={onImport}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-2 text-[11px] font-medium text-[#5E5A78]">
+          <button
+            type="button"
+            onClick={onImport}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-2 text-[11px] font-medium text-[#5E5A78] hover:border-[#CFC4EC] hover:text-[#1F1B2E]"
+          >
             <Plus className="h-3 w-3" aria-hidden="true" /> Import
           </button>
         </div>
 
-        {/* Center: Graph/List Segmented Pill + Compact Journey & Cluster Selectors */}
+        {/* Center: Graph/List Segmented Pill + Journey/Cluster Selectors */}
         <div className="flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto">
           <div
             role="group"
@@ -219,47 +292,56 @@ export function ProjectMapWorkspace({
             </button>
           </div>
 
-          <label className="sr-only" htmlFor="pm-journey-select">
-            Journey Overlay
-          </label>
-          <select
-            id="pm-journey-select"
-            value={journeyMode}
-            onChange={(e) => setJourneyMode(e.target.value as JourneyOverlayMode)}
-            className="h-7 max-w-[200px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
-          >
-            <option value="off">Journey: Off</option>
-            {initialDocument.journeyEvaluations.map(({ executionEnvironment }) => (
-              <option key={executionEnvironment} value={executionEnvironment}>Journey: {executionEnvironment.replaceAll('_', ' ')}</option>
-            ))}
-          </select>
+          {initialDocument.journeyEvaluations.length > 0 && (
+            <>
+              <label className="sr-only" htmlFor="pm-journey-select">
+                Journey Overlay
+              </label>
+              <select
+                id="pm-journey-select"
+                value={journeyMode}
+                onChange={(e) => setJourneyMode(e.target.value as JourneyOverlayMode)}
+                className="h-7 max-w-[190px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
+              >
+                <option value="off">Journey: Off</option>
+                {initialDocument.journeyEvaluations.map(({ executionEnvironment }) => (
+                  <option key={executionEnvironment} value={executionEnvironment}>
+                    Journey: {executionEnvironment.replaceAll('_', ' ')}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
 
-          <label className="sr-only" htmlFor="pm-cluster-select">
-            Highlight Shared Cluster
-          </label>
-          <select
-            id="pm-cluster-select"
-            value={highlightedComponentId ?? ''}
-            onChange={(e) =>
-              setHighlightedComponentId(e.target.value ? e.target.value : null)
-            }
-            className="hidden md:block h-7 max-w-[196px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
-          >
-            <option value="">Cluster: None</option>
-            {initialDocument.sharedComponents.map((c) => {
-              const driftCount = c.instances.filter((i) => !i.matchesCanonical).length;
-              const shortLabel = c.label;
-              return (
-                <option key={c.clusterId} value={c.clusterId}>
-                  Cluster: {shortLabel}
-                  {driftCount > 0 ? ` (${driftCount} drift)` : ''}
-                </option>
-              );
-            })}
-          </select>
+          {initialDocument.sharedComponents.length > 0 && (
+            <>
+              <label className="sr-only" htmlFor="pm-cluster-select">
+                Highlight Shared Cluster
+              </label>
+              <select
+                id="pm-cluster-select"
+                value={highlightedComponentId ?? ''}
+                onChange={(e) =>
+                  setHighlightedComponentId(e.target.value ? e.target.value : null)
+                }
+                className="hidden md:block h-7 max-w-[196px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
+              >
+                <option value="">Cluster: None</option>
+                {initialDocument.sharedComponents.map((c) => {
+                  const driftCount = c.instances.filter((i) => !i.matchesCanonical).length;
+                  return (
+                    <option key={c.clusterId} value={c.clusterId}>
+                      Cluster: {c.label}
+                      {driftCount > 0 ? ` (${driftCount} drift)` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </>
+          )}
         </div>
 
-        {/* Right: Zoom Controls + Run Audit + Dev Drawer + Inspector Toggle */}
+        {/* Right: Zoom Controls + Run/Cancel/Retry + Dev Drawer + Inspector Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
           {viewMode === 'graph' && (
             <div
@@ -272,7 +354,7 @@ export function ProjectMapWorkspace({
                 aria-label="Zoom out graph"
                 onClick={() =>
                   setZoom((prev) =>
-                    Math.max(0.6, Number(((prev ?? computedFitZoom) - 0.1).toFixed(2)))
+                    Math.max(0.25, Number(((prev ?? computedFitZoom) - 0.1).toFixed(2)))
                   )
                 }
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-[#5E5A78] hover:bg-white hover:text-[#1F1B2E]"
@@ -314,7 +396,7 @@ export function ProjectMapWorkspace({
               type="button"
               onClick={onCancel}
               disabled={busy || Boolean(job?.job.cancellationRequestedAt)}
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#F0B4A4] bg-[#FEF3F2] px-2.5 text-[11px] font-semibold text-[#B42318] hover:bg-[#FEE4E2]"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#F0B4A4] bg-[#FEF3F2] px-2.5 text-[11px] font-semibold text-[#B42318] hover:bg-[#FEE4E2] disabled:opacity-50"
             >
               <Square className="h-3 w-3" aria-hidden="true" />
               {job?.job.cancellationRequestedAt ? 'Cancelling…' : 'Cancel'}
@@ -324,7 +406,7 @@ export function ProjectMapWorkspace({
               type="button"
               onClick={onStart}
               disabled={busy}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#7052B8] px-2.5 text-[11px] font-semibold text-white hover:bg-[#5F43A3]"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#7052B8] px-2.5 text-[11px] font-semibold text-white hover:bg-[#5F43A3] disabled:opacity-50"
               title="Run page audits for this project"
             >
               <Play className="h-3 w-3" aria-hidden="true" />
@@ -363,13 +445,17 @@ export function ProjectMapWorkspace({
           </button>
         </div>
 
-        {/* 2px progress accent line along bottom edge of toolbar while audit runs */}
+        {/* 2px progress accent line along bottom edge of toolbar while active */}
         {isRunning && (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[#ECE7F4]"
           >
-            <div className={`h-full bg-[#7052B8]`} style={{ width: `${job?.progress.percent ?? 0}%` }} />
+            {isQueued ? (
+              <div className={`${styles.toolbarProgressBar} h-full w-1/3 bg-[#7052B8]`} />
+            ) : (
+              <div className="h-full bg-[#7052B8] transition-[width]" style={{ width: `${completedPercent}%` }} />
+            )}
           </div>
         )}
       </header>
@@ -380,15 +466,47 @@ export function ProjectMapWorkspace({
       </div>
 
       {error && (
-        <div role="alert" className="flex flex-wrap gap-2 border-b border-[#F0B4A4] bg-[#FEF3F2] px-3 py-2 text-xs text-[#B42318]">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0B4A4] bg-[#FEF3F2] px-3.5 py-1.5 text-xs text-[#B42318]"
+        >
           <span className="min-w-0 break-words">{error}</span>
-          <button type="button" onClick={onRefresh} className="font-semibold underline">Refresh project</button>
+          <button type="button" onClick={onRefresh} className="font-semibold underline">
+            Refresh project
+          </button>
         </div>
       )}
-      {job && (
-        <div role="status" className="border-b border-[#E5DFEF] bg-white px-3.5 py-1 text-[11px] text-[#5E5A78]">
-          Audit {job.job.status.replaceAll('_', ' ')} · {job.progress.finishedPages}/{job.progress.totalPages} pages finished · {job.progress.percent}%
-          {job.job.coverage.failedTasks > 0 && ` · ${job.job.coverage.failedTasks} failed`}
+
+      {statusBanner && job && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DFEF] px-3.5 py-1 text-[11px] ${
+            statusBanner.tone === 'red'
+              ? 'bg-[#FEF3F2] text-[#B42318]'
+              : statusBanner.tone === 'amber'
+                ? 'bg-[#FFFBEB] text-[#784700]'
+                : statusBanner.tone === 'green'
+                  ? 'bg-[#FAF9FC] text-[#0E6B47]'
+                  : statusBanner.tone === 'violet'
+                    ? 'bg-[#FAF9FC] text-[#4E3494]'
+                    : 'bg-white text-[#5E5A78]'
+          }`}
+        >
+          <span>
+            {statusBanner.text} · <code className="font-mono">{job.job.jobId.slice(0, 14)}</code>
+          </span>
+          {activeCount > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                setDevPanelTab('states');
+                setDevPanelOpen(true);
+              }}
+              className="font-medium underline"
+            >
+              {activeCount} active runs in queue
+            </button>
+          )}
         </div>
       )}
 
@@ -398,7 +516,6 @@ export function ProjectMapWorkspace({
         tabIndex={-1}
         className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden"
       >
-        {/* Left Dominant Workspace Column (Canvas/List + Collapsible Dev Drawer) */}
         <div className="flex-1 min-w-0 min-h-[460px] lg:min-h-0 flex flex-col overflow-hidden">
           <div className="flex-1 min-h-0 relative overflow-hidden">
             {viewMode === 'graph' ? (
@@ -413,6 +530,7 @@ export function ProjectMapWorkspace({
                 zoom={zoom}
                 onComputedZoomChange={setComputedFitZoom}
                 fitNonce={fitNonce}
+                job={job}
                 onOpenDevTab={(tab) => {
                   setDevPanelTab(tab);
                   setDevPanelOpen(true);
@@ -436,6 +554,9 @@ export function ProjectMapWorkspace({
             activeTab={devPanelTab}
             onTabChange={setDevPanelTab}
             job={job}
+            jobs={initialDocument.jobs}
+            onSelectJob={onSelectJob}
+            pages={initialDocument.graph.pages}
             revision={initialDocument.revision}
           />
         </div>
@@ -447,8 +568,8 @@ export function ProjectMapWorkspace({
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize inspector panel"
-              aria-valuemin={320}
-              aria-valuemax={540}
+              aria-valuemin={340}
+              aria-valuemax={580}
               aria-valuenow={inspectorWidth}
               tabIndex={0}
               data-dragging={isResizingInspector ? 'true' : 'false'}
@@ -476,7 +597,9 @@ export function ProjectMapWorkspace({
               journeyEvaluations={initialDocument.journeyEvaluations}
               journeyMode={journeyMode}
               onJourneyModeChange={setJourneyMode}
+              graph={initialDocument.graph}
               pages={initialDocument.graph.pages}
+              selectedJob={job}
               auditPage={job?.pages.find((page) => page.pageId === selectedPage.pageId)}
               widthPx={inspectorWidth}
             />

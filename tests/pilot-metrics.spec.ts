@@ -201,8 +201,9 @@ test('Chromium exposes incomplete pointer discovery without treating it as a pas
   expect(evaluateTouchTargetSpacing(snapshot, page.url(), viewport).result.executionStatus).toBe('partial');
 });
 
-test('browser navigation errors preserve metric error states and invalid API scope is rejected', async ({ request }) => {
-  const audit = await runBrowserAudit({ url: 'http://localhost:3123/fixtures/missing-pilot-fixture', localOrigin: 'http://localhost:3123', captureScreenshots: false, viewports: [viewport] });
+test('browser navigation errors preserve metric error states and invalid API scope is rejected', async ({ request, baseURL }) => {
+  const origin = baseURL ?? process.env.PROOFUI_E2E_ORIGIN ?? 'http://127.0.0.1:3123';
+  const audit = await runBrowserAudit({ url: `${origin}/fixtures/missing-pilot-fixture`, localOrigin: origin, captureScreenshots: false, viewports: [viewport] });
   expect(audit.errors.length).toBeGreaterThan(0);
   expect(audit.metricResults).toHaveLength(2);
   expect(audit.metricResults.every(metric => metric.executionStatus === 'error' && metric.applicability === 'unknown' && metric.outcome === null)).toBe(true);
