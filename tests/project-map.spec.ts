@@ -1120,3 +1120,346 @@ test('H3/M1: recovers accepted audit submission after dropped response even when
   const finalWs = await (await page.request.get(`/api/projects/${projectId}`)).json();
   expect(finalWs.project.jobs).toHaveLength(2);
 });
+
+test('HIGH-01: reselecting the active job while switching away preserves progress and terminal polling updates', async ({
+  page,
+}) => {
+  const { projectId } = await importPages(page, 'HIGH-01 active reselect polling');
+  const baseWs = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const pageIds = (baseWs.graph.pages as { pageId: string }[]).map((p) => p.pageId);
+  const rev = baseWs.revision.revisionId as string;
+
+  const makeMockJob = (
+    jobId: string,
+    status: 'running' | 'completed',
+    finishedCount: number
+  ) => ({
+    job: {
+      schemaVersion: baseWs.schemaVersion,
+      ownership: { projectId, ownerId: 'usr_e2e', revisionId: rev },
+      jobId,
+      mode: 'quick_audit',
+      scope: { targetType: 'project', pageIds, journeyIds: [] },
+      status,
+      lockedRevisionId: rev,
+      idempotencyKey: `key_${jobId}`,
+      createdAt: '2026-12-18T10:00:00.000Z',
+      ...(status === 'completed' ? { completedAt: '2026-12-18T10:00:20.000Z' } : {}),
+      tasks: pageIds.map((pid, idx) => ({
+        taskId: `task_${jobId}_${idx}`,
+        kind: 'audit_page',
+        targetId: pid,
+        dependsOnTaskIds: [],
+        status: idx < finishedCount ? 'completed' : 'running',
+        attemptCount: idx < finishedCount ? 1 : 0,
+        maxAttempts: 2,
+        cacheHit: false,
+      })),
+      coverage: {
+        totalTasks: pageIds.length,
+        completedTasks: finishedCount,
+        failedTasks: 0,
+        skippedTasks: 0,
+      },
+    },
+    jobUrl: `/api/projects/${projectId}/jobs/${jobId}`,
+    cancelUrl: `/api/projects/${projectId}/jobs/${jobId}/cancel`,
+    progress: {
+      totalPages: pageIds.length,
+      finishedPages: finishedCount,
+      percent: Math.round((finishedCount / pageIds.length) * 100),
+    },
+    pages: pageIds.map((pid, idx) => ({
+      pageId: pid,
+      status: idx < finishedCount ? 'completed' : 'running',
+      attemptCount: idx < finishedCount ? 1 : 0,
+      checkpoint:
+        idx < finishedCount
+          ? { jobId, revisionId: rev, completedAt: '2026-12-18T10:00:20.000Z' }
+          : undefined,
+      resultsUrl:
+        idx < finishedCount ? `/api/projects/${projectId}/jobs/${jobId}/results/${pid}` : undefined,
+    })),
+  });
+
+  const jobOld = makeMockJob('job_old_done', 'completed', 5);
+  let activeCalls = 0;
+
+  await page.route(`**/api/projects/${projectId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const isTerminal = activeCalls >= 2;
+    const activeDoc = makeMockJob('job_active_poll', isTerminal ? 'completed' : 'running', isTerminal ? 5 : 1);
+    await route.fulfill({
+      status: 200,
+      json: {
+        project: {
+          ...baseWs,
+          jobs: [jobOld.job, activeDoc.job],
+        },
+        auditSelection: {
+          revisionId: rev,
+          activeJobId: isTerminal ? null : 'job_active_poll',
+          defaultJobId: 'job_active_poll',
+        },
+      },
+    });
+  });
+
+  await page.route(`**/api/projects/${projectId}/jobs/job_old_done`, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await route.fulfill({ status: 200, json: jobOld });
+  });
+
+  await page.route(`**/api/projects/${projectId}/jobs/job_active_poll`, async (route) => {
+    activeCalls += 1;
+    if (activeCalls === 1) {
+      await route.fulfill({ status: 200, json: makeMockJob('job_active_poll', 'running', 1) });
+      return;
+    }
+    if (activeCalls === 2) {
+      await route.fulfill({ status: 200, json: makeMockJob('job_active_poll', 'running', 3) });
+      return;
+    }
+    await route.fulfill({ status: 200, json: makeMockJob('job_active_poll', 'completed', 5) });
+  });
+
+  await page.goto(`/project-map?project=${encodeURIComponent(projectId)}&job=job_active_poll`);
+  await expect(page.getByText(/Audit running · 1\/5 completed/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+  await drawer.locator('li').filter({ hasText: 'job_old_done' }).getByRole('button', { name: 'Switch' }).click();
+  await page.waitForTimeout(50);
+  await drawer.locator('li').filter({ hasText: 'job_active_poll' }).getByRole('button', { name: 'Inspecting' }).click();
+
+  await expect(page.getByText('Audit completed · 5/5 pages audited')).toBeVisible({ timeout: 10000 });
+  await expect(page).toHaveURL(/job=job_active_poll/);
+});
+
+test('HIGH-02: switching jobs during in-flight cancellation releases busy state and keeps the newly selected job', async ({
+  page,
+}) => {
+  const { projectId } = await importPages(page, 'HIGH-02 cancel switch race');
+  const baseWs = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const pageIds = (baseWs.graph.pages as { pageId: string }[]).map((p) => p.pageId);
+  const rev = baseWs.revision.revisionId as string;
+
+  const makeMockJob = (
+    jobId: string,
+    status: 'running' | 'completed' | 'cancelled',
+    finishedCount: number
+  ) => ({
+    job: {
+      schemaVersion: baseWs.schemaVersion,
+      ownership: { projectId, ownerId: 'usr_e2e', revisionId: rev },
+      jobId,
+      mode: 'quick_audit',
+      scope: { targetType: 'project', pageIds, journeyIds: [] },
+      status,
+      lockedRevisionId: rev,
+      idempotencyKey: `key_${jobId}`,
+      createdAt: '2026-12-18T10:00:00.000Z',
+      ...(status === 'completed' || status === 'cancelled'
+        ? { completedAt: '2026-12-18T10:00:20.000Z' }
+        : {}),
+      tasks: pageIds.map((pid, idx) => ({
+        taskId: `task_${jobId}_${idx}`,
+        kind: 'audit_page',
+        targetId: pid,
+        dependsOnTaskIds: [],
+        status: idx < finishedCount ? 'completed' : status === 'cancelled' ? 'cancelled' : 'running',
+        attemptCount: idx < finishedCount ? 1 : 0,
+        maxAttempts: 2,
+        cacheHit: false,
+      })),
+      coverage: {
+        totalTasks: pageIds.length,
+        completedTasks: finishedCount,
+        failedTasks: 0,
+        skippedTasks: 0,
+      },
+    },
+    jobUrl: `/api/projects/${projectId}/jobs/${jobId}`,
+    cancelUrl: `/api/projects/${projectId}/jobs/${jobId}/cancel`,
+    progress: {
+      totalPages: pageIds.length,
+      finishedPages: finishedCount,
+      percent: Math.round((finishedCount / pageIds.length) * 100),
+    },
+    pages: pageIds.map((pid, idx) => ({
+      pageId: pid,
+      status: idx < finishedCount ? 'completed' : status === 'cancelled' ? 'cancelled' : 'running',
+      attemptCount: idx < finishedCount ? 1 : 0,
+      checkpoint:
+        idx < finishedCount
+          ? { jobId, revisionId: rev, completedAt: '2026-12-18T10:00:20.000Z' }
+          : undefined,
+      resultsUrl:
+        idx < finishedCount ? `/api/projects/${projectId}/jobs/${jobId}/results/${pid}` : undefined,
+    })),
+  });
+
+  const jobOld = makeMockJob('job_old_view', 'completed', 5);
+  const jobActive = makeMockJob('job_cancel_target', 'running', 1);
+  const jobCancelled = makeMockJob('job_cancel_target', 'cancelled', 1);
+  let cancelled = false;
+
+  await page.route(`**/api/projects/${projectId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await route.fulfill({
+      status: 200,
+      json: {
+        project: {
+          ...baseWs,
+          jobs: [jobOld.job, cancelled ? jobCancelled.job : jobActive.job],
+        },
+        auditSelection: {
+          revisionId: rev,
+          activeJobId: cancelled ? null : 'job_cancel_target',
+          defaultJobId: 'job_cancel_target',
+        },
+      },
+    });
+  });
+
+  await page.route(`**/api/projects/${projectId}/jobs/job_old_view`, async (route) => {
+    await route.fulfill({ status: 200, json: jobOld });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs/job_cancel_target`, async (route) => {
+    await route.fulfill({ status: 200, json: cancelled ? jobCancelled : jobActive });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs/job_cancel_target/cancel`, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    cancelled = true;
+    await route.fulfill({ status: 200, json: jobCancelled });
+  });
+
+  await page.goto(`/project-map?project=${encodeURIComponent(projectId)}&job=job_cancel_target`);
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await drawer.locator('li').filter({ hasText: 'job_old_view' }).getByRole('button', { name: 'Switch' }).click();
+
+  await expect(page).toHaveURL(/job=job_old_view/);
+  await expect(page.getByRole('button', { name: 'Run Audit', exact: true })).toBeEnabled({ timeout: 5000 });
+  await expect(page).toHaveURL(/job=job_old_view/);
+  await expect(drawer.locator('li').filter({ hasText: 'job_cancel_target' })).toContainText('cancelled');
+});
+
+test('HIGH-02: switching jobs during in-flight audit submission releases busy state and keeps the newly selected job', async ({
+  page,
+}) => {
+  const { projectId } = await importPages(page, 'HIGH-02 submit switch race');
+  const baseWs = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const pageIds = (baseWs.graph.pages as { pageId: string }[]).map((p) => p.pageId);
+  const rev = baseWs.revision.revisionId as string;
+
+  const makeMockJob = (
+    jobId: string,
+    status: 'queued' | 'running' | 'completed',
+    finishedCount: number
+  ) => ({
+    job: {
+      schemaVersion: baseWs.schemaVersion,
+      ownership: { projectId, ownerId: 'usr_e2e', revisionId: rev },
+      jobId,
+      mode: 'quick_audit',
+      scope: { targetType: 'project', pageIds, journeyIds: [] },
+      status,
+      lockedRevisionId: rev,
+      idempotencyKey: `key_${jobId}`,
+      createdAt: '2026-12-18T10:00:00.000Z',
+      ...(status === 'completed' ? { completedAt: '2026-12-18T10:00:20.000Z' } : {}),
+      tasks: pageIds.map((pid, idx) => ({
+        taskId: `task_${jobId}_${idx}`,
+        kind: 'audit_page',
+        targetId: pid,
+        dependsOnTaskIds: [],
+        status: idx < finishedCount ? 'completed' : 'pending',
+        attemptCount: idx < finishedCount ? 1 : 0,
+        maxAttempts: 2,
+        cacheHit: false,
+      })),
+      coverage: {
+        totalTasks: pageIds.length,
+        completedTasks: finishedCount,
+        failedTasks: 0,
+        skippedTasks: 0,
+      },
+    },
+    jobUrl: `/api/projects/${projectId}/jobs/${jobId}`,
+    cancelUrl: `/api/projects/${projectId}/jobs/${jobId}/cancel`,
+    progress: {
+      totalPages: pageIds.length,
+      finishedPages: finishedCount,
+      percent: Math.round((finishedCount / pageIds.length) * 100),
+    },
+    pages: pageIds.map((pid, idx) => ({
+      pageId: pid,
+      status: idx < finishedCount ? 'completed' : 'pending',
+      attemptCount: idx < finishedCount ? 1 : 0,
+      checkpoint:
+        idx < finishedCount
+          ? { jobId, revisionId: rev, completedAt: '2026-12-18T10:00:20.000Z' }
+          : undefined,
+      resultsUrl:
+        idx < finishedCount ? `/api/projects/${projectId}/jobs/${jobId}/results/${pid}` : undefined,
+    })),
+  });
+
+  const jobOld = makeMockJob('job_old_base', 'completed', 5);
+  const jobOther = makeMockJob('job_other_target', 'completed', 5);
+  const jobSubmitted = makeMockJob('job_new_submitted', 'running', 1);
+  let submitted = false;
+
+  await page.route(`**/api/projects/${projectId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await route.fulfill({
+      status: 200,
+      json: {
+        project: {
+          ...baseWs,
+          jobs: submitted ? [jobOld.job, jobOther.job, jobSubmitted.job] : [jobOld.job, jobOther.job],
+        },
+        auditSelection: {
+          revisionId: rev,
+          activeJobId: submitted ? 'job_new_submitted' : null,
+          defaultJobId: submitted ? 'job_new_submitted' : 'job_other_target',
+        },
+      },
+    });
+  });
+
+  await page.route(`**/api/projects/${projectId}/jobs/job_old_base`, async (route) => {
+    await route.fulfill({ status: 200, json: jobOld });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs/job_other_target`, async (route) => {
+    await route.fulfill({ status: 200, json: jobOther });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs/job_new_submitted`, async (route) => {
+    await route.fulfill({ status: 200, json: jobSubmitted });
+  });
+  await page.route(`**/api/projects/${projectId}/jobs`, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    submitted = true;
+    await route.fulfill({ status: 202, json: jobSubmitted });
+  });
+
+  await page.goto(`/project-map?project=${encodeURIComponent(projectId)}&job=job_old_base`);
+  await expect(page.getByRole('button', { name: 'Run Audit', exact: true })).toBeEnabled();
+
+  await page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+
+  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  await drawer.locator('li').filter({ hasText: 'job_other_target' }).getByRole('button', { name: 'Switch' }).click();
+
+  await expect(page).toHaveURL(/job=job_other_target/);
+  await expect(page.getByRole('button', { name: 'Run Audit', exact: true })).toBeEnabled({ timeout: 5000 });
+  await expect(page).toHaveURL(/job=job_other_target/);
+  await expect(drawer.locator('li').filter({ hasText: 'job_new_submitted' })).toBeVisible();
+});

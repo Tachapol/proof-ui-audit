@@ -631,6 +631,10 @@ export interface ProjectSessionState {
   jobPollUrl?: string;
   cancelUrl?: string;
   busy: boolean;
+  activeMutationId?: number;
+  activeMutationKind?: 'start' | 'cancel';
+  activeMutationTargetJobId?: string;
+  latestMutationId: number;
   loadError?: string;
   actionError?: string;
   pollError?: string;
@@ -697,11 +701,19 @@ export type ProjectSessionAction =
   | {
       type: 'MUTATE_STARTED';
       projectId: string;
+      mutationId?: number;
+      kind?: 'start' | 'cancel';
+      targetJobId?: string;
+      selectionEpoch?: number;
+      seq?: number;
     }
   | {
       type: 'MUTATE_SUCCEEDED';
       seq?: number;
       selectionEpoch?: number;
+      startedSelectionEpoch?: number;
+      mutationId?: number;
+      kind?: 'start' | 'cancel';
       projectId: string;
       document?: ProjectWorkspaceDocument;
       auditSelection?: AuditSelection;
@@ -713,6 +725,9 @@ export type ProjectSessionAction =
       type: 'MUTATE_FAILED';
       seq?: number;
       selectionEpoch?: number;
+      startedSelectionEpoch?: number;
+      mutationId?: number;
+      kind?: 'start' | 'cancel';
       projectId: string;
       message: string;
       conflict?: ConflictNotice;
@@ -721,6 +736,8 @@ export type ProjectSessionAction =
       type: 'ACTIVE_CONFLICT_ATTACHED';
       seq?: number;
       selectionEpoch?: number;
+      startedSelectionEpoch?: number;
+      mutationId?: number;
       projectId: string;
       job: JobResponse;
       pollUrl?: string;
@@ -750,6 +767,8 @@ export type ProjectSessionAction =
   | {
       type: 'RESUME_POLLING';
       projectId: string;
+      selectionEpoch?: number;
+      seq?: number;
     };
 
 export function createInitialSessionState(
@@ -760,12 +779,31 @@ export function createInitialSessionState(
     projectId,
     trackedJobId: preferredJobId,
     busy: false,
+    latestMutationId: 0,
     latestLoadSeq: 0,
     latestPollSeq: 0,
     latestSeq: 0,
     selectionEpoch: 0,
     pollResumeNonce: 0,
   };
+}
+
+function isStaleMutationSettlement(
+  state: ProjectSessionState,
+  action: { mutationId?: number; selectionEpoch?: number; seq?: number }
+): boolean {
+  if (action.mutationId !== undefined) {
+    if (state.activeMutationId !== undefined && action.mutationId !== state.activeMutationId) {
+      return true;
+    }
+    if (state.activeMutationId === undefined && action.mutationId < state.latestMutationId) {
+      return true;
+    }
+    return false;
+  }
+  const epoch = action.selectionEpoch ?? state.selectionEpoch;
+  const seq = action.seq ?? state.latestSeq;
+  return epoch < state.selectionEpoch || seq < state.latestSeq;
 }
 
 function shouldAcceptJobUpdate(
@@ -992,66 +1030,125 @@ export function projectSessionReducer(
       };
     }
 
-    case 'MUTATE_STARTED':
+    case 'MUTATE_STARTED': {
       if (action.projectId !== state.projectId) return state;
+      const mutationId = action.mutationId ?? state.latestMutationId + 1;
+      if (mutationId < state.latestMutationId) return state;
+      const nextEpoch =
+        action.selectionEpoch !== undefined && action.selectionEpoch >= state.selectionEpoch
+          ? action.selectionEpoch
+          : state.selectionEpoch;
+      const nextSeq =
+        action.seq !== undefined ? Math.max(state.latestSeq, action.seq) : state.latestSeq;
       return {
         ...state,
         busy: true,
+        activeMutationId: mutationId,
+        activeMutationKind: action.kind,
+        activeMutationTargetJobId: action.targetJobId,
+        latestMutationId: mutationId,
+        selectionEpoch: nextEpoch,
+        latestSeq: nextSeq,
         actionError: undefined,
       };
+    }
 
     case 'MUTATE_SUCCEEDED': {
-      const epoch = action.selectionEpoch ?? state.selectionEpoch;
-      const seq = action.seq ?? state.latestSeq;
-      if (
-        action.projectId !== state.projectId ||
-        epoch < state.selectionEpoch ||
-        seq < state.latestSeq
-      ) {
+      if (action.projectId !== state.projectId || isStaleMutationSettlement(state, action)) {
         return state;
       }
+      const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch;
+      const selectionMovedAway =
+        startedEpoch !== undefined && startedEpoch < state.selectionEpoch;
+      const applyToSelection =
+        action.kind === 'cancel'
+          ? !selectionMovedAway || state.trackedJobId === action.job.job.jobId
+          : !selectionMovedAway;
+
       const baseDoc = action.document ?? state.document;
       const nextDoc = baseDoc ? applyJobCoverageToDocument(baseDoc, action.job) : undefined;
+      const nextAuditSelection = syncAuditSelectionWithJob(
+        action.auditSelection ?? state.auditSelection,
+        action.job,
+        baseDoc?.revision.revisionId
+      );
+      const nextMutationId =
+        action.mutationId !== undefined
+          ? Math.max(state.latestMutationId, action.mutationId)
+          : state.latestMutationId;
+
+      if (!applyToSelection) {
+        return {
+          ...state,
+          busy: false,
+          activeMutationId: undefined,
+          activeMutationKind: undefined,
+          activeMutationTargetJobId: undefined,
+          latestMutationId: nextMutationId,
+          document: nextDoc,
+          auditSelection: nextAuditSelection,
+          actionError: undefined,
+          pollResumeNonce: state.pollResumeNonce + 1,
+        };
+      }
+
+      const epoch = Math.max(state.selectionEpoch, action.selectionEpoch ?? state.selectionEpoch);
+      const seq = Math.max(state.latestSeq, action.seq ?? state.latestSeq);
+      const acceptJob = shouldAcceptJobUpdate(state.job, action.job);
+      const nextJob = acceptJob ? action.job : state.job;
       return {
         ...state,
         busy: false,
+        activeMutationId: undefined,
+        activeMutationKind: undefined,
+        activeMutationTargetJobId: undefined,
+        latestMutationId: nextMutationId,
         latestSeq: seq,
         selectionEpoch: epoch,
         document: nextDoc,
-        auditSelection: syncAuditSelectionWithJob(
-          action.auditSelection ?? state.auditSelection,
-          action.job,
-          baseDoc?.revision.revisionId
-        ),
-        job: action.job,
-        trackedJobId: action.job.job.jobId,
+        auditSelection: nextAuditSelection,
+        job: nextJob,
+        trackedJobId: nextJob?.job.jobId ?? action.job.job.jobId,
         jobPollUrl:
           action.pollUrl ??
-          normalizeSameOriginLocation(action.job.jobUrl) ??
-          action.job.location ??
+          normalizeSameOriginLocation(nextJob?.jobUrl) ??
+          nextJob?.location ??
           state.jobPollUrl,
-        cancelUrl: normalizeSameOriginLocation(action.job.cancelUrl) ?? state.cancelUrl,
+        cancelUrl:
+          normalizeSameOriginLocation(nextJob?.cancelUrl) ??
+          action.cancelUrl ??
+          state.cancelUrl,
         actionError: undefined,
         pollError: undefined,
         conflictNotice: undefined,
+        pollResumeNonce: state.pollResumeNonce + 1,
       };
     }
 
     case 'MUTATE_FAILED': {
-      const epoch = action.selectionEpoch ?? state.selectionEpoch;
-      const seq = action.seq ?? state.latestSeq;
-      if (
-        action.projectId !== state.projectId ||
-        epoch < state.selectionEpoch ||
-        seq < state.latestSeq
-      ) {
+      if (action.projectId !== state.projectId || isStaleMutationSettlement(state, action)) {
         return state;
       }
+      const nextMutationId =
+        action.mutationId !== undefined
+          ? Math.max(state.latestMutationId, action.mutationId)
+          : state.latestMutationId;
+      const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch;
+      const selectionMovedAway =
+        startedEpoch !== undefined && startedEpoch < state.selectionEpoch;
       return {
         ...state,
         busy: false,
-        latestSeq: seq,
-        selectionEpoch: epoch,
+        activeMutationId: undefined,
+        activeMutationKind: undefined,
+        activeMutationTargetJobId: undefined,
+        latestMutationId: nextMutationId,
+        latestSeq: selectionMovedAway
+          ? state.latestSeq
+          : Math.max(state.latestSeq, action.seq ?? state.latestSeq),
+        selectionEpoch: selectionMovedAway
+          ? state.selectionEpoch
+          : Math.max(state.selectionEpoch, action.selectionEpoch ?? state.selectionEpoch),
         actionError: action.message,
         conflictNotice: action.conflict ?? state.conflictNotice,
         pollResumeNonce: state.pollResumeNonce + 1,
@@ -1059,41 +1156,68 @@ export function projectSessionReducer(
     }
 
     case 'ACTIVE_CONFLICT_ATTACHED': {
-      const epoch = action.selectionEpoch ?? state.selectionEpoch;
-      const seq = action.seq ?? state.latestSeq;
-      if (
-        action.projectId !== state.projectId ||
-        epoch < state.selectionEpoch ||
-        seq < state.latestSeq
-      ) {
+      if (action.projectId !== state.projectId || isStaleMutationSettlement(state, action)) {
         return state;
       }
+      const nextMutationId =
+        action.mutationId !== undefined
+          ? Math.max(state.latestMutationId, action.mutationId)
+          : state.latestMutationId;
+      const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch;
+      const selectionMovedAway =
+        startedEpoch !== undefined && startedEpoch < state.selectionEpoch;
       const nextDoc = state.document
         ? applyJobCoverageToDocument(state.document, action.job)
         : undefined;
+      const nextAuditSelection = syncAuditSelectionWithJob(state.auditSelection, action.job);
       const pollUrl =
         action.pollUrl ??
         normalizeSameOriginLocation(action.job.jobUrl) ??
         action.job.location;
+      const conflictNotice: ConflictNotice = {
+        code: 'active_job_conflict',
+        message: action.message,
+        activeJobId: action.job.job.jobId,
+        activeJobUrl: pollUrl,
+      };
+
+      if (selectionMovedAway) {
+        return {
+          ...state,
+          busy: false,
+          activeMutationId: undefined,
+          activeMutationKind: undefined,
+          activeMutationTargetJobId: undefined,
+          latestMutationId: nextMutationId,
+          document: nextDoc,
+          auditSelection: nextAuditSelection,
+          actionError: undefined,
+          conflictNotice,
+          pollResumeNonce: state.pollResumeNonce + 1,
+        };
+      }
+
+      const epoch = Math.max(state.selectionEpoch, action.selectionEpoch ?? state.selectionEpoch);
+      const seq = Math.max(state.latestSeq, action.seq ?? state.latestSeq);
       return {
         ...state,
         busy: false,
+        activeMutationId: undefined,
+        activeMutationKind: undefined,
+        activeMutationTargetJobId: undefined,
+        latestMutationId: nextMutationId,
         latestSeq: seq,
         selectionEpoch: epoch,
         document: nextDoc,
-        auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
+        auditSelection: nextAuditSelection,
         job: action.job,
         trackedJobId: action.job.job.jobId,
         jobPollUrl: pollUrl,
         cancelUrl: normalizeSameOriginLocation(action.job.cancelUrl) ?? action.cancelUrl,
         actionError: undefined,
         pollError: undefined,
-        conflictNotice: {
-          code: 'active_job_conflict',
-          message: action.message,
-          activeJobId: action.job.job.jobId,
-          activeJobUrl: pollUrl,
-        },
+        conflictNotice,
+        pollResumeNonce: state.pollResumeNonce + 1,
       };
     }
 
@@ -1155,11 +1279,18 @@ export function projectSessionReducer(
       };
     }
 
-    case 'RESUME_POLLING':
+    case 'RESUME_POLLING': {
       if (action.projectId !== state.projectId) return state;
+      if (action.selectionEpoch !== undefined && action.selectionEpoch < state.selectionEpoch) {
+        return state;
+      }
       return {
         ...state,
+        selectionEpoch: action.selectionEpoch ?? state.selectionEpoch,
+        latestSeq:
+          action.seq !== undefined ? Math.max(state.latestSeq, action.seq) : state.latestSeq,
         pollResumeNonce: state.pollResumeNonce + 1,
       };
+    }
   }
 }
