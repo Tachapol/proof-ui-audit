@@ -208,6 +208,7 @@ function ActiveProject({
   const pollControllerRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
   const selectionEpochRef = useRef(0);
+  const mutationSeqRef = useRef(0);
   const trackedJobIdRef = useRef<string | undefined>(initialJobId);
   const lastFingerprintRef = useRef<string>('');
   const pendingEntryRef = useRef<PendingSubmissionEntry | undefined>(undefined);
@@ -550,8 +551,9 @@ function ActiveProject({
   }, [id, activeJobId, activePollUrl, state.pollResumeNonce, refresh]);
 
   async function mutate(cancel: boolean) {
-    if (!state.document || operationRef.current) return;
+    if (!state.document || operationRef.current || (cancel && !state.job)) return;
     pollControllerRef.current?.abort();
+    const hadInFlightSelect = Boolean(selectControllerRef.current);
     selectControllerRef.current?.abort();
     if (!cancel) {
       loadControllerRef.current?.abort();
@@ -559,10 +561,26 @@ function ActiveProject({
 
     const controller = new AbortController();
     operationRef.current = controller;
-    const opEpoch = cancel ? selectionEpochRef.current : ++selectionEpochRef.current;
+    const kind: 'start' | 'cancel' = cancel ? 'cancel' : 'start';
+    const targetJobId = cancel ? state.job?.job.jobId : undefined;
+    const mutationId = ++mutationSeqRef.current;
+    const opEpoch =
+      !cancel || hadInFlightSelect ? ++selectionEpochRef.current : selectionEpochRef.current;
     const seq = ++seqRef.current;
     const targetRevisionId = state.document.revision.revisionId;
-    dispatch({ type: 'MUTATE_STARTED', projectId: id });
+    dispatch({
+      type: 'MUTATE_STARTED',
+      projectId: id,
+      mutationId,
+      kind,
+      targetJobId,
+      selectionEpoch: opEpoch,
+      seq,
+    });
+
+    const ownsSelectionFor = (jobId: string) =>
+      selectionEpochRef.current === opEpoch ||
+      (kind === 'cancel' && trackedJobIdRef.current === jobId);
 
     const existingPending = !cancel ? readPendingEntry() : undefined;
     const key =
@@ -593,26 +611,32 @@ function ActiveProject({
         savePendingEntry(undefined);
       }
 
-      if (controller.signal.aborted || selectionEpochRef.current !== opEpoch) return;
+      if (controller.signal.aborted) return;
 
-      lastFingerprintRef.current = jobCheckpointFingerprint(response);
-      bindTrackedJob(response.job.jobId);
+      const stillOwnsSelection = ownsSelectionFor(response.job.jobId);
+      if (stillOwnsSelection) {
+        lastFingerprintRef.current = jobCheckpointFingerprint(response);
+        bindTrackedJob(response.job.jobId);
+      }
       dispatch({
         type: 'MUTATE_SUCCEEDED',
         seq,
         selectionEpoch: opEpoch,
+        startedSelectionEpoch: opEpoch,
+        mutationId,
+        kind,
         projectId: id,
         job: response,
         pollUrl: normalizeSameOriginLocation(response.jobUrl) ?? response.location,
         cancelUrl: normalizeSameOriginLocation(response.cancelUrl),
       });
 
-      if (!isActiveJob(response.job)) {
+      if (!isActiveJob(response.job) && stillOwnsSelection) {
         clearActionOnLoadRef.current = true;
         setRefresh((count) => count + 1);
       }
     } catch (error) {
-      if (controller.signal.aborted || selectionEpochRef.current !== opEpoch) return;
+      if (controller.signal.aborted) return;
 
       if (!cancel && error instanceof ProjectRequestError) {
         if (error.status && error.status < 500) {
@@ -630,13 +654,18 @@ function ActiveProject({
             const activeEnvelope = error.activeJob.url
               ? await getJobStatus(error.activeJob.url, undefined, controller.signal, id)
               : await getJobStatus(id, error.activeJob.jobId, controller.signal);
-            if (!controller.signal.aborted && selectionEpochRef.current === opEpoch) {
-              lastFingerprintRef.current = jobCheckpointFingerprint(activeEnvelope);
-              bindTrackedJob(activeEnvelope.job.jobId);
+            if (!controller.signal.aborted) {
+              const stillOwnsSelection = selectionEpochRef.current === opEpoch;
+              if (stillOwnsSelection) {
+                lastFingerprintRef.current = jobCheckpointFingerprint(activeEnvelope);
+                bindTrackedJob(activeEnvelope.job.jobId);
+              }
               dispatch({
                 type: 'ACTIVE_CONFLICT_ATTACHED',
                 seq,
                 selectionEpoch: opEpoch,
+                startedSelectionEpoch: opEpoch,
+                mutationId,
                 projectId: id,
                 job: activeEnvelope,
                 pollUrl:
@@ -659,6 +688,9 @@ function ActiveProject({
             type: 'MUTATE_FAILED',
             seq,
             selectionEpoch: opEpoch,
+            startedSelectionEpoch: opEpoch,
+            mutationId,
+            kind,
             projectId: id,
             message: error.message,
             conflict: error.activeJob?.jobId
@@ -683,7 +715,7 @@ function ActiveProject({
       if (isLostResponse && key) {
         try {
           const recoveredWs = await getWorkspace(id, controller.signal);
-          if (controller.signal.aborted || selectionEpochRef.current !== opEpoch) return;
+          if (controller.signal.aborted) return;
           const persisted = recoveredWs.project.jobs.find(
             (item) =>
               item.idempotencyKey === key && item.lockedRevisionId === targetRevisionId
@@ -694,14 +726,20 @@ function ActiveProject({
               persisted.jobId,
               controller.signal
             );
-            if (controller.signal.aborted || selectionEpochRef.current !== opEpoch) return;
+            if (controller.signal.aborted) return;
             savePendingEntry(undefined);
-            lastFingerprintRef.current = jobCheckpointFingerprint(recoveredEnvelope);
-            bindTrackedJob(recoveredEnvelope.job.jobId);
+            const stillOwnsSelection = selectionEpochRef.current === opEpoch;
+            if (stillOwnsSelection) {
+              lastFingerprintRef.current = jobCheckpointFingerprint(recoveredEnvelope);
+              bindTrackedJob(recoveredEnvelope.job.jobId);
+            }
             dispatch({
               type: 'MUTATE_SUCCEEDED',
               seq: ++seqRef.current,
               selectionEpoch: opEpoch,
+              startedSelectionEpoch: opEpoch,
+              mutationId,
+              kind,
               projectId: id,
               document: recoveredWs.project,
               auditSelection: recoveredWs.auditSelection,
@@ -722,6 +760,9 @@ function ActiveProject({
         type: 'MUTATE_FAILED',
         seq,
         selectionEpoch: opEpoch,
+        startedSelectionEpoch: opEpoch,
+        mutationId,
+        kind,
         projectId: id,
         message: errorText(error),
       });
@@ -744,8 +785,14 @@ function ActiveProject({
         if (selectControllerRef.current) {
           selectControllerRef.current.abort();
           selectControllerRef.current = null;
-          selectionEpochRef.current += 1;
-          dispatch({ type: 'RESUME_POLLING', projectId: id });
+          const epoch = ++selectionEpochRef.current;
+          const seq = ++seqRef.current;
+          dispatch({
+            type: 'RESUME_POLLING',
+            projectId: id,
+            selectionEpoch: epoch,
+            seq,
+          });
         }
         return;
       }
