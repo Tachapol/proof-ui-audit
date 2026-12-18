@@ -1463,3 +1463,279 @@ test('HIGH-02: switching jobs during in-flight audit submission releases busy st
   await expect(page).toHaveURL(/job=job_other_target/);
   await expect(drawer.locator('li').filter({ hasText: 'job_new_submitted' })).toBeVisible();
 });
+
+function holdAuditResponse() {
+  let release!: () => void;
+  const response = new Promise<void>((resolve) => { release = resolve; });
+  return { response, release };
+}
+
+async function committedSelectionFixture(page: Page, activeAtStart = false) {
+  const { projectId, revision, graph } = await importPages(page, 'Committed job selection');
+  const base = (await (await page.request.get(`/api/projects/${projectId}`)).json()).project;
+  const root = `/api/projects/${projectId}`;
+  const a = 'job_pinned_a';
+  const b = 'job_submitted_b';
+  const c = 'job_archive_c';
+  const pageId = graph.pages[0].pageId;
+  const revisionId = revision.revisionId;
+  const key = `proofui:project-selected-job:${projectId}`;
+  const makeJob = (
+    jobId: string,
+    status: 'running' | 'completed' | 'cancelled',
+    idempotencyKey = jobId,
+    cancellationRequested = false,
+  ) => {
+    const completedAt = jobId === a ? '2026-12-18T10:00:10Z' : '2026-12-18T10:00:20Z';
+    const checkpoint = { jobId, revisionId, completedAt };
+    const pageStatus = status === 'running' ? 'running' : 'completed';
+    return {
+      job: {
+        schemaVersion: base.schemaVersion,
+        ownership: base.graph.ownership,
+        jobId, status, idempotencyKey, lockedRevisionId: revisionId,
+        mode: 'quick_audit',
+        scope: { targetType: 'selected_pages', pageIds: [pageId], journeyIds: [] },
+        createdAt: '2026-12-18T10:00:00Z',
+        ...(cancellationRequested ? { cancellationRequestedAt: completedAt } : {}),
+        tasks: [],
+        coverage: { totalTasks: 1, completedTasks: status === 'running' ? 0 : 1, failedTasks: 0 },
+      },
+      jobUrl: `${root}/jobs/${jobId}`,
+      cancelUrl: `${root}/jobs/${jobId}/cancel`,
+      progress: { totalPages: 1, finishedPages: status === 'running' ? 0 : 1, percent: status === 'running' ? 0 : 100 },
+      pages: [{
+        pageId, status: pageStatus, attemptCount: 1,
+        ...(pageStatus === 'completed' ? { checkpoint, resultsUrl: `${root}/jobs/${jobId}/results/${pageId}` } : {}),
+      }],
+    };
+  };
+  let pinned = makeJob(a, activeAtStart ? 'running' : 'completed');
+  const archive = makeJob(c, 'completed');
+  let submitted: ReturnType<typeof makeJob> | undefined;
+  const submit = holdAuditResponse();
+  const switchJob = holdAuditResponse();
+  const cancel = holdAuditResponse();
+  const poll = holdAuditResponse();
+  let submitCount = 0;
+  let switchCount = 0;
+  let cancelCount = 0;
+  let aReads = 0;
+  let bReads = 0;
+  let failSwitch = false;
+  let loseSubmitReply = false;
+
+  await page.route(`**${root}`, (route) => route.fulfill({
+    json: {
+      project: { ...base, jobs: [pinned.job, archive.job, ...(submitted ? [submitted.job] : [])] },
+      auditSelection: {
+        revisionId,
+        activeJobId: submitted?.job.jobId ?? (pinned.job.status === 'running' ? a : null),
+        defaultJobId: submitted?.job.jobId ?? a,
+      },
+    },
+  }));
+  await page.route(`**${root}/jobs`, async (route) => {
+    const { idempotencyKey } = route.request().postDataJSON();
+    submitCount += 1;
+    submitted = makeJob(b, 'running', idempotencyKey);
+    await submit.response;
+    if (loseSubmitReply) await route.fulfill({ status: 502, json: { error: { message: 'Submission reply lost' } } });
+    else await route.fulfill({ status: 202, json: submitted });
+  });
+  await page.route(`**${root}/jobs/${a}`, async (route) => {
+    aReads += 1;
+    if (activeAtStart && aReads > 1) await poll.response;
+    await route.fulfill({ json: pinned });
+  });
+  await page.route(`**${root}/jobs/${b}`, (route) => {
+    bReads += 1;
+    return route.fulfill({ json: submitted });
+  });
+  await page.route(`**${root}/jobs/${c}`, async (route) => {
+    switchCount += 1;
+    await switchJob.response;
+    if (failSwitch) await route.fulfill({ status: 503, json: { error: { message: 'Archive C could not load.' } } });
+    else await route.fulfill({ json: archive });
+  });
+  await page.route(`**${root}/jobs/${a}/cancel`, async (route) => {
+    cancelCount += 1;
+    await cancel.response;
+    pinned = makeJob(a, 'running', a, true);
+    await route.fulfill({ json: pinned });
+  });
+
+  for (const job of [makeJob(a, 'completed'), archive]) {
+    const result = job.pages[0];
+    await page.route(`**${result.resultsUrl}`, (route) => route.fulfill({
+      json: {
+        pageId,
+        checkpoint: result.checkpoint,
+        evidence: [{
+          schemaVersion: base.schemaVersion,
+          ownership: base.graph.ownership,
+          evidenceId: `ev_${job.job.jobId}`,
+          auditCheckpoint: result.checkpoint,
+          metricId: 'target-size',
+          pageId,
+          scope: 'page_local',
+          status: 'passed',
+          applicability: 'applicable',
+          confidence: 1,
+          measuredSummary: `Measurement from ${job.job.jobId}`,
+          provenance: {
+            detector: 'dom_rule',
+            recordedAt: result.checkpoint?.completedAt,
+            revisionId,
+          },
+        }],
+        summary: { items: [] },
+        coverage: { applicable: 1, passed: 1, failed: 0, needsReview: 0, notEvaluated: 0, notApplicable: 0 },
+      },
+    }));
+  }
+
+  await page.goto(`/project-map?project=${projectId}&job=${a}`);
+  const drawer = page.getByRole('region', { name: 'Project audit details' });
+  const openDrawer = () => page.getByRole('button', { name: 'Dev', exact: true }).click();
+  const jobRow = (jobId: string) => drawer.locator('li').filter({ hasText: jobId });
+  const assertCommitted = async (jobId: string) => {
+    await expect(jobRow(jobId).getByRole('button', { name: 'Inspecting' })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`[?&]job=${jobId}$`));
+    await expect.poll(() => page.evaluate((name) => sessionStorage.getItem(name), key)).toBe(jobId);
+  };
+  const assertCheckpoint = async (jobId: string) => {
+    await expect(page.getByRole('note', { name: /job result (provenance|notice)/i })).toContainText(jobId);
+    const card = page.getByRole('region', { name: 'Page audit evidence' })
+      .locator('details').filter({ hasText: 'Target Size' });
+    await expect(card).toHaveCount(1);
+    if (await card.getAttribute('open') === null) await card.locator('summary').click();
+    await expect(card).toContainText(`Measurement from ${jobId}`);
+  };
+
+  return {
+    a, b, c, cancel, openDrawer, jobRow, assertCommitted, assertCheckpoint,
+    get readsOfA() { return aReads; },
+    get readsOfB() { return bReads; },
+    get cancellations() { return cancelCount; },
+    get submissions() { return submitCount; },
+    get switches() { return switchCount; },
+    settleSubmit({ lost = false } = {}) { loseSubmitReply = lost; submit.release(); },
+    settleSwitch({ fails = false } = {}) { failSwitch = fails; switchJob.release(); },
+    completeCancelledJob() { pinned = makeJob(a, 'cancelled'); poll.release(); },
+  };
+}
+
+// These barriers preserve the acceptance-review reproduction without relying on request delays.
+for (const { fails, submissionFirst } of [
+  { fails: true, submissionFirst: true },
+  { fails: false, submissionFirst: true },
+  { fails: true, submissionFirst: false },
+  { fails: false, submissionFirst: false },
+]) {
+  test(`HIGH-02 committed selection survives a ${fails ? 'failed' : 'successful'} switch when ${submissionFirst ? 'submission' : 'switch'} returns first`, async ({ page }) => {
+    const fixture = await committedSelectionFixture(page);
+    const { a, b, c, jobRow, assertCommitted, assertCheckpoint } = fixture;
+    await fixture.openDrawer();
+    await assertCommitted(a);
+    await assertCheckpoint(a);
+    await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+    await expect.poll(() => fixture.submissions).toBe(1);
+    await jobRow(c).getByRole('button', { name: 'Switch' }).click();
+    await expect.poll(() => fixture.switches).toBe(1);
+    if (submissionFirst) {
+      fixture.settleSubmit();
+      await expect(jobRow(b)).toBeVisible();
+      await assertCommitted(a);
+      await assertCheckpoint(a);
+    }
+    fixture.settleSwitch({ fails });
+    if (fails) await expect(page.getByRole('alert').filter({ hasText: 'Archive C could not load.' })).toBeVisible();
+    const selected = fails ? a : c;
+    await assertCommitted(selected);
+    await assertCheckpoint(selected);
+    if (!submissionFirst) {
+      fixture.settleSubmit();
+      await expect(jobRow(b)).toBeVisible();
+      await assertCommitted(selected);
+      await assertCheckpoint(selected);
+    }
+    await page.reload();
+    await fixture.openDrawer();
+    await assertCommitted(selected);
+    await assertCheckpoint(selected);
+    expect(fixture.readsOfB).toBe(0);
+    expect(fixture.submissions).toBe(1);
+  });
+}
+
+for (const superseded of [true, false]) {
+  test(`HIGH-02 committed selection restores the ${superseded ? 'newer switch' : 'accepted submission'} on reload`, async ({ page }) => {
+    const fixture = await committedSelectionFixture(page);
+    const { a, b, c, jobRow, assertCommitted, assertCheckpoint } = fixture;
+    await fixture.openDrawer();
+    await assertCommitted(a);
+    await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+    await expect.poll(() => fixture.submissions).toBe(1);
+    if (superseded) {
+      await jobRow(c).getByRole('button', { name: 'Switch' }).click();
+      await expect.poll(() => fixture.switches).toBe(1);
+      fixture.settleSwitch();
+      await assertCommitted(c);
+    }
+
+    // The server accepted B before navigation, while its reply is still held.
+    await page.reload();
+    await fixture.openDrawer();
+    await expect(jobRow(b)).toBeVisible();
+    await assertCommitted(superseded ? c : b);
+    if (superseded) {
+      await assertCheckpoint(c);
+      expect(fixture.readsOfB).toBe(0);
+    } else {
+      await expect.poll(() => fixture.readsOfB).toBeGreaterThan(1);
+    }
+    expect(fixture.submissions).toBe(1);
+    fixture.settleSubmit();
+  });
+}
+
+test('HIGH-02 committed selection resumes polling a cancelled job after a failed switch', async ({ page }) => {
+  const fixture = await committedSelectionFixture(page, true);
+  const { a, c, jobRow, assertCommitted } = fixture;
+  await fixture.openDrawer();
+  await assertCommitted(a);
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect.poll(() => fixture.cancellations).toBe(1);
+  await jobRow(c).getByRole('button', { name: 'Switch' }).click();
+  await expect.poll(() => fixture.switches).toBe(1);
+  fixture.cancel.release();
+  await expect(page.getByRole('button', { name: 'Cancelling…', exact: true })).toBeVisible();
+  await assertCommitted(a);
+
+  // The cancelled job is still committed while C is pending, but a pending
+  // switch must never start polling the destination before it is committed.
+  fixture.settleSwitch({ fails: true });
+  await expect(page.getByRole('alert').filter({ hasText: 'Archive C could not load.' })).toBeVisible();
+  await assertCommitted(a);
+  await expect.poll(() => fixture.readsOfA).toBeGreaterThan(1);
+  fixture.completeCancelledJob();
+  await expect(page.getByText(/Audit cancelled ·/)).toBeVisible();
+  await assertCommitted(a);
+});
+
+test('HIGH-02 committed selection recovers a lost submission reply without a newer switch', async ({ page }) => {
+  const fixture = await committedSelectionFixture(page);
+  const { a, b, assertCommitted } = fixture;
+  await fixture.openDrawer();
+  await assertCommitted(a);
+  await page.getByRole('button', { name: 'Run Audit', exact: true }).click();
+  await expect.poll(() => fixture.submissions).toBe(1);
+  fixture.settleSubmit({ lost: true });
+  await assertCommitted(b);
+  await expect.poll(() => fixture.readsOfB).toBeGreaterThan(1);
+  await page.reload();
+  await fixture.openDrawer();
+  await assertCommitted(b);
+  expect(fixture.submissions).toBe(1);
+});

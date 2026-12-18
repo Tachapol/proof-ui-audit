@@ -634,6 +634,7 @@ export interface ProjectSessionState {
   activeMutationId?: number;
   activeMutationKind?: 'start' | 'cancel';
   activeMutationTargetJobId?: string;
+  activeMutationCanSelect?: boolean;
   latestMutationId: number;
   loadError?: string;
   actionError?: string;
@@ -643,6 +644,7 @@ export interface ProjectSessionState {
   latestPollSeq: number;
   latestSeq: number;
   selectionEpoch: number;
+  pendingSelectionJobId?: string;
   pollResumeNonce: number;
 }
 
@@ -749,6 +751,13 @@ export type ProjectSessionAction =
       projectId: string;
     }
   | {
+      type: 'SELECT_JOB_STARTED';
+      seq: number;
+      selectionEpoch: number;
+      projectId: string;
+      jobId: string;
+    }
+  | {
       type: 'SELECT_JOB';
       seq?: number;
       selectionEpoch?: number;
@@ -793,17 +802,21 @@ function isStaleMutationSettlement(
   action: { mutationId?: number; selectionEpoch?: number; seq?: number }
 ): boolean {
   if (action.mutationId !== undefined) {
-    if (state.activeMutationId !== undefined && action.mutationId !== state.activeMutationId) {
-      return true;
-    }
-    if (state.activeMutationId === undefined && action.mutationId < state.latestMutationId) {
-      return true;
-    }
-    return false;
+    return action.mutationId !== state.activeMutationId;
   }
+  if (state.activeMutationId !== undefined) return true;
   const epoch = action.selectionEpoch ?? state.selectionEpoch;
   const seq = action.seq ?? state.latestSeq;
   return epoch < state.selectionEpoch || seq < state.latestSeq;
+}
+
+function canSelectMutationResult(
+  state: ProjectSessionState,
+  action: { selectionEpoch?: number; startedSelectionEpoch?: number },
+): boolean {
+  const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch ?? state.selectionEpoch;
+  return state.activeMutationCanSelect !== false &&
+    !state.pendingSelectionJobId && startedEpoch >= state.selectionEpoch;
 }
 
 function shouldAcceptJobUpdate(
@@ -823,6 +836,18 @@ function shouldAcceptJobUpdate(
   }
 
   return true;
+}
+
+function recordUnselectedJob(state: ProjectSessionState, result: JobResponse) {
+  const document = state.document;
+  const previous = document?.jobs.find((job) => job.jobId === result.job.jobId);
+  if (previous && isTerminalJob(previous) && !isTerminalJob(result.job)) {
+    return { document, auditSelection: state.auditSelection };
+  }
+  return {
+    document: document ? applyJobCoverageToDocument(document, { ...result, pages: [] }) : undefined,
+    auditSelection: syncAuditSelectionWithJob(state.auditSelection, result),
+  };
 }
 
 function syncAuditSelectionWithJob(
@@ -866,6 +891,7 @@ export function projectSessionReducer(
       const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        state.pendingSelectionJobId !== undefined ||
         epoch < state.selectionEpoch ||
         action.seq < state.latestLoadSeq ||
         action.seq < state.latestSeq
@@ -881,18 +907,19 @@ export function projectSessionReducer(
         !shouldAcceptJobUpdate(state.job, incomingJob);
 
       const nextJob = keepExistingJob ? state.job : incomingJob;
+      const sameJob = nextJob && nextJob.job.jobId === state.job?.job.jobId;
       const nextDoc = nextJob
         ? applyJobCoverageToDocument(action.document, nextJob)
         : action.document;
       const nextPollUrl =
-        action.pollUrl ??
+        (keepExistingJob ? state.jobPollUrl : action.pollUrl) ??
         normalizeSameOriginLocation(nextJob?.jobUrl) ??
         nextJob?.location ??
-        state.jobPollUrl;
+        (sameJob ? state.jobPollUrl : undefined);
       const nextCancelUrl =
-        action.cancelUrl ??
+        (keepExistingJob ? state.cancelUrl : action.cancelUrl) ??
         normalizeSameOriginLocation(nextJob?.cancelUrl) ??
-        state.cancelUrl;
+        (sameJob ? state.cancelUrl : undefined);
 
       const clearTransient = action.clearActionError || action.reconciledPendingKey;
 
@@ -908,7 +935,7 @@ export function projectSessionReducer(
           action.document.revision.revisionId
         ),
         job: nextJob,
-        trackedJobId: nextJob?.job.jobId ?? state.trackedJobId,
+        trackedJobId: nextJob?.job.jobId,
         jobPollUrl: nextPollUrl,
         cancelUrl: nextCancelUrl,
         loadError: undefined,
@@ -943,9 +970,10 @@ export function projectSessionReducer(
       const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        state.pendingSelectionJobId !== undefined ||
         epoch !== state.selectionEpoch ||
         action.seq < state.latestPollSeq ||
-        (state.trackedJobId && action.job.job.jobId !== state.trackedJobId)
+        action.job.job.jobId !== state.job?.job.jobId
       ) {
         return state;
       }
@@ -980,9 +1008,10 @@ export function projectSessionReducer(
       const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        state.pendingSelectionJobId !== undefined ||
         epoch !== state.selectionEpoch ||
         action.seq < state.latestPollSeq ||
-        (state.trackedJobId && action.jobId !== state.trackedJobId)
+        action.jobId !== state.job?.job.jobId
       ) {
         return state;
       }
@@ -998,9 +1027,10 @@ export function projectSessionReducer(
       const epoch = action.selectionEpoch ?? state.selectionEpoch;
       if (
         action.projectId !== state.projectId ||
+        state.pendingSelectionJobId !== undefined ||
         epoch !== state.selectionEpoch ||
         action.seq < state.latestSeq ||
-        (state.trackedJobId && action.job.job.jobId !== state.trackedJobId)
+        action.job.job.jobId !== state.job?.job.jobId
       ) {
         return state;
       }
@@ -1033,7 +1063,7 @@ export function projectSessionReducer(
     case 'MUTATE_STARTED': {
       if (action.projectId !== state.projectId) return state;
       const mutationId = action.mutationId ?? state.latestMutationId + 1;
-      if (mutationId < state.latestMutationId) return state;
+      if (mutationId <= state.latestMutationId) return state;
       const nextEpoch =
         action.selectionEpoch !== undefined && action.selectionEpoch >= state.selectionEpoch
           ? action.selectionEpoch
@@ -1046,6 +1076,7 @@ export function projectSessionReducer(
         activeMutationId: mutationId,
         activeMutationKind: action.kind,
         activeMutationTargetJobId: action.targetJobId,
+        activeMutationCanSelect: !state.pendingSelectionJobId,
         latestMutationId: mutationId,
         selectionEpoch: nextEpoch,
         latestSeq: nextSeq,
@@ -1057,37 +1088,28 @@ export function projectSessionReducer(
       if (action.projectId !== state.projectId || isStaleMutationSettlement(state, action)) {
         return state;
       }
-      const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch;
-      const selectionMovedAway =
-        startedEpoch !== undefined && startedEpoch < state.selectionEpoch;
       const applyToSelection =
         action.kind === 'cancel'
-          ? !selectionMovedAway || state.trackedJobId === action.job.job.jobId
-          : !selectionMovedAway;
+          ? state.job?.job.jobId === action.job.job.jobId
+          : canSelectMutationResult(state, action);
 
-      const baseDoc = action.document ?? state.document;
-      const nextDoc = baseDoc ? applyJobCoverageToDocument(baseDoc, action.job) : undefined;
-      const nextAuditSelection = syncAuditSelectionWithJob(
-        action.auditSelection ?? state.auditSelection,
-        action.job,
-        baseDoc?.revision.revisionId
-      );
       const nextMutationId =
         action.mutationId !== undefined
           ? Math.max(state.latestMutationId, action.mutationId)
           : state.latestMutationId;
 
       if (!applyToSelection) {
+        // Reconcile the operation in the job list without replacing the
+        // committed job's workspace snapshot, evidence or polling URLs.
         return {
           ...state,
+          ...recordUnselectedJob(state, action.job),
           busy: false,
           activeMutationId: undefined,
           activeMutationKind: undefined,
           activeMutationTargetJobId: undefined,
+          activeMutationCanSelect: undefined,
           latestMutationId: nextMutationId,
-          document: nextDoc,
-          auditSelection: nextAuditSelection,
-          actionError: undefined,
           pollResumeNonce: state.pollResumeNonce + 1,
         };
       }
@@ -1096,28 +1118,33 @@ export function projectSessionReducer(
       const seq = Math.max(state.latestSeq, action.seq ?? state.latestSeq);
       const acceptJob = shouldAcceptJobUpdate(state.job, action.job);
       const nextJob = acceptJob ? action.job : state.job;
+      const sameJob = nextJob?.job.jobId === state.job?.job.jobId;
+      const baseDoc = action.document ?? state.document;
       return {
         ...state,
         busy: false,
         activeMutationId: undefined,
         activeMutationKind: undefined,
         activeMutationTargetJobId: undefined,
+        activeMutationCanSelect: undefined,
         latestMutationId: nextMutationId,
         latestSeq: seq,
         selectionEpoch: epoch,
-        document: nextDoc,
-        auditSelection: nextAuditSelection,
+        document: acceptJob && baseDoc ? applyJobCoverageToDocument(baseDoc, action.job) : state.document,
+        auditSelection: acceptJob ? syncAuditSelectionWithJob(
+          action.auditSelection ?? state.auditSelection, action.job, baseDoc?.revision.revisionId,
+        ) : state.auditSelection,
         job: nextJob,
         trackedJobId: nextJob?.job.jobId ?? action.job.job.jobId,
         jobPollUrl:
-          action.pollUrl ??
+          (acceptJob ? action.pollUrl : state.jobPollUrl) ??
           normalizeSameOriginLocation(nextJob?.jobUrl) ??
           nextJob?.location ??
-          state.jobPollUrl,
+          (sameJob ? state.jobPollUrl : undefined),
         cancelUrl:
           normalizeSameOriginLocation(nextJob?.cancelUrl) ??
-          action.cancelUrl ??
-          state.cancelUrl,
+          (acceptJob ? action.cancelUrl : undefined) ??
+          (sameJob ? state.cancelUrl : undefined),
         actionError: undefined,
         pollError: undefined,
         conflictNotice: undefined,
@@ -1142,6 +1169,7 @@ export function projectSessionReducer(
         activeMutationId: undefined,
         activeMutationKind: undefined,
         activeMutationTargetJobId: undefined,
+        activeMutationCanSelect: undefined,
         latestMutationId: nextMutationId,
         latestSeq: selectionMovedAway
           ? state.latestSeq
@@ -1163,13 +1191,7 @@ export function projectSessionReducer(
         action.mutationId !== undefined
           ? Math.max(state.latestMutationId, action.mutationId)
           : state.latestMutationId;
-      const startedEpoch = action.startedSelectionEpoch ?? action.selectionEpoch;
-      const selectionMovedAway =
-        startedEpoch !== undefined && startedEpoch < state.selectionEpoch;
-      const nextDoc = state.document
-        ? applyJobCoverageToDocument(state.document, action.job)
-        : undefined;
-      const nextAuditSelection = syncAuditSelectionWithJob(state.auditSelection, action.job);
+      const applyToSelection = canSelectMutationResult(state, action);
       const pollUrl =
         action.pollUrl ??
         normalizeSameOriginLocation(action.job.jobUrl) ??
@@ -1181,17 +1203,16 @@ export function projectSessionReducer(
         activeJobUrl: pollUrl,
       };
 
-      if (selectionMovedAway) {
+      if (!applyToSelection) {
         return {
           ...state,
+          ...recordUnselectedJob(state, action.job),
           busy: false,
           activeMutationId: undefined,
           activeMutationKind: undefined,
           activeMutationTargetJobId: undefined,
+          activeMutationCanSelect: undefined,
           latestMutationId: nextMutationId,
-          document: nextDoc,
-          auditSelection: nextAuditSelection,
-          actionError: undefined,
           conflictNotice,
           pollResumeNonce: state.pollResumeNonce + 1,
         };
@@ -1205,11 +1226,12 @@ export function projectSessionReducer(
         activeMutationId: undefined,
         activeMutationKind: undefined,
         activeMutationTargetJobId: undefined,
+        activeMutationCanSelect: undefined,
         latestMutationId: nextMutationId,
         latestSeq: seq,
         selectionEpoch: epoch,
-        document: nextDoc,
-        auditSelection: nextAuditSelection,
+        document: state.document ? applyJobCoverageToDocument(state.document, action.job) : undefined,
+        auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
         job: action.job,
         trackedJobId: action.job.job.jobId,
         jobPollUrl: pollUrl,
@@ -1228,13 +1250,26 @@ export function projectSessionReducer(
         conflictNotice: undefined,
       };
 
+    case 'SELECT_JOB_STARTED':
+      if (action.projectId !== state.projectId || action.selectionEpoch <= state.selectionEpoch) {
+        return state;
+      }
+      return {
+        ...state,
+        pendingSelectionJobId: action.jobId,
+        selectionEpoch: action.selectionEpoch,
+        latestSeq: Math.max(state.latestSeq, action.seq),
+      };
+
     case 'SELECT_JOB': {
       const epoch = action.selectionEpoch ?? state.selectionEpoch;
       const seq = action.seq ?? state.latestSeq;
       if (
         action.projectId !== state.projectId ||
         epoch < state.selectionEpoch ||
-        seq < state.latestSeq
+        (state.pendingSelectionJobId
+          ? epoch !== state.selectionEpoch || state.pendingSelectionJobId !== action.job.job.jobId
+          : seq < state.latestSeq)
       ) {
         return state;
       }
@@ -1243,8 +1278,9 @@ export function projectSessionReducer(
         : undefined;
       return {
         ...state,
-        latestSeq: seq,
+        latestSeq: Math.max(state.latestSeq, seq),
         selectionEpoch: epoch,
+        pendingSelectionJobId: undefined,
         document: nextDoc,
         auditSelection: syncAuditSelectionWithJob(state.auditSelection, action.job),
         job: action.job,
@@ -1253,7 +1289,7 @@ export function projectSessionReducer(
           action.pollUrl ??
           normalizeSameOriginLocation(action.job.jobUrl) ??
           action.job.location,
-        cancelUrl: normalizeSameOriginLocation(action.job.cancelUrl),
+        cancelUrl: action.cancelUrl ?? normalizeSameOriginLocation(action.job.cancelUrl),
         actionError: undefined,
         pollError: undefined,
         conflictNotice: undefined,
@@ -1266,14 +1302,15 @@ export function projectSessionReducer(
       if (
         action.projectId !== state.projectId ||
         epoch < state.selectionEpoch ||
-        seq < state.latestSeq
+        (state.pendingSelectionJobId ? epoch !== state.selectionEpoch : seq < state.latestSeq)
       ) {
         return state;
       }
       return {
         ...state,
-        latestSeq: seq,
+        latestSeq: Math.max(state.latestSeq, seq),
         selectionEpoch: epoch,
+        pendingSelectionJobId: undefined,
         actionError: action.message,
         pollResumeNonce: state.pollResumeNonce + 1,
       };
@@ -1286,6 +1323,7 @@ export function projectSessionReducer(
       }
       return {
         ...state,
+        pendingSelectionJobId: undefined,
         selectionEpoch: action.selectionEpoch ?? state.selectionEpoch,
         latestSeq:
           action.seq !== undefined ? Math.max(state.latestSeq, action.seq) : state.latestSeq,

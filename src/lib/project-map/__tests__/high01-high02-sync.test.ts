@@ -459,4 +459,32 @@ describe('HIGH-01 & HIGH-02 synchronization regressions', () => {
     expect(state.busy).toBe(true);
     expect(state.actionError).toBeUndefined();
   });
+
+  it('ignores every stale settlement while a newer mutation owns the busy state', () => {
+    const doc = getValidatedMockEcommerceWorkspace();
+    const projectId = doc.projectId;
+    const job = makeJobResponse(doc.jobs[0], 'job_earlier', 'running', '2026-12-18T10:02:00.000Z', 1);
+    const state = projectSessionReducer(createInitialSessionState(projectId), {
+      type: 'MUTATE_STARTED', projectId, mutationId: 2, kind: 'start', selectionEpoch: 2, seq: 2,
+    });
+    const stale = { projectId, mutationId: 1, selectionEpoch: 1, seq: 1 };
+    expect(projectSessionReducer(state, { ...stale, type: 'MUTATE_SUCCEEDED', job })).toBe(state);
+    expect(projectSessionReducer(state, {
+      ...stale, type: 'ACTIVE_CONFLICT_ATTACHED', job, message: 'Earlier operation conflict',
+    })).toBe(state);
+    expect(projectSessionReducer(state, {
+      ...stale, type: 'MUTATE_FAILED', message: 'Earlier operation failed',
+    })).toBe(state);
+    expect(projectSessionReducer(state, {
+      type: 'MUTATE_FAILED', projectId, message: 'No mutation ownership',
+    })).toBe(state);
+
+    const settlement = {
+      type: 'MUTATE_SUCCEEDED' as const, projectId, mutationId: 2, selectionEpoch: 2, seq: 2, job,
+    };
+    const settled = projectSessionReducer(state, settlement);
+    expect(settled.busy).toBe(false);
+    expect(settled.job).toBe(job);
+    expect(projectSessionReducer(settled, settlement)).toBe(settled);
+  });
 });

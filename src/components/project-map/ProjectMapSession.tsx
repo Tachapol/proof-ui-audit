@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import Link from 'next/link';
 import type { ProjectWorkspaceDocument } from '@/lib/project';
 import {
@@ -10,7 +10,6 @@ import {
   getWorkspace,
   isActiveJob,
   isTerminalJob,
-  jobCheckpointFingerprint,
   jsonPost,
   normalizeSameOriginLocation,
   postCancelJob,
@@ -50,6 +49,7 @@ function syncUrlParams(projectId: string, jobId?: string) {
 interface PendingSubmissionEntry {
   key: string;
   revisionId?: string;
+  selectionSuperseded?: boolean;
 }
 
 function parsePendingEntry(raw: string | undefined): PendingSubmissionEntry | undefined {
@@ -61,10 +61,11 @@ function parsePendingEntry(raw: string | undefined): PendingSubmissionEntry | un
       parsed !== null &&
       typeof (parsed as { key?: unknown }).key === 'string'
     ) {
-      const entry = parsed as { key: string; revisionId?: unknown };
+      const entry = parsed as { key: string; revisionId?: unknown; selectionSuperseded?: unknown };
       return {
         key: entry.key,
         revisionId: typeof entry.revisionId === 'string' ? entry.revisionId : undefined,
+        selectionSuperseded: entry.selectionSuperseded === true,
       };
     }
   } catch {
@@ -209,8 +210,7 @@ function ActiveProject({
   const seqRef = useRef(0);
   const selectionEpochRef = useRef(0);
   const mutationSeqRef = useRef(0);
-  const trackedJobIdRef = useRef<string | undefined>(initialJobId);
-  const lastFingerprintRef = useRef<string>('');
+  const committedJobIdRef = useRef<string | undefined>(undefined);
   const pendingEntryRef = useRef<PendingSubmissionEntry | undefined>(undefined);
 
   const pendingKeyName = `proofui:project-audit:${id}`;
@@ -245,14 +245,16 @@ function ActiveProject({
     [pendingKeyName, writeStorage]
   );
 
-  const bindTrackedJob = useCallback(
-    (jobId?: string) => {
-      trackedJobIdRef.current = jobId;
-      writeStorage(selectedJobKeyName, jobId);
-      syncUrlParams(id, jobId);
-    },
-    [id, selectedJobKeyName, writeStorage]
-  );
+  const committedJobId = state.job?.job.jobId;
+  const hasWorkspace = Boolean(state.document);
+  // The reducer commits the job. Persist that same selection before the
+  // browser paints, regardless of which request produced the result.
+  useLayoutEffect(() => {
+    if (!hasWorkspace) return;
+    committedJobIdRef.current = committedJobId;
+    writeStorage(selectedJobKeyName, committedJobId);
+    syncUrlParams(id, committedJobId);
+  }, [id, hasWorkspace, committedJobId, selectedJobKeyName, writeStorage]);
 
   useEffect(() => {
     return () => {
@@ -298,14 +300,14 @@ function ActiveProject({
         const chosenJobRecord = pickDeterministicFallbackJob(
           project.jobs,
           [
-            trackedJobIdRef.current,
+            committedJobIdRef.current,
             initialJobId,
             readStorage(selectedJobKeyName),
           ],
           {
             revisionId: baselineRevisionId,
             auditSelection: currentSelection,
-            reconciledJobId: reconciledJob?.jobId,
+            reconciledJobId: pending?.selectionSuperseded ? undefined : reconciledJob?.jobId,
           }
         );
 
@@ -350,10 +352,6 @@ function ActiveProject({
             };
             currentSelection = latestWs.auditSelection ?? currentSelection;
           }
-          lastFingerprintRef.current = jobCheckpointFingerprint(response);
-          bindTrackedJob(response.job.jobId);
-        } else {
-          bindTrackedJob(undefined);
         }
 
         if (signal.aborted || selectionEpochRef.current !== startEpoch) return;
@@ -414,12 +412,13 @@ function ActiveProject({
     readStorage,
     readPendingEntry,
     savePendingEntry,
-    bindTrackedJob,
   ]);
 
   const activeJobId =
-    !state.busy && isActiveJob(state.job?.job) ? state.job?.job.jobId : undefined;
+    !state.busy && !state.pendingSelectionJobId && isActiveJob(state.job?.job)
+      ? committedJobId : undefined;
   const activePollUrl = state.jobPollUrl;
+  const selectionEpoch = state.selectionEpoch;
 
   // M1: Poll ONLY the compact JobResponse endpoint; trigger one workspace sync on terminal transition.
   useEffect(() => {
@@ -428,7 +427,7 @@ function ActiveProject({
     const controller = new AbortController();
     pollControllerRef.current = controller;
     const { signal } = controller;
-    const pollEpoch = selectionEpochRef.current;
+    const pollEpoch = selectionEpoch;
     const polledJobId = activeJobId;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let errorCount = 0;
@@ -444,13 +443,8 @@ function ActiveProject({
           : await getJobStatus(id, polledJobId, signal);
 
         if (signal.aborted || pollEpoch !== selectionEpochRef.current) return;
+        if (response.job.jobId !== polledJobId) throw new Error('The audit response did not match the selected job.');
         errorCount = 0;
-
-        const nextFingerprint = jobCheckpointFingerprint(response);
-        const changed = nextFingerprint !== lastFingerprintRef.current;
-        if (changed) {
-          lastFingerprintRef.current = nextFingerprint;
-        }
 
         if (isTerminalJob(response.job)) {
           // Fetch the final authoritative workspace snapshot BEFORE transitioning job state to terminal
@@ -548,13 +542,12 @@ function ActiveProject({
         globalThis.document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [id, activeJobId, activePollUrl, state.pollResumeNonce, refresh]);
+  }, [id, activeJobId, activePollUrl, selectionEpoch, state.pollResumeNonce, refresh]);
 
   async function mutate(cancel: boolean) {
     if (!state.document || operationRef.current || (cancel && !state.job)) return;
     pollControllerRef.current?.abort();
-    const hadInFlightSelect = Boolean(selectControllerRef.current);
-    selectControllerRef.current?.abort();
+    const selectionPending = Boolean(selectControllerRef.current);
     if (!cancel) {
       loadControllerRef.current?.abort();
     }
@@ -565,7 +558,7 @@ function ActiveProject({
     const targetJobId = cancel ? state.job?.job.jobId : undefined;
     const mutationId = ++mutationSeqRef.current;
     const opEpoch =
-      !cancel || hadInFlightSelect ? ++selectionEpochRef.current : selectionEpochRef.current;
+      !cancel && !selectionPending ? ++selectionEpochRef.current : selectionEpochRef.current;
     const seq = ++seqRef.current;
     const targetRevisionId = state.document.revision.revisionId;
     dispatch({
@@ -577,10 +570,6 @@ function ActiveProject({
       selectionEpoch: opEpoch,
       seq,
     });
-
-    const ownsSelectionFor = (jobId: string) =>
-      selectionEpochRef.current === opEpoch ||
-      (kind === 'cancel' && trackedJobIdRef.current === jobId);
 
     const existingPending = !cancel ? readPendingEntry() : undefined;
     const key =
@@ -602,22 +591,19 @@ function ActiveProject({
           state.cancelUrl ?? state.job.cancelUrl
         );
       } else {
-        savePendingEntry({ key, revisionId: targetRevisionId });
+        savePendingEntry({ key, revisionId: targetRevisionId, selectionSuperseded: selectionPending });
         response = await postProjectJob(
           id,
           { revisionId: targetRevisionId, idempotencyKey: key },
           controller.signal
         );
-        savePendingEntry(undefined);
       }
 
       if (controller.signal.aborted) return;
-
-      const stillOwnsSelection = ownsSelectionFor(response.job.jobId);
-      if (stillOwnsSelection) {
-        lastFingerprintRef.current = jobCheckpointFingerprint(response);
-        bindTrackedJob(response.job.jobId);
+      if (cancel && response.job.jobId !== targetJobId) {
+        throw new Error('The cancellation response did not match the requested job.');
       }
+      if (!cancel) savePendingEntry(undefined);
       dispatch({
         type: 'MUTATE_SUCCEEDED',
         seq,
@@ -631,7 +617,9 @@ function ActiveProject({
         cancelUrl: normalizeSameOriginLocation(response.cancelUrl),
       });
 
-      if (!isActiveJob(response.job) && stillOwnsSelection) {
+      if (!isActiveJob(response.job) && !selectControllerRef.current &&
+          (cancel ? committedJobIdRef.current === targetJobId :
+            !selectionPending && selectionEpochRef.current === opEpoch)) {
         clearActionOnLoadRef.current = true;
         setRefresh((count) => count + 1);
       }
@@ -655,11 +643,6 @@ function ActiveProject({
               ? await getJobStatus(error.activeJob.url, undefined, controller.signal, id)
               : await getJobStatus(id, error.activeJob.jobId, controller.signal);
             if (!controller.signal.aborted) {
-              const stillOwnsSelection = selectionEpochRef.current === opEpoch;
-              if (stillOwnsSelection) {
-                lastFingerprintRef.current = jobCheckpointFingerprint(activeEnvelope);
-                bindTrackedJob(activeEnvelope.job.jobId);
-              }
               dispatch({
                 type: 'ACTIVE_CONFLICT_ATTACHED',
                 seq,
@@ -728,11 +711,6 @@ function ActiveProject({
             );
             if (controller.signal.aborted) return;
             savePendingEntry(undefined);
-            const stillOwnsSelection = selectionEpochRef.current === opEpoch;
-            if (stillOwnsSelection) {
-              lastFingerprintRef.current = jobCheckpointFingerprint(recoveredEnvelope);
-              bindTrackedJob(recoveredEnvelope.job.jobId);
-            }
             dispatch({
               type: 'MUTATE_SUCCEEDED',
               seq: ++seqRef.current,
@@ -780,30 +758,25 @@ function ActiveProject({
         ? targetJobId.slice(targetJobId.lastIndexOf('/') + 1)
         : targetJobId;
 
-      if (targetIdToken === trackedJobIdRef.current) {
-        // Cancel any in-flight switch back to another job and resume active polling
-        if (selectControllerRef.current) {
-          selectControllerRef.current.abort();
-          selectControllerRef.current = null;
-          const epoch = ++selectionEpochRef.current;
-          const seq = ++seqRef.current;
-          dispatch({
-            type: 'RESUME_POLLING',
-            projectId: id,
-            selectionEpoch: epoch,
-            seq,
-          });
-        }
-        return;
+      const pending = readPendingEntry();
+      if (pending && !pending.selectionSuperseded) {
+        savePendingEntry({ ...pending, selectionSuperseded: true });
       }
 
       selectControllerRef.current?.abort();
       pollControllerRef.current?.abort();
+      const epoch = ++selectionEpochRef.current;
+      const seq = ++seqRef.current;
+
+      if (targetIdToken === committedJobId) {
+        selectControllerRef.current = null;
+        dispatch({ type: 'RESUME_POLLING', projectId: id, selectionEpoch: epoch, seq });
+        return;
+      }
 
       const controller = new AbortController();
       selectControllerRef.current = controller;
-      const epoch = ++selectionEpochRef.current;
-      const seq = ++seqRef.current;
+      dispatch({ type: 'SELECT_JOB_STARTED', projectId: id, jobId: targetIdToken, selectionEpoch: epoch, seq });
 
       try {
         const response = targetJobId.startsWith('/api/')
@@ -811,9 +784,7 @@ function ActiveProject({
           : await getJobStatus(id, targetJobId, controller.signal);
 
         if (controller.signal.aborted || epoch !== selectionEpochRef.current) return;
-
-        lastFingerprintRef.current = jobCheckpointFingerprint(response);
-        bindTrackedJob(response.job.jobId);
+        if (response.job.jobId !== targetIdToken) throw new Error('The audit response did not match the requested job.');
         dispatch({
           type: 'SELECT_JOB',
           seq,
@@ -838,7 +809,7 @@ function ActiveProject({
         }
       }
     },
-    [id, state.document, bindTrackedJob]
+    [id, state.document, committedJobId, readPendingEntry, savePendingEntry]
   );
 
   if (!state.document) {
