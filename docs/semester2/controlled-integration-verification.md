@@ -16,7 +16,25 @@ node scripts/verify-isolated-playwright.mjs --check-cleanup \
 
 Use explicit spec paths and optional line numbers. To select the same scenario after a spec moves, pass the file path and a title pattern with `--grep`. The runner lists matching tests first, then runs each on its own. The command above exercises five-page audit recovery, two-tab admission and cancellation with a retry, and legacy contrast evidence. The optional cleanup probe imports a small synthetic project and exits its test body with a real audit still running.
 
-For verification that includes Vitest, schedule it separately from Playwright and use `npm run test -- --no-file-parallelism` where browser-launch contention was observed. The harness does not launch Vitest or configure its integration-test origin.
+### Serial Vitest
+
+After building the candidate, run selected Vitest files separately from Playwright.
+
+```sh
+node scripts/verify-isolated-playwright.mjs --vitest \
+  src/app/api/audit/__tests__/code-snippet-audit.test.ts \
+  src/lib/storage/__tests__/db.test.ts
+```
+
+The selected files run as one batch with `--no-file-parallelism` and the repository's Vitest configuration. The batch and its fresh production server share the disposable working directory. The harness sets `PROOFUI_TEST_AUDIT_ORIGIN` to that server for tests that call HTTP directly. Project storage, legacy `.proofui-data` and generated screenshots stay in the disposable directory. Existing tests still resolve their source and fixture inputs from the candidate worktree. See `vitest.log` and `scenario.json` for results.
+
+### Interruption regression
+
+```sh
+node --test scripts/verify-isolated-playwright.test.mjs
+```
+
+The regression starts the real production server and a test runner with a separate Chromium process group. The harness sends `SIGINT` on interruption and escalates to `SIGTERM` and `SIGKILL` as needed. It closes the test processes before draining the worker queue and shutting down the server. The regression checks that the owned process groups and listeners are gone and that disposable storage was removed.
 
 ## Isolation and cleanup
 
@@ -36,3 +54,5 @@ Use the existing timeout values. Review worker, server and host evidence from a 
 ## Verification on 47821c7
 
 The production build and the three selected Chromium tests passed. The cleanup probe also passed. It found the probe job running, requested cancellation through the existing API and observed the job in the cancelled state. All four scenarios used distinct origins and project directories, started with a ready and idle worker, and retained host and route logs. A separate check confirmed that the four listeners had closed and their runtime directories were removed. This verification covers the harness and selected scenarios only.
+
+The follow-up harness verification used the same application build. The interruption regression passed and observed all three escalation signals. The isolated Vitest batch passed 12 tests across the audit API, legacy storage and frozen fixture schema suites. The live cleanup probe and the legacy contrast Playwright test also passed again.

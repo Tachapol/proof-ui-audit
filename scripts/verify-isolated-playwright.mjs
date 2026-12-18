@@ -1,17 +1,18 @@
-// Run unchanged Playwright specs against one disposable production server per test.
+// Run Playwright tests or a serial Vitest selection against disposable production servers.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, closeSync, openSync, writeFileSync, appendFileSync } from 'node:fs';
+import { constants, closeSync, existsSync, openSync, writeFileSync, appendFileSync, realpathSync } from 'node:fs';
 import { access, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { availableParallelism, cpus, freemem, loadavg, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const playwright = path.join(repo, 'node_modules/@playwright/test/cli.js');
+const vitest = path.join(repo, 'node_modules/vitest/vitest.mjs');
 const next = path.join(repo, 'node_modules/next/dist/bin/next');
 const loopback = '127.0.0.1';
 const active = ({ status }) => status === 'queued' || status === 'running';
@@ -19,6 +20,12 @@ const testArgs = ['--project=chromium', '--workers=1', '--retries=0'];
 const provisionedPorts = new Set();
 
 function parseArgs(args) {
+  if (args[0] === '--vitest') {
+    const files = args.slice(1);
+    assert(files.length > 0 && files.every((file) => /^src\/[\w/.-]+\.test\.ts$/.test(file) && path.normalize(file) === file),
+      'Select Vitest files under src/ using --vitest followed by explicit paths.');
+    return { vitestFiles: files };
+  }
   const files = [];
   let grep;
   let checkCleanup = false;
@@ -95,7 +102,7 @@ function signalGroup(pid, signal) {
 }
 
 function processes() {
-  return execFileSync('ps', ['-axww', '-o', 'pgid=,uid=,stat=,command='], { encoding: 'utf8' })
+  return execFileSync('ps', ['-axww', '-o', 'pgid=,uid=,stat=,command='], { encoding: 'utf8', timeout: 1000 })
     .split('\n').flatMap((line) => {
       const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)/);
       if (!match || Number(match[2]) !== process.getuid() || match[3].startsWith('Z')) return [];
@@ -110,16 +117,22 @@ function browserGroups(rows, tempDir) {
     .map(({ group }) => group);
 }
 
-async function stopProcesses(children, tempDir) {
+async function stopProcesses(children, tempDirs, onInterruptSignal) {
   const groups = new Set(children.map(({ pid }) => pid).filter(Boolean));
+  const signaled = new Map();
   for (let attempt = 0; attempt < 30; attempt++) {
     const rows = processes();
-    for (const group of browserGroups(rows, tempDir)) groups.add(group);
+    for (const tempDir of tempDirs) {
+      for (const group of browserGroups(rows, tempDir)) groups.add(group);
+    }
     const living = new Set(rows.filter(({ group }) => groups.has(group)).map(({ group }) => group));
     if (!living.size) return;
+    const signal = attempt >= 15 ? 'SIGKILL' : onInterruptSignal && attempt < 5 ? 'SIGINT' : 'SIGTERM';
     for (const group of living) {
+      if (signaled.get(group) === signal) continue;
       try {
-        signalGroup(group, attempt >= 15 ? 'SIGKILL' : 'SIGTERM');
+        if (signalGroup(group, signal)) onInterruptSignal?.(signal);
+        signaled.set(group, signal);
       } catch (error) {
         if (error.code !== 'EPERM' || processes().some((row) => row.group === group)) throw error;
       }
@@ -127,6 +140,20 @@ async function stopProcesses(children, tempDir) {
     await delay(200);
   }
   throw new Error('A scenario process group is still alive after teardown.');
+}
+
+async function waitForTestProcess(child, signal) {
+  let interrupt;
+  const interrupted = new Promise((resolve) => {
+    interrupt = () => resolve();
+    signal.addEventListener('abort', interrupt, { once: true });
+    if (signal.aborted) interrupt();
+  });
+  try {
+    return await Promise.race([child.done, interrupted]);
+  } finally {
+    signal.removeEventListener('abort', interrupt);
+  }
 }
 
 async function nextPort() {
@@ -232,16 +259,24 @@ async function listJobs(origin, timeoutMs = 5000) {
 }
 
 async function drainJobs(origin, report, verifyCleanup) {
-  const unfinished = (await listJobs(origin)).filter(active);
+  const deadline = performance.now() + 30_000;
+  const remaining = () => {
+    const ms = deadline - performance.now();
+    assert(ms > 0, 'Timed out draining unfinished audit jobs.');
+    return ms;
+  };
+  const unfinished = (await listJobs(origin, Math.min(5000, remaining()))).filter(active);
   report.cancellationRequested = unfinished;
   if (verifyCleanup) assert(unfinished.length > 0, 'Cleanup probe must leave a real active job.');
   for (const { projectId, jobId } of unfinished) {
-    await request(origin, `/api/projects/${projectId}/jobs/${jobId}/cancel`, { body: {} });
+    await request(origin, `/api/projects/${projectId}/jobs/${jobId}/cancel`, {
+      body: {}, timeoutMs: Math.min(5000, remaining()),
+    });
   }
-  report.finalJobs = await until(async (left) => {
-    const jobs = await listJobs(origin, left);
+  report.finalJobs = await until(async () => {
+    const jobs = await listJobs(origin, Math.min(5000, remaining()));
     return jobs.some(active) ? false : jobs;
-  }, 30_000, 'terminal job states');
+  }, remaining(), 'terminal job states');
   if (verifyCleanup) assert(report.finalJobs.some(({ status }) => status === 'cancelled'));
 }
 
@@ -270,12 +305,13 @@ async function leaveUnfinishedJob(origin, signal) {
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function runScenario(dir, test, signal) {
+export async function runScenario(dir, test, signal, testCommandOverride) {
   const started = Date.now();
   const runtime = path.join(dir, 'runtime');
-  const tempDir = path.join(runtime, 'tmp');
+  const tempDir = path.join(runtime, 'server-tmp');
+  const testTempDir = path.join(runtime, 'test-tmp');
   const dataDir = path.join(runtime, 'projects');
-  await Promise.all([mkdir(tempDir, { recursive: true }), mkdir(dataDir, { recursive: true })]);
+  await Promise.all([tempDir, testTempDir, dataDir].map((directory) => mkdir(directory, { recursive: true })));
   const port = await nextPort();
   const origin = `http://${loopback}:${port}`;
   const env = {
@@ -285,6 +321,7 @@ async function runScenario(dir, test, signal) {
     TEMP: tempDir,
     NEXT_TELEMETRY_DISABLED: '1',
     PROOFUI_E2E_ORIGIN: origin,
+    PROOFUI_TEST_AUDIT_ORIGIN: origin,
     PROOFUI_PROJECT_AUDIT_ORIGIN: origin,
     PROOFUI_PROJECT_DATA_DIR: dataDir,
   };
@@ -294,9 +331,7 @@ async function runScenario(dir, test, signal) {
   const finishHost = monitorHost(path.join(dir, 'host.jsonl'));
   const children = [];
   let ownedServerReady = false;
-  let testProcess;
-  const interruptTest = () => signalGroup(testProcess?.pid, 'SIGINT');
-  signal.addEventListener('abort', interruptTest);
+  let testProcessStopped = true;
 
   try {
     await Promise.all([
@@ -309,42 +344,71 @@ async function runScenario(dir, test, signal) {
       }),
       ...['node_modules', 'package.json', 'next.config.mjs'].map((file) =>
         symlink(path.join(repo, file), path.join(runtime, file))),
+      // Some Vitest suites read frozen inputs relative to their working directory.
+      ...(test?.vitestFiles ? ['src', 'artifacts', 'docs'].map((directory) =>
+        symlink(path.join(repo, directory), path.join(runtime, directory), 'dir')) : []),
     ]);
     await writeFile(path.join(runtime, 'public', marker), nonce);
     signal.throwIfAborted();
     const server = startProcess([next, 'start', '-H', loopback, '-p', String(port)], runtime, env, path.join(dir, 'server.log'));
     children.push(server);
+    report.serverPid = server.pid;
     report.prewarm = await prewarm(origin, marker, nonce, server, signal);
     ownedServerReady = true;
+    signal.throwIfAborted();
 
     if (test) {
-      testProcess = startProcess([
+      const args = test.vitestFiles ? [
+        vitest, 'run', '--root', repo, '--config', path.join(repo, 'vitest.config.ts'),
+        '--no-file-parallelism', '--no-cache', ...test.vitestFiles,
+      ] : [
         playwright, 'test', '--config', path.join(repo, 'playwright.config.ts'),
         ...testArgs, `/${escapeRegExp(test.file)}$:${test.line}`,
         '--grep', `^${escapeRegExp(test.grep)}$`,
         '--reporter=list,json', '--output', path.join(dir, 'playwright-artifacts'),
-      ], runtime, { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: path.join(dir, 'playwright.json') }, path.join(dir, 'playwright.log'));
+      ];
+      const runnerName = test.vitestFiles ? 'vitest' : 'playwright';
+      const testProcess = startProcess(testCommandOverride ?? args, runtime, {
+        ...env,
+        TMPDIR: testTempDir, TMP: testTempDir, TEMP: testTempDir,
+        PLAYWRIGHT_JSON_OUTPUT_FILE: path.join(dir, 'playwright.json'),
+      }, path.join(dir, `${runnerName}.log`));
       children.push(testProcess);
-      report.playwright = await testProcess.done;
-      assert.equal(report.playwright.code, 0, 'Playwright did not pass. See playwright.log.');
-      const { stats } = JSON.parse(await readFile(path.join(dir, 'playwright.json'), 'utf8'));
-      report.playwright.stats = stats;
-      assert.equal(stats.expected + stats.skipped + stats.unexpected + stats.flaky, 1, 'Expected exactly one test in this scenario.');
-      assert.equal(stats.expected, 1, 'The selected test was skipped.');
+      testProcessStopped = false;
+      try {
+        report[runnerName] = await waitForTestProcess(testProcess, signal);
+      } finally {
+        // Stop the test group and its browsers before draining the server queue.
+        const sent = signal.aborted ? new Set() : undefined;
+        try {
+          await stopProcesses([testProcess], [testTempDir], sent && ((name) => sent.add(name)));
+        } finally {
+          if (sent) report.interruptionSignals = [...sent];
+        }
+        testProcessStopped = true;
+      }
+      signal.throwIfAborted();
+      assert.equal(report[runnerName].code, 0, `Test run did not pass. See ${runnerName}.log.`);
+      if (!test.vitestFiles) {
+        const { stats } = JSON.parse(await readFile(path.join(dir, 'playwright.json'), 'utf8'));
+        report.playwright.stats = stats;
+        assert.equal(stats.expected + stats.skipped + stats.unexpected + stats.flaky, 1, 'Expected exactly one test in this scenario.');
+        assert.equal(stats.expected, 1, 'The selected test was skipped.');
+      }
     } else {
       await leaveUnfinishedJob(origin, signal);
     }
   } catch (error) {
     report.error = error.message;
   } finally {
-    signal.removeEventListener('abort', interruptTest);
     try {
-      if (ownedServerReady) await drainJobs(origin, report, !test);
+      if (ownedServerReady && testProcessStopped) await drainJobs(origin, report, !test);
+      if (!testProcessStopped) report.drainError = 'Test processes did not stop before the queue drain.';
     } catch (error) {
       report.drainError = error.message;
     }
     try {
-      await stopProcesses(children, tempDir);
+      await stopProcesses(children, [tempDir, testTempDir]);
       await rm(runtime, { recursive: true, force: true });
     } catch (error) {
       report.teardownError = error.message;
@@ -363,7 +427,10 @@ async function main() {
   assert.notEqual(process.platform, 'win32', 'This harness requires POSIX process groups.');
   const options = parseArgs(process.argv.slice(2));
   await access(path.join(repo, '.next/BUILD_ID')).catch(() => { throw new Error('Run npm run build in this worktree first.'); });
-  const tests = discoverTests(options);
+  for (const file of options.vitestFiles ?? []) await access(path.join(repo, file));
+  const tests = options.vitestFiles
+    ? [{ title: 'Serial Vitest selection', vitestFiles: options.vitestFiles }]
+    : discoverTests(options);
   const runDir = await mkdtemp(path.join(await realpath(tmpdir()), 'proofui-controlled-'));
   writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
     commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
@@ -392,7 +459,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
