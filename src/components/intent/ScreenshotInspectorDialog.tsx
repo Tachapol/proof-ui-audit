@@ -113,21 +113,24 @@ export function ScreenshotInspectorDialog({
           <div className={styles.dialogBody}>
             <div className={styles.dialogToolbar}>
               <div className={styles.badgeRow}>
-                <span className={`${styles.badge} ${styles.badgeVerified}`}>
+                <span className={`${styles.statusPill} ${styles.pillVerified}`}>
                   {observation.evaluationStatus}
                 </span>
                 {observation.color?.normalized && (
-                  <span className={styles.badge}>
+                  <span className={styles.swatchRow}>
                     <span
                       className={styles.swatch}
                       style={{
-                        width: 12,
-                        height: 12,
+                        width: 14,
+                        height: 14,
+                        borderRadius: 4,
                         backgroundColor: observation.color.normalized,
                       }}
                       aria-hidden="true"
                     />
-                    <span className={styles.mono}>{observation.color.normalized}</span>
+                    <span className={styles.mono} style={{ fontSize: 12, fontWeight: 700 }}>
+                      {observation.color.normalized}
+                    </span>
                   </span>
                 )}
               </div>

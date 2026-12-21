@@ -14,7 +14,6 @@ import {
 import type {
   ApiObservation,
   StatusFilter,
-  ViewportEvaluation,
   ViewportFilter,
 } from '@/lib/intent-dashboard/types';
 import { AnnotatedScreenshot } from './AnnotatedScreenshot';
@@ -33,15 +32,21 @@ interface IntentDashboardViewProps {
   onStatusFilterChange: (filter: StatusFilter) => void;
 }
 
-function outcomeBadge(outcome: string) {
+function outcomeStatus(outcome: string) {
   switch (outcome) {
     case 'equal':
-      return { label: 'Observed Match', className: styles.badgeVerified };
+      return { label: 'Observed Match', className: styles.pillVerified };
     case 'difference_needs_review':
-      return { label: 'Observed Difference — Review', className: styles.badgeReview };
+      return { label: 'Observed Difference — Review', className: styles.pillReview };
     default:
-      return { label: 'Not Evaluated', className: styles.badgeUnavailable };
+      return { label: 'Not Evaluated', className: styles.pillUnavailable };
   }
+}
+
+function slotStatusPill(status: ApiObservation['evaluationStatus']) {
+  if (status === 'verified') return styles.pillVerified;
+  if (status === 'needs_review') return styles.pillReview;
+  return styles.pillUnavailable;
 }
 
 function ObservationThumbnail({
@@ -56,12 +61,12 @@ function ObservationThumbnail({
   const safeHref = artifact && isSafeArtifactHref(artifact.href) ? artifact.href : null;
   const bounds = obs.element?.bounds ?? null;
 
-  if (!artifact || !safeHref || broken) {
+  if (!artifact || !safeHref) return null;
+
+  if (broken) {
     return (
-      <div className={styles.mutedText} role={broken ? 'alert' : undefined}>
-        {broken
-          ? 'Screenshot artifact failed to load or verify integrity.'
-          : 'No screenshot artifact published for this slot.'}
+      <div className={styles.noticeAlert} role="alert">
+        Screenshot artifact failed to load or verify integrity.
       </div>
     );
   }
@@ -89,141 +94,6 @@ function ObservationThumbnail({
   );
 }
 
-function ViewportComparisonCard({
-  vpEval,
-  onInspect,
-}: {
-  vpEval: ViewportEvaluation;
-  onInspect: (obs: ApiObservation) => void;
-}) {
-  const badge = outcomeBadge(vpEval.observed.outcome);
-  return (
-    <article className={styles.viewportCard}>
-      <div className={styles.viewportCardHeader}>
-        <h3 className={styles.viewportTitle}>
-          Viewport {vpEval.viewport.width}×{vpEval.viewport.height} (DPR {vpEval.viewport.deviceScaleFactor})
-        </h3>
-        <span className={`${styles.badge} ${badge.className}`}>{badge.label}</span>
-      </div>
-
-      {/* 1. Observed Comparison */}
-      <div className={styles.layerBox}>
-        <div className={styles.layerHeader}>
-          <span className={styles.layerTitle}>Observed Comparison</span>
-          <span className={styles.badge}>sourceKind: observed</span>
-        </div>
-
-        {vpEval.missingSlots.length > 0 && (
-          <p className={styles.mutedText}>
-            Missing required cohort slots: <span className={styles.mono}>{vpEval.missingSlots.join(', ')}</span>
-          </p>
-        )}
-
-        {vpEval.incompatibleReasons.length > 0 && (
-          <ul className={styles.alertList}>
-            {vpEval.incompatibleReasons.map((reason, idx) => (
-              <li key={`${reason.code}-${idx}`}>
-                <strong className={styles.mono}>{reason.code}:</strong> {reason.detail}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        <div className={styles.slotPair}>
-          {vpEval.observed.slots.map((slot) => (
-            <div key={slot.observationId} className={styles.miniSlot}>
-              <div className={styles.evidenceHeader}>
-                <span className={styles.routeLabel}>{slot.route}</span>
-                <span
-                  className={`${styles.badge} ${
-                    slot.evaluationStatus === 'verified'
-                      ? styles.badgeVerified
-                      : slot.evaluationStatus === 'needs_review'
-                        ? styles.badgeReview
-                        : styles.badgeUnavailable
-                  }`}
-                >
-                  {slot.evaluationStatus}
-                </span>
-              </div>
-              <div className={styles.swatchRow}>
-                {slot.color?.normalized ? (
-                  <span
-                    className={styles.swatch}
-                    style={{ backgroundColor: slot.color.normalized }}
-                    aria-hidden="true"
-                  />
-                ) : null}
-                <div>
-                  <div className={styles.mono} style={{ fontSize: 12, fontWeight: 700 }}>
-                    {slot.color?.normalized ?? 'No verified fill'}
-                  </div>
-                  <div className={styles.mutedText}>
-                    {slot.classification?.browserRole ?? 'unresolved role'} ·{' '}
-                    {slot.classification?.workflowAction ?? slot.classification?.nativeAction ?? 'unmapped action'}
-                  </div>
-                </div>
-              </div>
-              {slot.artifact && isSafeArtifactHref(slot.artifact.href) && (
-                <div>
-                  <button
-                    type="button"
-                    className={styles.button}
-                    onClick={() => onInspect(slot)}
-                    style={{ minHeight: 28, padding: '2px 8px', fontSize: 11 }}
-                  >
-                    View PNG
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* 2. Candidate Design Intent (Inferred) */}
-      <div className={`${styles.layerBox} ${styles.layerBoxInferred}`}>
-        <div className={styles.layerHeader}>
-          <span className={styles.layerTitle}>Candidate Design Intent</span>
-          <span className={`${styles.badge} ${styles.badgeInfo}`}>
-            Inferred · Advisory Only · No policy force
-          </span>
-        </div>
-        {vpEval.inferred ? (
-          <>
-            <p className={styles.mutedText} style={{ color: '#1f1b2e' }}>
-              {vpEval.inferred.summary}
-            </p>
-            <p className={styles.mutedText}>
-              Method: <span className={styles.mono}>{vpEval.inferred.method}</span> v{vpEval.inferred.version} ·
-              Evidence IDs:{' '}
-              <span className={styles.mono}>
-                {vpEval.inferred.observationIds.map((id) => id.slice(0, 14) + '…').join(', ')}
-              </span>
-            </p>
-          </>
-        ) : (
-          <p className={styles.mutedText}>
-            No candidate intent inferred because comparable verified evidence is incomplete for this viewport.
-          </p>
-        )}
-      </div>
-
-      {/* 3. Approved Policy (Strictly Read-Only, M4 Gated) */}
-      <div className={`${styles.layerBox} ${styles.layerBoxGated}`}>
-        <div className={styles.layerHeader}>
-          <span className={styles.layerTitle}>Approved Policy</span>
-          <span className={styles.badge}>M4 Gated · Read-Only</span>
-        </div>
-        <p className={styles.mutedText}>
-          No policy is applied in M3. Standardization, approval, and scoped exception controls are gated on M4.
-          Observed differences are descriptive only and are not policy violations or WCAG failures.
-        </p>
-      </div>
-    </article>
-  );
-}
-
 export function IntentDashboardView({
   state,
   onSelectProject,
@@ -236,6 +106,7 @@ export function IntentDashboardView({
   onStatusFilterChange,
 }: IntentDashboardViewProps) {
   const [inspectedObservation, setInspectedObservation] = useState<ApiObservation | null>(null);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   const routes = useMemo(
     () => availableRoutes(state.captureSet, state.evaluation),
@@ -291,182 +162,64 @@ export function IntentDashboardView({
         Skip to CTA Intent Dashboard
       </a>
 
-      <header className={styles.header}>
-        <div className={styles.headerInner}>
-          <div className={styles.headerTop}>
-            <nav aria-label="Dashboard navigation" className={styles.navGroup}>
-              <Link href="/" className={styles.navLink}>
-                Studio
-              </Link>
-              <Link href="/project-map" className={styles.navLink}>
-                Project Map
-              </Link>
-            </nav>
-            <div className={styles.badgeRow}>
-              <span className={styles.badge}>Not a WCAG result</span>
-              <span className={styles.badge}>Policy governance gated on M4</span>
-            </div>
-          </div>
-
-          <div className={styles.controlsRow}>
-            <div className={styles.field}>
-              <label htmlFor="intent-project-select" className={styles.fieldLabel}>
+      {/* Slim single-row toolbar aligned with Project Map */}
+      <header className={styles.toolbar}>
+        <div className={styles.toolbarInner}>
+          <div className={styles.toolbarLeft}>
+            <Link href="/" className={styles.navLink}>
+              ← Studio
+            </Link>
+            <Link href="/project-map" className={styles.navLink}>
+              Project Map
+            </Link>
+            <div className={`${styles.divider} ${styles.desktopOnly}`} aria-hidden="true" />
+            <div className={styles.desktopOnly} style={{ alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <label htmlFor="intent-project-select" className={styles.srOnly}>
                 Project
               </label>
               <select
                 id="intent-project-select"
-                className={styles.select}
+                className={styles.toolbarSelect}
                 value={state.selectedProjectId}
                 disabled={state.projects.length === 0}
                 onChange={(e) => onSelectProject(e.target.value)}
               >
                 {state.projects.length === 0 ? (
-                  <option value="">No projects available</option>
+                  <option value="">No projects</option>
                 ) : (
                   state.projects.map((p) => (
                     <option key={p.projectId} value={p.projectId}>
-                      {p.projectName} ({p.pageCount} pages)
+                      {p.projectName}
                     </option>
                   ))
                 )}
               </select>
-            </div>
 
-            <form
-              className={styles.field}
-              onSubmit={(e) => {
-                e.preventDefault();
-                onApplyRevision(state.revisionInput);
-              }}
-            >
-              <label htmlFor="intent-revision-input" className={styles.fieldLabel}>
-                Pinned Revision ID
-              </label>
-              <div className={styles.revisionGroup}>
-                <input
-                  id="intent-revision-input"
-                  type="text"
-                  className={`${styles.input} ${styles.inputMono}`}
-                  value={state.revisionInput}
-                  onChange={(e) => onRevisionInputChange(e.target.value)}
-                  placeholder="rev_..."
-                />
-                <button
-                  type="submit"
-                  className={`${styles.button} ${styles.buttonPrimary}`}
-                  disabled={!state.selectedProjectId || !state.revisionInput.trim()}
-                >
-                  Apply
-                </button>
-              </div>
-            </form>
-
-            <div className={styles.field}>
-              <label htmlFor="intent-capture-set-select" className={styles.fieldLabel}>
+              <label htmlFor="intent-capture-set-select" className={styles.srOnly}>
                 Capture Set
               </label>
               <select
                 id="intent-capture-set-select"
-                className={`${styles.select} ${styles.inputMono}`}
+                className={`${styles.toolbarSelect} ${styles.inputMono}`}
                 value={state.selectedCaptureSetId}
                 disabled={state.captureSets.length === 0}
                 onChange={(e) => onSelectCaptureSet(e.target.value)}
               >
                 {state.captureSets.length === 0 ? (
-                  <option value="">None for pinned revision</option>
+                  <option value="">No capture sets</option>
                 ) : (
                   state.captureSets.map((set) => (
                     <option key={set.captureSetId} value={set.captureSetId}>
-                      {set.captureSetId.slice(0, 18)}… ({set.status})
+                      {set.captureSetId.slice(0, 14)}… ({set.status})
                     </option>
                   ))
                 )}
               </select>
             </div>
+          </div>
 
-            <button
-              type="button"
-              className={styles.button}
-              disabled={isBusy || !state.selectedProjectId || !state.selectedRevisionId}
-              onClick={onRefresh}
-            >
-              Refresh
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main id="intent-dashboard-main" className={styles.main}>
-        <div className={styles.titleRow}>
-          <div>
-            <h1 className={styles.pageTitle}>Primary CTA Intent Evidence</h1>
-            <p className={styles.subtitle}>
-              Read-only inspection of observed CTA background colors, cross-page cohort comparisons, and real screenshot evidence.
-            </p>
-          </div>
-          {activeSet && (
-            <div className={styles.badgeRow}>
-              <span className={`${styles.badge} ${styles.badgeVerified}`}>
-                {activeSet.summary.verified} verified
-              </span>
-              <span className={`${styles.badge} ${styles.badgeReview}`}>
-                {activeSet.summary.needsReview} needs review
-              </span>
-              <span className={`${styles.badge} ${styles.badgeUnavailable}`}>
-                {activeSet.summary.notEvaluated} not evaluated
-              </span>
-              {activeSet.summary.integrityFailures > 0 && (
-                <span className={`${styles.badge} ${styles.badgeAlert}`}>
-                  {activeSet.summary.integrityFailures} integrity failures
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Pinned Provenance Strip */}
-        <section aria-label="Pinned capture provenance" className={styles.trustStrip}>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Project ID</span>
-            <span className={styles.metaValue}>{state.selectedProjectId || '—'}</span>
-          </div>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Pinned Revision</span>
-            <span className={styles.metaValue}>{state.selectedRevisionId || '—'}</span>
-          </div>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Capture Set</span>
-            <span className={styles.metaValue}>{state.selectedCaptureSetId || '—'}</span>
-          </div>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Bundle SHA-256</span>
-            <span className={styles.metaValue}>
-              {activeSet?.bundleSha256 ? `${activeSet.bundleSha256.slice(0, 16)}…` : '—'}
-            </span>
-          </div>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Render Mode &amp; State</span>
-            <span className={styles.metaValue}>
-              {activeSet ? `${activeSet.renderMode} · ${activeSet.stateId}` : '—'}
-            </span>
-          </div>
-          <div className={styles.metaItem}>
-            <span className={styles.metaLabel}>Producer / Mapping</span>
-            <span className={styles.metaValue}>
-              {activeSet
-                ? `${activeSet.producerVersions.join(', ') || 'none'} · ${activeSet.workflowMappingVersion}`
-                : '—'}
-            </span>
-          </div>
-        </section>
-
-        {/* Filters */}
-        <div className={styles.filterBar}>
-          <div>
-            <div className={styles.fieldLabel} style={{ marginBottom: 4 }}>
-              Viewport
-            </div>
-            <div role="group" aria-label="Viewport filter" className={styles.segmented}>
+          <div className={styles.toolbarRight}>
+            <div role="group" aria-label="Viewport filter" className={`${styles.segmented} ${styles.desktopOnly}`}>
               {(
                 [
                   { id: 'all', label: 'All viewports' },
@@ -487,50 +240,207 @@ export function IntentDashboardView({
                 </button>
               ))}
             </div>
-          </div>
 
-          <div className={styles.filterSelectWrap}>
-            <label htmlFor="intent-page-filter" className={styles.fieldLabel}>
-              Page / Route
-            </label>
-            <select
-              id="intent-page-filter"
-              className={`${styles.select} ${styles.inputMono}`}
-              value={state.pageFilter}
-              onChange={(e) => onPageFilterChange(e.target.value)}
+            <button
+              type="button"
+              className={`${styles.button} ${styles.desktopOnly}`}
+              disabled={isBusy || !state.selectedProjectId || !state.selectedRevisionId}
+              onClick={onRefresh}
             >
-              <option value="all">All pages</option>
-              {routes.map((route) => (
-                <option key={route} value={route}>
-                  {route}
-                </option>
-              ))}
-            </select>
-          </div>
+              Refresh
+            </button>
 
-          <div className={styles.filterSelectWrap}>
-            <label htmlFor="intent-status-filter" className={styles.fieldLabel}>
-              Observation Status
-            </label>
-            <select
-              id="intent-status-filter"
-              className={styles.select}
-              value={state.statusFilter}
-              onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+            <button
+              type="button"
+              className={`${styles.button} ${styles.mobileOnly}`}
+              aria-expanded={mobileFiltersOpen}
+              aria-controls="intent-filter-strip"
+              onClick={() => setMobileFiltersOpen((open) => !open)}
             >
-              <option value="all">All statuses</option>
-              <option value="verified">Verified</option>
-              <option value="needs_review">Ambiguous (Needs Review)</option>
-              <option value="not_evaluated">Unavailable (Not Evaluated)</option>
-            </select>
+              {mobileFiltersOpen ? 'Hide filters' : 'Filters & revision'}
+            </button>
           </div>
+        </div>
+
+        {/* Secondary filter & revision strip: visible inline on desktop, collapsed by default on mobile */}
+        <div
+          id="intent-filter-strip"
+          className={`${styles.filterStrip} ${mobileFiltersOpen ? '' : styles.filterStripClosedMobile}`}
+        >
+          <div className={styles.filterStripInner}>
+            <div className={`${styles.filterField} ${styles.mobileOnly}`} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <span className={styles.fieldLabel}>Viewport</span>
+              <div role="group" aria-label="Mobile viewport filter" className={styles.segmented}>
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: '1280x800@1', label: '1280×800' },
+                    { id: '320x640@1', label: '320×640' },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={state.viewportFilter === option.id}
+                    onClick={() => onViewportFilterChange(option.id)}
+                    className={`${styles.segmentButton} ${
+                      state.viewportFilter === option.id ? styles.segmentButtonActive : ''
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className={`${styles.filterField} ${styles.mobileOnly}`} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <label htmlFor="intent-project-select-mobile" className={styles.fieldLabel}>
+                Project
+              </label>
+              <select
+                id="intent-project-select-mobile"
+                className={styles.select}
+                value={state.selectedProjectId}
+                disabled={state.projects.length === 0}
+                onChange={(e) => onSelectProject(e.target.value)}
+              >
+                {state.projects.length === 0 ? (
+                  <option value="">No projects</option>
+                ) : (
+                  state.projects.map((p) => (
+                    <option key={p.projectId} value={p.projectId}>
+                      {p.projectName}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className={`${styles.filterField} ${styles.mobileOnly}`} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <label htmlFor="intent-capture-set-select-mobile" className={styles.fieldLabel}>
+                Capture Set
+              </label>
+              <select
+                id="intent-capture-set-select-mobile"
+                className={`${styles.select} ${styles.inputMono}`}
+                value={state.selectedCaptureSetId}
+                disabled={state.captureSets.length === 0}
+                onChange={(e) => onSelectCaptureSet(e.target.value)}
+              >
+                {state.captureSets.length === 0 ? (
+                  <option value="">No capture sets</option>
+                ) : (
+                  state.captureSets.map((set) => (
+                    <option key={set.captureSetId} value={set.captureSetId}>
+                      {set.captureSetId.slice(0, 14)}… ({set.status})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <form
+              className={styles.filterField}
+              style={{ flex: '1 1 260px' }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                onApplyRevision(state.revisionInput);
+              }}
+            >
+              <label htmlFor="intent-revision-input" className={styles.fieldLabel}>
+                Pinned Revision ID
+              </label>
+              <div className={styles.revisionGroup} style={{ width: '100%' }}>
+                <input
+                  id="intent-revision-input"
+                  type="text"
+                  className={`${styles.input} ${styles.inputMono}`}
+                  value={state.revisionInput}
+                  onChange={(e) => onRevisionInputChange(e.target.value)}
+                  placeholder="rev_..."
+                />
+                <button
+                  type="submit"
+                  className={`${styles.button} ${styles.buttonPrimary}`}
+                  style={{ height: 32 }}
+                  disabled={!state.selectedProjectId || !state.revisionInput.trim()}
+                >
+                  Apply
+                </button>
+              </div>
+            </form>
+
+            <div className={styles.filterField}>
+              <label htmlFor="intent-page-filter" className={styles.fieldLabel}>
+                Page / Route
+              </label>
+              <select
+                id="intent-page-filter"
+                className={`${styles.select} ${styles.inputMono}`}
+                value={state.pageFilter}
+                onChange={(e) => onPageFilterChange(e.target.value)}
+              >
+                <option value="all">All pages</option>
+                {routes.map((route) => (
+                  <option key={route} value={route}>
+                    {route}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className={styles.filterField}>
+              <label htmlFor="intent-status-filter" className={styles.fieldLabel}>
+                Status
+              </label>
+              <select
+                id="intent-status-filter"
+                className={styles.select}
+                value={state.statusFilter}
+                onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+              >
+                <option value="all">All statuses</option>
+                <option value="verified">Verified</option>
+                <option value="needs_review">Needs review</option>
+                <option value="not_evaluated">Not evaluated</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main id="intent-dashboard-main" className={styles.main}>
+        {/* Compact workspace title & non-zero counts */}
+        <div className={styles.titleRow}>
+          <div>
+            <h1 className={styles.pageTitle}>Primary CTA Intent Evidence</h1>
+            <p className={styles.subtitle}>
+              Cart &amp; Checkout cohort · Read-only observed evidence · Not a WCAG result
+            </p>
+          </div>
+          {activeSet && (
+            <div className={styles.summaryInline} aria-label="Capture slot summary">
+              {activeSet.summary.verified > 0 && (
+                <span className={styles.countVerified}>{activeSet.summary.verified} verified</span>
+              )}
+              {activeSet.summary.needsReview > 0 && (
+                <span className={styles.countReview}>{activeSet.summary.needsReview} needs review</span>
+              )}
+              {activeSet.summary.notEvaluated > 0 && (
+                <span className={styles.countUnavailable}>{activeSet.summary.notEvaluated} unavailable</span>
+              )}
+              {activeSet.summary.integrityFailures > 0 && (
+                <span className={styles.countAlert}>{activeSet.summary.integrityFailures} integrity errors</span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Loading state */}
         {isBusy && (
-          <div className={`${styles.panel} ${styles.progressWrap}`}>
+          <div className={styles.progressWrap}>
             <span className={styles.mutedText}>
-              Loading pinned intent evidence for{' '}
+              Loading intent evidence for{' '}
               <span className={styles.mono}>
                 {state.selectedCaptureSetId || state.selectedRevisionId || 'projects'}
               </span>
@@ -540,80 +450,65 @@ export function IntentDashboardView({
           </div>
         )}
 
-        {/* Project list error */}
+        {/* Errors */}
         {state.projectsStatus === 'error' && (
-          <div className={`${styles.panel} ${styles.panelAlert}`} role="alert">
-            <h2 className={styles.panelTitle}>Failed to load projects</h2>
-            <p className={styles.mutedText}>{state.projectsError}</p>
-            <div style={{ marginTop: 10 }}>
-              <button type="button" className={styles.button} onClick={onRefresh}>
-                Retry
-              </button>
-            </div>
+          <div className={styles.noticeAlert} role="alert">
+            <strong>Failed to load projects:</strong> {state.projectsError}{' '}
+            <button type="button" className={styles.button} onClick={onRefresh} style={{ marginLeft: 8 }}>
+              Retry
+            </button>
           </div>
         )}
-
-        {/* Capture set list error */}
         {state.captureSetsState === 'error' && (
-          <div className={`${styles.panel} ${styles.panelAlert}`} role="alert">
-            <h2 className={styles.panelTitle}>
+          <div className={styles.noticeAlert} role="alert">
+            <strong>
               Could not load capture sets
-              {state.captureSetsErrorCode ? ` (${state.captureSetsErrorCode})` : ''}
-            </h2>
-            <p className={styles.mutedText}>{state.captureSetsError}</p>
-            <div style={{ marginTop: 10 }}>
-              <button type="button" className={styles.button} onClick={onRefresh}>
-                Retry
-              </button>
-            </div>
+              {state.captureSetsErrorCode ? ` (${state.captureSetsErrorCode})` : ''}:
+            </strong>{' '}
+            {state.captureSetsError}{' '}
+            <button type="button" className={styles.button} onClick={onRefresh} style={{ marginLeft: 8 }}>
+              Retry
+            </button>
           </div>
         )}
-
-        {/* Detail error */}
         {state.detailStatus === 'error' && (
-          <div className={`${styles.panel} ${styles.panelAlert}`} role="alert">
-            <h2 className={styles.panelTitle}>
+          <div className={styles.noticeAlert} role="alert">
+            <strong>
               Evidence read failed
-              {state.detailErrorCode ? ` (${state.detailErrorCode})` : ''}
-            </h2>
-            <p className={styles.mutedText}>{state.detailError}</p>
-            <div style={{ marginTop: 10 }}>
-              <button type="button" className={styles.button} onClick={onRefresh}>
-                Retry
-              </button>
-            </div>
+              {state.detailErrorCode ? ` (${state.detailErrorCode})` : ''}:
+            </strong>{' '}
+            {state.detailError}{' '}
+            <button type="button" className={styles.button} onClick={onRefresh} style={{ marginLeft: 8 }}>
+              Retry
+            </button>
           </div>
         )}
 
-        {/* Empty state for pinned revision */}
-        {state.captureSetsState === 'empty' && !isBusy && (
-          <section className={`${styles.panel} ${styles.emptyState}`}>
-            <h2 className={styles.panelTitle}>No capture sets for this revision</h2>
-            <p className={styles.mutedText}>
-              No immutable CTA capture set exists for project{' '}
-              <span className={styles.mono}>{state.selectedProjectId}</span> and pinned revision{' '}
-              <span className={styles.mono}>{state.selectedRevisionId}</span>. Historical revisions are never silently substituted.
-            </p>
-          </section>
-        )}
-
-        {/* Per-slot integrity failures banner */}
+        {/* Per-slot integrity failure banner */}
         {activeSet && activeSet.integrityFailures.length > 0 && (
-          <div className={`${styles.panel} ${styles.panelAlert}`} role="alert">
-            <h2 className={styles.panelTitle}>Artifact integrity failure detected</h2>
-            <p className={styles.mutedText}>
-              Affected slots have been suppressed and marked unavailable. Intact slots remain inspectable. The immutable receipt on disk was not modified.
-            </p>
+          <div className={styles.noticeAlert} role="alert">
+            <strong>Artifact integrity failure detected.</strong> Affected slots are suppressed and marked unavailable; the immutable receipt was not modified.
             <ul className={styles.alertList}>
               {activeSet.integrityFailures.map((failure) => (
                 <li key={failure.observationId}>
                   <span className={styles.mono}>{failure.captureId}</span> /{' '}
-                  <span className={styles.mono}>{failure.artifactId}</span>:{' '}
-                  <strong>{failure.code}</strong> — {failure.detail}
+                  <span className={styles.mono}>{failure.artifactId}</span>: {failure.code} — {failure.detail}
                 </li>
               ))}
             </ul>
           </div>
+        )}
+
+        {/* Empty state */}
+        {state.captureSetsState === 'empty' && !isBusy && (
+          <section className={styles.emptyState}>
+            <h2 className={styles.sectionTitle}>No capture sets for this revision</h2>
+            <p className={styles.mutedText}>
+              No immutable CTA capture set exists for{' '}
+              <span className={styles.mono}>{state.selectedProjectId}</span> at pinned revision{' '}
+              <span className={styles.mono}>{state.selectedRevisionId}</span>. Historical revisions are never silently substituted.
+            </p>
+          </section>
         )}
 
         {/* Unpublished lifecycle notice */}
@@ -621,8 +516,8 @@ export function IntentDashboardView({
           (activeSet.status === 'queued' ||
             activeSet.status === 'running' ||
             activeSet.status === 'interrupted') && (
-            <section className={styles.panel} role="status">
-              <h2 className={styles.panelTitle}>Capture set status: {activeSet.status}</h2>
+            <section className={styles.section} role="status">
+              <h2 className={styles.sectionTitle}>Capture set status: {activeSet.status}</h2>
               <p className={styles.mutedText}>
                 {activeSet.error?.message ??
                   'This capture set has not published immutable observations yet.'}
@@ -630,58 +525,17 @@ export function IntentDashboardView({
             </section>
           )}
 
-        {/* Section 1: Cross-Page CTA Comparison */}
-        {state.evaluation && (
-          <section className={styles.panel} aria-labelledby="comparison-heading">
-            <h2 id="comparison-heading" className={styles.panelTitle}>
-              Cross-Page CTA Comparison
-            </h2>
-            <p className={styles.panelDesc}>
-              Compares Cart (<span className={styles.mono}>link · navigate_to_checkout</span>) and Checkout (
-              <span className={styles.mono}>button · submit_test_reservation</span>) separately at each exact viewport.
-            </p>
-
-            <div className={styles.comparisonGrid}>
-              {filteredViewports.map((vpEval) => (
-                <ViewportComparisonCard
-                  key={vpEval.viewportKey}
-                  vpEval={vpEval}
-                  onInspect={setInspectedObservation}
-                />
-              ))}
-            </div>
-
-            {filteredExcluded.length > 0 && (
-              <div className={styles.excludedList}>
-                <h3 className={styles.layerTitle}>
-                  Excluded Non-Cohort Controls ({filteredExcluded.length})
-                </h3>
-                {filteredExcluded.map((item) => (
-                  <div key={item.observationId} className={styles.excludedItem}>
-                    <div>
-                      <span className={styles.mono}>{item.route}</span> ·{' '}
-                      <span className={styles.mono}>{viewportKeyOf(item.viewport)}</span>
-                      {item.cohort ? ` · cohort: ${item.cohort}` : ''}
-                      {item.browserRole ? ` · ${item.browserRole}` : ''}
-                      {item.workflowAction ? ` · ${item.workflowAction}` : ''}
-                    </div>
-                    <span className={styles.badge}>Outside checkout_progression cohort</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* Section 2: Observed Design Tokens */}
+        {/* 1. Observed Design Tokens */}
         {activeSet && activeSet.observations.length > 0 && (
-          <section className={styles.panel} aria-labelledby="tokens-heading">
-            <h2 id="tokens-heading" className={styles.panelTitle}>
-              Observed Design Tokens
-            </h2>
-            <p className={styles.panelDesc}>
-              Deterministic <span className={styles.mono}>background-color</span> values measured from the filtered observations. No color is approved or flagged as a violation.
-            </p>
+          <section className={styles.section} aria-labelledby="tokens-heading">
+            <div className={styles.sectionHeader}>
+              <h2 id="tokens-heading" className={styles.sectionTitle}>
+                Observed Design Tokens
+              </h2>
+              <span className={styles.sectionMeta}>
+                Measured <span className={styles.mono}>background-color</span> values
+              </span>
+            </div>
             {observedTokens.length === 0 ? (
               <p className={styles.mutedText}>No color measurements match the active filters.</p>
             ) : (
@@ -693,16 +547,16 @@ export function IntentDashboardView({
                   <thead>
                     <tr>
                       <th scope="col">Swatch</th>
-                      <th scope="col">Normalized</th>
+                      <th scope="col">Token Value</th>
                       <th scope="col">Computed CSS</th>
-                      <th scope="col">Status</th>
-                      <th scope="col">Observed Locations</th>
+                      <th scope="col">Evidence</th>
+                      <th scope="col">Where Observed</th>
                     </tr>
                   </thead>
                   <tbody>
                     {observedTokens.map((token) => (
                       <tr key={token.key}>
-                        <td>
+                        <td style={{ width: 48 }}>
                           {token.normalized ? (
                             <span
                               data-testid="token-swatch"
@@ -714,28 +568,24 @@ export function IntentDashboardView({
                             <span className={styles.mutedText}>—</span>
                           )}
                         </td>
-                        <td className={styles.mono}>
-                          {token.normalized ?? 'Unverified diagnostic'}
+                        <td className={`${styles.mono}`} style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                          {token.normalized ?? 'Diagnostic only'}
                         </td>
-                        <td className={styles.mono}>{token.computed}</td>
-                        <td>
+                        <td className={`${styles.mono}`} style={{ whiteSpace: 'nowrap' }}>
+                          {token.computed}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
                           <span
-                            className={`${styles.badge} ${
-                              token.verified ? styles.badgeVerified : styles.badgeUnavailable
+                            className={`${styles.statusPill} ${
+                              token.verified ? styles.pillVerified : styles.pillUnavailable
                             }`}
                           >
-                            {token.verified ? 'Observed · verified' : 'Diagnostic only'}
+                            {token.verified ? 'Observed' : 'Unverified'}
                           </span>
                         </td>
-                        <td>
-                          <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 3 }}>
-                            {token.occurrences.map((occ) => (
-                              <li key={occ.observationId}>
-                                <span className={styles.mono}>{occ.route}</span> ({occ.viewportKey})
-                                {occ.workflowAction ? ` · ${occ.workflowAction}` : ''}
-                              </li>
-                            ))}
-                          </ul>
+                        <td className={styles.tableLocations}>
+                          {token.occurrences.length} slot{token.occurrences.length === 1 ? '' : 's'}:{' '}
+                          {[...new Set(token.occurrences.map((o) => `${o.route} (${o.viewportKey.replace('@1', '')})`))].join(', ')}
                         </td>
                       </tr>
                     ))}
@@ -746,113 +596,201 @@ export function IntentDashboardView({
           </section>
         )}
 
-        {/* Section 3: Real Screenshot & Slot Evidence */}
+        {/* 2. Cross-Page CTA Comparison */}
+        {state.evaluation && (
+          <section className={styles.section} aria-labelledby="comparison-heading">
+            <div className={styles.sectionHeader}>
+              <h2 id="comparison-heading" className={styles.sectionTitle}>
+                Cross-Page CTA Comparison
+              </h2>
+              <span className={styles.sectionMeta}>
+                Cart (<span className={styles.mono}>link</span>) vs Checkout (<span className={styles.mono}>button</span>) by exact viewport
+              </span>
+            </div>
+
+            <div className={styles.comparisonColumns}>
+              {filteredViewports.map((vpEval) => {
+                const outcome = outcomeStatus(vpEval.observed.outcome);
+                return (
+                  <div key={vpEval.viewportKey} className={styles.viewportBlock}>
+                    <div className={styles.viewportHeader}>
+                      <h3 className={styles.viewportTitle}>
+                        {vpEval.viewport.width}×{vpEval.viewport.height} (DPR {vpEval.viewport.deviceScaleFactor})
+                      </h3>
+                      <span className={`${styles.statusPill} ${outcome.className}`}>
+                        {outcome.label}
+                      </span>
+                    </div>
+
+                    {vpEval.missingSlots.length > 0 && (
+                      <p className={styles.mutedText}>
+                        Missing cohort slots: <span className={styles.mono}>{vpEval.missingSlots.join(', ')}</span>
+                      </p>
+                    )}
+
+                    {vpEval.incompatibleReasons.length > 0 && (
+                      <ul className={styles.alertList}>
+                        {vpEval.incompatibleReasons.map((reason, idx) => (
+                          <li key={`${reason.code}-${idx}`} className={styles.reasonLine}>
+                            <strong className={styles.mono}>{reason.code}:</strong> {reason.detail}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <div className={styles.comparisonRow}>
+                      {vpEval.observed.slots.map((slot) => (
+                        <div key={slot.observationId} className={styles.comparisonSlot}>
+                          <span className={styles.routeLabel}>{slot.route}</span>
+                          <div className={styles.swatchRow}>
+                            {slot.color?.normalized && (
+                              <span
+                                className={styles.swatch}
+                                style={{ backgroundColor: slot.color.normalized }}
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className={styles.hexLabel}>
+                              {slot.color?.normalized ?? 'Unavailable'}
+                            </span>
+                          </div>
+                          <span className={styles.slotMeta}>
+                            {slot.classification
+                              ? `${slot.classification.browserRole} · ${slot.classification.workflowAction ?? slot.classification.nativeAction}`
+                              : slot.evaluationStatus}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 3. Candidate Design Intent (Inferred, Advisory Only) */}
+        {state.evaluation && (
+          <section className={styles.section} aria-labelledby="inferred-heading">
+            <div className={styles.sectionHeader}>
+              <h2 id="inferred-heading" className={styles.sectionTitle}>
+                Candidate Design Intent
+              </h2>
+              <span className={styles.sectionMeta}>
+                Inferred advisory summary · No policy force
+              </span>
+            </div>
+            <div className={styles.inferredList}>
+              {filteredViewports.map((vpEval) => (
+                <div key={vpEval.viewportKey} className={styles.inferredItem}>
+                  <strong>{vpEval.viewport.width}×{vpEval.viewport.height}:</strong>{' '}
+                  {vpEval.inferred ? (
+                    <>
+                      {vpEval.inferred.summary}
+                      <div className={styles.inferredMeta}>
+                        Method: <span className={styles.mono}>{vpEval.inferred.method} v{vpEval.inferred.version}</span> ·
+                        Observations:{' '}
+                        <span className={styles.mono}>
+                          {vpEval.inferred.observationIds.map((id) => `${id.slice(0, 12)}…`).join(', ')}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <span className={styles.mutedText}>
+                      No candidate intent inferred because verified comparable evidence is incomplete for this viewport.
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 4. Supporting Evidence & Provenance */}
         {activeSet && activeSet.observations.length > 0 && (
-          <section className={styles.panel} aria-labelledby="evidence-heading">
-            <h2 id="evidence-heading" className={styles.panelTitle}>
-              Slot &amp; Screenshot Evidence ({filteredObservations.length})
-            </h2>
-            <p className={styles.panelDesc}>
-              Verified, ambiguous, and unavailable observations for the active filters. Screenshots are fetched exclusively via scoped same-origin artifact handles.
-            </p>
+          <section className={styles.section} aria-labelledby="evidence-heading">
+            <div className={styles.sectionHeader}>
+              <h2 id="evidence-heading" className={styles.sectionTitle}>
+                Slot &amp; Screenshot Evidence ({filteredObservations.length})
+              </h2>
+              <span className={styles.sectionMeta}>
+                Full viewport captures anchored to verified CTA bounds
+              </span>
+            </div>
 
             {filteredObservations.length === 0 ? (
               <p className={styles.mutedText}>No observations match the selected filters.</p>
             ) : (
               <div className={styles.evidenceGrid}>
                 {filteredObservations.map((obs) => {
-                  const statusClass =
-                    obs.evaluationStatus === 'verified'
-                      ? ''
-                      : obs.evaluationStatus === 'needs_review'
-                        ? styles.evidenceCardReview
-                        : styles.evidenceCardUnavailable;
-                  const badgeClass =
-                    obs.evaluationStatus === 'verified'
-                      ? styles.badgeVerified
-                      : obs.evaluationStatus === 'needs_review'
-                        ? styles.badgeReview
-                        : styles.badgeUnavailable;
+                  const isReview = obs.evaluationStatus === 'needs_review';
+                  const isUnavailable = obs.evaluationStatus === 'not_evaluated';
+                  const entryClass = isReview
+                    ? `${styles.evidenceEntry} ${styles.evidenceEntryReview}`
+                    : isUnavailable
+                      ? `${styles.evidenceEntry} ${styles.evidenceEntryUnavailable}`
+                      : styles.evidenceEntry;
 
                   return (
-                    <article
-                      key={obs.observationId}
-                      className={`${styles.evidenceCard} ${statusClass}`}
-                    >
+                    <article key={obs.observationId} className={entryClass}>
                       <div className={styles.evidenceHeader}>
                         <div>
-                          <div className={styles.routeLabel}>{obs.route}</div>
-                          <div className={styles.mutedText}>
-                            {obs.viewport.width}×{obs.viewport.height} · DPR {obs.viewport.deviceScaleFactor}
-                          </div>
+                          <span className={styles.routeLabel}>{obs.route}</span>{' '}
+                          <span className={styles.mutedText}>
+                            · {obs.viewport.width}×{obs.viewport.height}
+                          </span>
                         </div>
-                        <span className={`${styles.badge} ${badgeClass}`}>
+                        <span className={`${styles.statusPill} ${slotStatusPill(obs.evaluationStatus)}`}>
                           {obs.evaluationStatus}
                         </span>
                       </div>
 
                       {obs.color && (
                         <div className={styles.swatchRow}>
-                          {obs.color.normalized ? (
+                          {obs.color.normalized && (
                             <span
-                              className={`${styles.swatch} ${styles.swatchLarge}`}
+                              className={styles.swatch}
                               style={{ backgroundColor: obs.color.normalized }}
                               aria-hidden="true"
                             />
-                          ) : null}
-                          <div>
-                            <div className={styles.mono} style={{ fontSize: 13, fontWeight: 700 }}>
-                              {obs.color.normalized ?? 'No normalized color'}
-                            </div>
-                            <div className={`${styles.mutedText} ${styles.mono}`}>
-                              {obs.color.computed}
-                            </div>
-                          </div>
+                          )}
+                          <span className={styles.hexLabel}>
+                            {obs.color.normalized ?? 'Unverified fill'}
+                          </span>
+                          <span className={`${styles.mutedText} ${styles.mono}`}>
+                            {obs.color.computed}
+                          </span>
                         </div>
                       )}
 
                       {obs.reason && (
-                        <div
-                          className={
-                            obs.reason.code === 'artifact_integrity_mismatch'
-                              ? `${styles.panel} ${styles.panelAlert}`
-                              : styles.layerBox
-                          }
-                          style={{ padding: '8px 10px' }}
-                        >
-                          <strong className={styles.mono} style={{ fontSize: 12 }}>
-                            {obs.reason.code}
-                          </strong>
-                          <p className={styles.mutedText}>{obs.reason.detail}</p>
-                        </div>
+                        <p className={styles.reasonLine}>
+                          <strong className={styles.mono}>{obs.reason.code}:</strong> {obs.reason.detail}
+                        </p>
                       )}
 
-                      <dl className={styles.kvList}>
-                        <div>
-                          <dt className={styles.kvKey}>Accessible Name</dt>
-                          <dd className={styles.kvVal}>{obs.element?.accessibleName ?? '—'}</dd>
-                        </div>
-                        <div>
-                          <dt className={styles.kvKey}>Selector</dt>
-                          <dd className={`${styles.kvVal} ${styles.mono}`}>
-                            {obs.element?.selector ?? '—'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className={styles.kvKey}>Role &amp; Action</dt>
-                          <dd className={`${styles.kvVal} ${styles.mono}`}>
-                            {obs.classification
-                              ? `${obs.classification.browserRole} · ${obs.classification.workflowAction ?? obs.classification.nativeAction}`
-                              : '—'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className={styles.kvKey}>Producer</dt>
-                          <dd className={`${styles.kvVal} ${styles.mono}`}>
-                            {obs.provenance.producerVersion}
-                          </dd>
-                        </div>
-                      </dl>
+                      {obs.element && obs.classification ? (
+                        <dl className={styles.kvInline}>
+                          <div>
+                            <dt className={styles.kvKey}>Accessible Name</dt>
+                            <dd className={styles.kvVal}>{obs.element.accessibleName}</dd>
+                          </div>
+                          <div>
+                            <dt className={styles.kvKey}>Selector</dt>
+                            <dd className={`${styles.kvVal} ${styles.mono}`}>{obs.element.selector}</dd>
+                          </div>
+                          <div>
+                            <dt className={styles.kvKey}>Role &amp; Action</dt>
+                            <dd className={`${styles.kvVal} ${styles.mono}`}>
+                              {obs.classification.browserRole} · {obs.classification.workflowAction ?? obs.classification.nativeAction}
+                            </dd>
+                          </div>
+                        </dl>
+                      ) : (
+                        <p className={styles.slotMeta}>
+                          Producer: <span className={styles.mono}>{obs.provenance.producerVersion}</span>
+                        </p>
+                      )}
 
                       <ObservationThumbnail obs={obs} onInspect={setInspectedObservation} />
                     </article>
@@ -860,8 +798,110 @@ export function IntentDashboardView({
                 })}
               </div>
             )}
+
+            {/* Excluded non-cohort controls table */}
+            {filteredExcluded.length > 0 && (
+              <details className={styles.disclosure} open>
+                <summary className={styles.disclosureSummary}>
+                  Excluded Non-Cohort Controls ({filteredExcluded.length})
+                </summary>
+                <div className={styles.tableWrap} style={{ marginTop: 8 }}>
+                  <table className={styles.table}>
+                    <caption className={styles.tableCaption}>
+                      Controls outside the approved checkout_progression comparison cohort
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Route</th>
+                        <th scope="col">Viewport</th>
+                        <th scope="col">Cohort</th>
+                        <th scope="col">Role &amp; Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredExcluded.map((item) => (
+                        <tr key={item.observationId}>
+                          <td className={styles.mono}>{item.route}</td>
+                          <td className={styles.mono}>{viewportKeyOf(item.viewport).replace('@1', '')}</td>
+                          <td className={styles.mono}>{item.cohort ?? 'unresolved'}</td>
+                          <td className={styles.mono}>
+                            {item.browserRole
+                              ? `${item.browserRole} · ${item.workflowAction ?? 'unmapped'}`
+                              : 'ambiguous / unresolved'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            )}
+
+            {/* Collapsible full technical provenance for verification */}
+            <details className={styles.disclosure}>
+              <summary className={styles.disclosureSummary}>
+                Technical Provenance &amp; Digests
+              </summary>
+              <dl className={styles.provenanceGrid}>
+                <div>
+                  <dt className={styles.kvKey}>Project ID</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>{state.selectedProjectId || '—'}</dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Pinned Revision ID</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>{state.selectedRevisionId || '—'}</dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Capture Set ID</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>{state.selectedCaptureSetId || '—'}</dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Bundle SHA-256</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>{activeSet.bundleSha256 ?? '—'}</dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Render Mode &amp; State</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>
+                    {activeSet.renderMode} · {activeSet.stateId}
+                  </dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Producer / Mapping</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>
+                    {activeSet.producerVersions.join(', ') || 'none'} · {activeSet.workflowMappingVersion}
+                  </dd>
+                </div>
+                <div>
+                  <dt className={styles.kvKey}>Contract Version</dt>
+                  <dd className={`${styles.kvVal} ${styles.mono}`}>{activeSet.contractVersion}</dd>
+                </div>
+                {activeSet.timings && (
+                  <div>
+                    <dt className={styles.kvKey}>Capture Session</dt>
+                    <dd className={styles.kvVal}>
+                      {activeSet.timings.attemptedSlots} slots · {activeSet.timings.chromiumLaunches} launch ·{' '}
+                      {Math.round(activeSet.timings.sessionMs)} ms · {activeSet.timings.blockedRequests} blocked
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </details>
           </section>
         )}
+
+        {/* Single concise read-only Approved Policy section (M4 gated) */}
+        <section className={styles.section} aria-labelledby="policy-heading">
+          <div className={styles.sectionHeader}>
+            <h2 id="policy-heading" className={styles.sectionTitle}>
+              Approved Policy
+            </h2>
+            <span className={styles.sectionMeta}>M4 Gated · Read-Only</span>
+          </div>
+          <p className={styles.policyFooter}>
+            Policy standardization, approval, and scoped exception controls are deferred to M4.
+            Observed differences on this dashboard are descriptive only and do not constitute policy violations or WCAG failures.
+          </p>
+        </section>
       </main>
 
       <ScreenshotInspectorDialog

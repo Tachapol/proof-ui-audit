@@ -399,10 +399,11 @@ test('renders separated observed/inferred/M4-gated sections, tokens, states, and
 
   await page.goto('/intent');
   await expect(page.getByRole('heading', { name: 'Primary CTA Intent Evidence' })).toBeVisible();
-  await expect(page.getByText('Not a WCAG result')).toBeVisible();
-  await expect(page.getByText('Policy governance gated on M4')).toBeVisible();
+  await expect(page.getByText(/Not a WCAG result/)).toBeVisible();
+  await expect(page.getByText('M4 Gated · Read-Only')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'View PNG' })).toHaveCount(0);
 
-  // Comparison cards show Observed Match on desktop and Observed Difference — Review on mobile.
+  // Comparison sections show Observed Match on desktop and Observed Difference — Review on mobile.
   await expect(page.getByText('Observed Match', { exact: true })).toBeVisible();
   await expect(page.getByText('Observed Difference — Review', { exact: true })).toBeVisible();
   await expect(page.getByText('Excluded Non-Cohort Controls (1)')).toBeVisible();
@@ -410,8 +411,16 @@ test('renders separated observed/inferred/M4-gated sections, tokens, states, and
   await expect(page.getByText('unsupported_background')).toBeVisible();
 
   // Observed token table shows verified and diagnostic fills without policy violations.
-  await expect(page.getByRole('table')).toBeVisible();
+  await expect(page.getByRole('table', { name: /Observed primary CTA background-color tokens/ })).toBeVisible();
   await expect(page.getByText('linear-gradient(red, blue)').first()).toBeVisible();
+
+  // Verify section hierarchy order: Observed Tokens -> Cross-Page Comparison -> Candidate Intent -> Evidence.
+  const orderOk = await page.evaluate(() => {
+    const ids = ['tokens-heading', 'comparison-heading', 'inferred-heading', 'evidence-heading', 'policy-heading'];
+    const tops = ids.map((id) => document.getElementById(id)?.getBoundingClientRect().top ?? -1);
+    return tops.every((t, i) => t > 0 && (i === 0 || t > tops[i - 1]));
+  });
+  expect(orderOk).toBe(true);
 
   // Zero M4 write controls or POST requests.
   await expect(page.getByRole('button', { name: /standardize|approve exception|keep pending review/i })).toHaveCount(0);
@@ -438,7 +447,7 @@ test('aligns CTA bounding boxes on landscape/portrait thumbnails, resized inspec
   const fixtures = makeFixtures();
   await routeDefaultApi(page, fixtures, []);
   await page.goto('/intent');
-  await expect(page.getByRole('table')).toBeVisible();
+  await expect(page.getByRole('table', { name: /Observed primary CTA background-color tokens/ })).toBeVisible();
 
   // Token table swatches render at 34x34 CSS px with exact observed fill colors.
   const swatches = page.getByTestId('token-swatch');
@@ -522,10 +531,10 @@ test('T17: ignores delayed superseded response when switching capture sets', asy
   });
 
   await page.goto('/intent');
-  await expect(page.getByLabel('Capture Set')).toHaveValue(SET_A);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_A);
 
   // Switch to Set B while Set A is still held.
-  await page.getByLabel('Capture Set').selectOption(SET_B);
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
   await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
 
   // Release delayed Set A response — Set B MUST remain displayed.
@@ -566,7 +575,11 @@ test('displays per-slot integrity failure banner and fits cleanly on 320px mobil
   await expect(page.getByRole('alert').filter({ hasText: 'Artifact integrity failure detected' })).toBeVisible();
   await expect(page.getByText('PNG digest mismatch.').first()).toBeVisible();
 
-  // Confirm zero horizontal overflow at 320px width.
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-  expect(overflow).toBeLessThanOrEqual(1);
+  // Confirm zero horizontal overflow at 320px width and observed tokens appear inside first mobile fold.
+  const metrics = await page.evaluate(() => ({
+    overflow: document.documentElement.scrollWidth - window.innerWidth,
+    tokensTop: document.getElementById('tokens-heading')?.getBoundingClientRect().top ?? 9999,
+  }));
+  expect(metrics.overflow).toBeLessThanOrEqual(1);
+  expect(metrics.tokensTop).toBeLessThan(600);
 });
