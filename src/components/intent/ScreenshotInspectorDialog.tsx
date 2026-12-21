@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { isSafeArtifactHref } from '@/lib/intent-dashboard/api';
 import { viewportKeyOf } from '@/lib/intent-dashboard/state';
 import type { ApiObservation } from '@/lib/intent-dashboard/types';
+import { AnnotatedScreenshot } from './AnnotatedScreenshot';
 import styles from './intent-dashboard.module.css';
 
 interface ScreenshotInspectorDialogProps {
@@ -143,28 +144,16 @@ export function ScreenshotInspectorDialog({
             </div>
 
             {safeHref && artifact && !imageError ? (
-              <div
-                className={styles.dialogStage}
-                style={{ aspectRatio: `${artifact.width} / ${artifact.height}` }}
-              >
-                <img
+              <div className={styles.dialogStage}>
+                <AnnotatedScreenshot
                   src={safeHref}
                   alt={`Captured ${observation.viewport.width}x${observation.viewport.height} viewport for ${observation.route} showing ${observation.element?.accessibleName ?? 'CTA evidence'}`}
-                  className={styles.dialogImage}
+                  artifact={artifact}
+                  bounds={bounds}
+                  showOverlay={showOverlay}
+                  maxHeightCss="min(52dvh, 460px)"
                   onError={() => setImageError(true)}
                 />
-                {showOverlay && bounds && (
-                  <div
-                    className={styles.ctaOverlay}
-                    aria-hidden="true"
-                    style={{
-                      left: `${(bounds.x / artifact.width) * 100}%`,
-                      top: `${(bounds.y / artifact.height) * 100}%`,
-                      width: `${(bounds.width / artifact.width) * 100}%`,
-                      height: `${(bounds.height / artifact.height) * 100}%`,
-                    }}
-                  />
-                )}
               </div>
             ) : (
               <div className={`${styles.panel} ${styles.panelAlert}`} role="alert">

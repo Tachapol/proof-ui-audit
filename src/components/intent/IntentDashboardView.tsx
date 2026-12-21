@@ -17,6 +17,7 @@ import type {
   ViewportEvaluation,
   ViewportFilter,
 } from '@/lib/intent-dashboard/types';
+import { AnnotatedScreenshot } from './AnnotatedScreenshot';
 import { ScreenshotInspectorDialog } from './ScreenshotInspectorDialog';
 import styles from './intent-dashboard.module.css';
 
@@ -67,29 +68,14 @@ function ObservationThumbnail({
 
   return (
     <>
-      <div
-        className={styles.previewStage}
-        style={{ aspectRatio: `${artifact.width} / ${artifact.height}`, maxHeight: 220 }}
-      >
-        <img
-          src={safeHref}
-          alt={`Viewport screenshot for ${obs.route} at ${obs.viewport.width}x${obs.viewport.height}`}
-          className={styles.previewImage}
-          onError={() => setBroken(true)}
-        />
-        {bounds && (
-          <div
-            className={styles.ctaOverlay}
-            aria-hidden="true"
-            style={{
-              left: `${(bounds.x / artifact.width) * 100}%`,
-              top: `${(bounds.y / artifact.height) * 100}%`,
-              width: `${(bounds.width / artifact.width) * 100}%`,
-              height: `${(bounds.height / artifact.height) * 100}%`,
-            }}
-          />
-        )}
-      </div>
+      <AnnotatedScreenshot
+        src={safeHref}
+        alt={`Viewport screenshot for ${obs.route} at ${obs.viewport.width}x${obs.viewport.height}`}
+        artifact={artifact}
+        bounds={bounds}
+        maxHeightCss="220px"
+        onError={() => setBroken(true)}
+      />
       <div>
         <button
           type="button"
@@ -719,6 +705,7 @@ export function IntentDashboardView({
                         <td>
                           {token.normalized ? (
                             <span
+                              data-testid="token-swatch"
                               className={`${styles.swatch} ${styles.swatchLarge}`}
                               style={{ backgroundColor: token.normalized }}
                               aria-label={`Color swatch ${token.normalized}`}

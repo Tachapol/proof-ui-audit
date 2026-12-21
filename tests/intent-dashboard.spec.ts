@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import { deflateSync } from 'node:zlib';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const PROJECT_ID = 'prj_11111111-1111-4111-8111-111111111111';
 const REV_1 = 'rev_11111111-1111-4111-8111-111111111111';
@@ -16,11 +17,78 @@ const CAP_CHECK_M = 'cap_44444444-4444-4444-8444-444444444444';
 const CAP_PD_D = 'cap_55555555-5555-4555-8555-555555555555';
 const CAP_UNAVAIL_D = 'cap_66666666-6666-4666-8666-666666666666';
 
-// Valid 1x1 terracotta PNG for scoped artifact route replies.
-const TINY_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  'base64',
-);
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeAndData = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData), 0);
+  return Buffer.concat([len, typeAndData, crc]);
+}
+
+function makeSolidPng(width: number, height: number, r: number, g: number, b: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowSize;
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = rowStart + 1 + x * 3;
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const PNG_LANDSCAPE = makeSolidPng(1280, 800, 248, 245, 241);
+const PNG_PORTRAIT = makeSolidPng(320, 640, 248, 245, 241);
+const TINY_PNG = PNG_LANDSCAPE;
+
+async function expectOverlayAligned(img: Locator, overlay: Locator, tolerancePx = 2) {
+  await expect(img).toBeVisible();
+  await expect(overlay).toBeVisible();
+  const imgBox = await img.boundingBox();
+  const overlayBox = await overlay.boundingBox();
+  expect(imgBox).not.toBeNull();
+  expect(overlayBox).not.toBeNull();
+  const meta = await overlay.evaluate((el) => ({
+    bx: Number(el.getAttribute('data-bounds-x')),
+    by: Number(el.getAttribute('data-bounds-y')),
+    bw: Number(el.getAttribute('data-bounds-width')),
+    bh: Number(el.getAttribute('data-bounds-height')),
+    aw: Number(el.getAttribute('data-artifact-width')),
+    ah: Number(el.getAttribute('data-artifact-height')),
+  }));
+  const expectedLeft = imgBox!.x + (meta.bx / meta.aw) * imgBox!.width;
+  const expectedTop = imgBox!.y + (meta.by / meta.ah) * imgBox!.height;
+  const expectedWidth = (meta.bw / meta.aw) * imgBox!.width;
+  const expectedHeight = (meta.bh / meta.ah) * imgBox!.height;
+  expect(Math.abs(overlayBox!.x - expectedLeft)).toBeLessThanOrEqual(tolerancePx);
+  expect(Math.abs(overlayBox!.y - expectedTop)).toBeLessThanOrEqual(tolerancePx);
+  expect(Math.abs(overlayBox!.width - expectedWidth)).toBeLessThanOrEqual(tolerancePx);
+  expect(Math.abs(overlayBox!.height - expectedHeight)).toBeLessThanOrEqual(tolerancePx);
+}
 
 const STATE_DEF = {
   seed: 'default',
@@ -287,11 +355,13 @@ async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtu
     });
   });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/artifacts/**`, (route) => {
+    const url = route.request().url();
+    const isPortrait = url.includes(ART_CART_M) || url.includes(ART_CHECK_M);
     return route.fulfill({
       status: 200,
       contentType: 'image/png',
       headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
-      body: TINY_PNG,
+      body: isPortrait ? PNG_PORTRAIT : PNG_LANDSCAPE,
     });
   });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets?*`, (route) => {
@@ -361,6 +431,57 @@ test('renders separated observed/inferred/M4-gated sections, tokens, states, and
   const bodyText = await page.content();
   expect(bodyText).not.toContain('PROOFUI_INTENT_AUTH_TOKEN');
   expect(bodyText).not.toContain('data:image/png;base64');
+});
+
+test('aligns CTA bounding boxes on landscape/portrait thumbnails, resized inspector, mobile inspector, and 34x34 token swatch', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+  await page.goto('/intent');
+  await expect(page.getByRole('table')).toBeVisible();
+
+  // Token table swatches render at 34x34 CSS px with exact observed fill colors.
+  const swatches = page.getByTestId('token-swatch');
+  expect(await swatches.count()).toBe(2);
+  for (let i = 0; i < 2; i++) {
+    const box = await swatches.nth(i).boundingBox();
+    expect(box).not.toBeNull();
+    expect(Math.abs(box!.width - 34)).toBeLessThanOrEqual(1);
+    expect(Math.abs(box!.height - 34)).toBeLessThanOrEqual(1);
+  }
+  const terracottaSwatch = page.locator('[data-testid="token-swatch"][aria-label="Color swatch #9E3F1C"]');
+  expect(await terracottaSwatch.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgb(158, 63, 28)');
+
+  // Thumbnail overlays align within <=2px for both landscape (1280x800) and portrait (320x640).
+  const overlays = page.getByTestId('cta-bounding-box');
+  const images = page.getByTestId('cta-screenshot-img');
+  expect(await overlays.count()).toBe(4);
+  for (let i = 0; i < 4; i++) {
+    await expectOverlayAligned(images.nth(i), overlays.nth(i), 2);
+  }
+
+  // Open inspector for landscape image, verify alignment across resizes (1440x900 -> 900x700 -> 390x844).
+  await page.getByRole('button', { name: 'Inspect screenshot' }).first().click();
+  const dialog = page.locator('dialog[open]');
+  await expect(dialog).toBeVisible();
+  const dialogImg = dialog.getByTestId('cta-screenshot-img');
+  const dialogOverlay = dialog.getByTestId('cta-bounding-box');
+  await expectOverlayAligned(dialogImg, dialogOverlay, 2);
+
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.waitForTimeout(100);
+  await expectOverlayAligned(dialogImg, dialogOverlay, 2);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  await expectOverlayAligned(dialogImg, dialogOverlay, 2);
+  const mobileDialogImgBox = await dialogImg.boundingBox();
+  expect(mobileDialogImgBox).not.toBeNull();
+  expect(mobileDialogImgBox!.width).toBeGreaterThanOrEqual(150);
+  expect(mobileDialogImgBox!.height).toBeGreaterThanOrEqual(150);
+
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
 });
 
 test('supports viewport, page, and pinned revision filtering including empty state', async ({ page }) => {
