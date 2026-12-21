@@ -540,8 +540,8 @@ export function IntentDashboardView({
               <p className={styles.mutedText}>No color measurements match the active filters.</p>
             ) : (
               <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <caption className={styles.tableCaption}>
+                <table className={`${styles.table} ${styles.tokenTable}`}>
+                  <caption className={`${styles.tableCaption} ${styles.tokenTableCaption}`}>
                     Observed primary CTA background-color tokens grouped by normalized value
                   </caption>
                   <thead>

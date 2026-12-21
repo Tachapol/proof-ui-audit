@@ -474,6 +474,58 @@
   overflow-wrap: anywhere;
 }
 
+.tokenTable td {
+  vertical-align: middle;
+}
+
+@media (max-width: 639px) {
+  .tokenTableCaption {
+    display: none;
+  }
+  .tokenTable thead {
+    display: none;
+  }
+  .tokenTable,
+  .tokenTable tbody {
+    display: block;
+    width: 100%;
+  }
+  .tokenTable tr {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 2px 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid #efeaf6;
+    align-items: center;
+  }
+  .tokenTable tr:last-child {
+    border-bottom: 0;
+  }
+  .tokenTable td {
+    display: block;
+    padding: 0;
+    border: 0;
+    width: auto !important;
+    white-space: normal !important;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .tokenTable td:first-child {
+    grid-row: 1 / 5;
+    grid-column: 1;
+    align-self: start;
+  }
+  .tokenTable td:not(:first-child) {
+    grid-column: 2;
+  }
+  .tokenTable td:last-child {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #5e5a78;
+    line-height: 1.4;
+  }
+}
+
 /* Flat cross-page comparison columns separated by hairlines */
 .comparisonColumns {
   display: grid;

@@ -128,7 +128,10 @@ export function ScreenshotInspectorDialog({
                       }}
                       aria-hidden="true"
                     />
-                    <span className={styles.mono} style={{ fontSize: 12, fontWeight: 700 }}>
+                    <span
+                      className={styles.mono}
+                      style={{ fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap', paddingRight: 2 }}
+                    >
                       {observation.color.normalized}
                     </span>
                   </span>
