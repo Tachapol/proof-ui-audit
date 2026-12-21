@@ -147,7 +147,6 @@ export function ScreenshotInspectorDialog({
                 className={styles.dialogStage}
                 style={{ aspectRatio: `${artifact.width} / ${artifact.height}` }}
               >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={safeHref}
                   alt={`Captured ${observation.viewport.width}x${observation.viewport.height} viewport for ${observation.route} showing ${observation.element?.accessibleName ?? 'CTA evidence'}`}

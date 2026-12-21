@@ -71,7 +71,6 @@ function ObservationThumbnail({
         className={styles.previewStage}
         style={{ aspectRatio: `${artifact.width} / ${artifact.height}`, maxHeight: 220 }}
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={safeHref}
           alt={`Viewport screenshot for ${obs.route} at ${obs.viewport.width}x${obs.viewport.height}`}
