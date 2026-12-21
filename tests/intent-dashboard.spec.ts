@@ -1,0 +1,451 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PROJECT_ID = 'prj_11111111-1111-4111-8111-111111111111';
+const REV_1 = 'rev_11111111-1111-4111-8111-111111111111';
+const REV_EMPTY = 'rev_empty0000';
+const SET_A = 'set_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const SET_B = 'set_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const ART_CART_D = 'art_11111111-1111-4111-8111-111111111111';
+const ART_CHECK_D = 'art_22222222-2222-4222-8222-222222222222';
+const ART_CART_M = 'art_33333333-3333-4333-8333-333333333333';
+const ART_CHECK_M = 'art_44444444-4444-4444-8444-444444444444';
+const CAP_CART_D = 'cap_11111111-1111-4111-8111-111111111111';
+const CAP_CHECK_D = 'cap_22222222-2222-4222-8222-222222222222';
+const CAP_CART_M = 'cap_33333333-3333-4333-8333-333333333333';
+const CAP_CHECK_M = 'cap_44444444-4444-4444-8444-444444444444';
+const CAP_PD_D = 'cap_55555555-5555-4555-8555-555555555555';
+const CAP_UNAVAIL_D = 'cap_66666666-6666-4666-8666-666666666666';
+
+// Valid 1x1 terracotta PNG for scoped artifact route replies.
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+const STATE_DEF = {
+  seed: 'default',
+  fixtureVersion: '1.0.0',
+  items: [{ sku: 'lc-mug-01', glaze: 'Ochre Ash', quantity: 1 }],
+  promoCode: '',
+  shippingMethod: 'standard',
+  lastOrderId: null,
+  interaction: 'resting',
+};
+
+function artHref(setId: string, capId: string, artId: string) {
+  return `/api/projects/${PROJECT_ID}/intent/artifacts/${artId}?revisionId=${REV_1}&captureSetId=${setId}&captureId=${capId}`;
+}
+
+function makeObs(opts: {
+  setId: string;
+  capId: string;
+  artId?: string;
+  obsSuffix: string;
+  route: string;
+  width: number;
+  height: number;
+  status: 'verified' | 'needs_review' | 'not_evaluated';
+  computed?: string;
+  normalized?: string | null;
+  role?: 'link' | 'button';
+  nativeAction?: 'navigate' | 'submit' | 'button_action';
+  workflowAction?: string;
+  selector?: string;
+  name?: string;
+  reason?: { code: string; detail: string } | null;
+}) {
+  const verified = opts.status === 'verified';
+  return {
+    projectId: PROJECT_ID,
+    revisionId: REV_1,
+    contractVersion: 'proofui.cta-intent/1.0.0',
+    captureSetId: opts.setId,
+    captureId: opts.capId,
+    observationId: `obs_${opts.obsSuffix.repeat(64)}`,
+    pageId: `page_${opts.obsSuffix}11111`,
+    route: opts.route,
+    url: `http://127.0.0.1:4567/fixtures/ecommerce-bench${opts.route}?reset=1&seed=default`,
+    stateId: 'state_cart_default_v1',
+    stateDefinition: STATE_DEF,
+    stateFingerprint: 'a'.repeat(64),
+    renderMode: 'frozen_original_http',
+    sourceContentSha256: 'b'.repeat(64),
+    bundleSha256: 'c'.repeat(64),
+    viewport: { width: opts.width, height: opts.height, deviceScaleFactor: 1 },
+    renderEnvironment: { browser: 'chromium', version: '153.0.0', colorScheme: 'light', reducedMotion: 'reduce' },
+    capturedAt: '2026-12-22T00:00:00.000Z',
+    provenance: { sourceKind: 'observed', method: 'deterministic_dom', producerVersion: 'cta-dom/1.0.2' },
+    ctaRole: verified ? 'primary_cta' : null,
+    element: verified
+      ? {
+          key: `page_${opts.obsSuffix}11111:${opts.selector ?? '#cta'}`,
+          selector: opts.selector ?? '#cta',
+          accessibleName: opts.name ?? 'Action',
+          bounds: { x: 100, y: 200, width: 180, height: 48 },
+        }
+      : null,
+    classification: verified
+      ? {
+          cohort: 'checkout_progression',
+          method: 'semantic_context',
+          version: 1,
+          browserRole: opts.role ?? 'button',
+          nativeAction: opts.nativeAction ?? 'submit',
+          workflowAction: opts.workflowAction ?? 'submit_test_reservation',
+          workflowMappingVersion: 'workflow-map/1.0.0',
+          basis: 'Reviewed frozen mapping',
+        }
+      : null,
+    color: opts.computed
+      ? { property: 'background-color', computed: opts.computed, normalized: opts.normalized ?? null }
+      : null,
+    artifact:
+      verified && opts.artId
+        ? {
+            id: opts.artId,
+            captureId: opts.capId,
+            href: artHref(opts.setId, opts.capId, opts.artId),
+            mimeType: 'image/png',
+            sha256: 'd'.repeat(64),
+            byteLength: TINY_PNG.length,
+            width: opts.width,
+            height: opts.height,
+          }
+        : null,
+    evaluationStatus: opts.status,
+    reason: opts.reason ?? null,
+    durationMs: 15,
+  };
+}
+
+function makeFixtures() {
+  const cartDesktop = makeObs({
+    setId: SET_A, capId: CAP_CART_D, artId: ART_CART_D, obsSuffix: '1', route: '/cart.html',
+    width: 1280, height: 800, status: 'verified', computed: 'rgb(158, 63, 28)', normalized: '#9E3F1C',
+    role: 'link', nativeAction: 'navigate', workflowAction: 'navigate_to_checkout',
+    selector: '#cart-proceed-checkout', name: 'Proceed to Checkout',
+  });
+  const checkoutDesktop = makeObs({
+    setId: SET_A, capId: CAP_CHECK_D, artId: ART_CHECK_D, obsSuffix: '2', route: '/checkout.html',
+    width: 1280, height: 800, status: 'verified', computed: 'rgb(158, 63, 28)', normalized: '#9E3F1C',
+    role: 'button', nativeAction: 'submit', workflowAction: 'submit_test_reservation',
+    selector: '#checkout-submit-btn', name: 'Confirm Test Reservation (No Payment)',
+  });
+  const cartMobile = makeObs({
+    setId: SET_A, capId: CAP_CART_M, artId: ART_CART_M, obsSuffix: '3', route: '/cart.html',
+    width: 320, height: 640, status: 'verified', computed: 'rgb(158, 63, 28)', normalized: '#9E3F1C',
+    role: 'link', nativeAction: 'navigate', workflowAction: 'navigate_to_checkout',
+    selector: '#cart-proceed-checkout', name: 'Proceed to Checkout',
+  });
+  const checkoutMobile = makeObs({
+    setId: SET_A, capId: CAP_CHECK_M, artId: ART_CHECK_M, obsSuffix: '4', route: '/checkout.html',
+    width: 320, height: 640, status: 'verified', computed: 'rgb(49, 92, 143)', normalized: '#315C8F',
+    role: 'button', nativeAction: 'submit', workflowAction: 'submit_test_reservation',
+    selector: '#checkout-submit-btn', name: 'Confirm Test Reservation (No Payment)',
+  });
+  const ambiguous = makeObs({
+    setId: SET_A, capId: CAP_PD_D, obsSuffix: '5', route: '/product-detail.html',
+    width: 1280, height: 800, status: 'needs_review',
+    reason: { code: 'ambiguous_primary_cta', detail: 'Multiple candidate action buttons found.' },
+  });
+  const unavailable = makeObs({
+    setId: SET_A, capId: CAP_UNAVAIL_D, obsSuffix: '6', route: '/products.html',
+    width: 1280, height: 800, status: 'not_evaluated',
+    computed: 'linear-gradient(red, blue)', normalized: null,
+    reason: { code: 'unsupported_background', detail: 'Gradient background cannot be normalized.' },
+  });
+
+  const setA = {
+    contractVersion: 'proofui.cta-intent/1.0.0',
+    projectId: PROJECT_ID,
+    revisionId: REV_1,
+    captureSetId: SET_A,
+    status: 'partial',
+    bundleSha256: 'c'.repeat(64),
+    stateId: 'state_cart_default_v1',
+    renderMode: 'frozen_original_http',
+    screenshotLimitBytes: 5_000_000,
+    producerVersions: ['cta-dom/1.0.2'],
+    workflowMappingVersion: 'workflow-map/1.0.0',
+    isWcagResult: false,
+    constraintsOptimization: false,
+    summary: { planned: 6, attempted: 6, verified: 4, needsReview: 1, notEvaluated: 1, integrityFailures: 0 },
+    observations: [cartDesktop, checkoutDesktop, cartMobile, checkoutMobile, ambiguous, unavailable],
+    integrityFailures: [] as Array<{ captureId: string; observationId: string; artifactId: string; code: string; detail: string }>,
+    timings: null,
+    error: null,
+    createdAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:05.000Z',
+    completedAt: '2026-12-22T00:00:05.000Z',
+  };
+
+  const evalA = {
+    contractVersion: 'proofui.cta-intent/1.0.0',
+    workflowMappingVersion: 'workflow-map/1.0.0',
+    projectId: PROJECT_ID,
+    revisionId: REV_1,
+    captureSetId: SET_A,
+    bundleSha256: 'c'.repeat(64),
+    stateId: 'state_cart_default_v1',
+    renderMode: 'frozen_original_http',
+    producerVersions: ['cta-dom/1.0.2'],
+    policyVersion: null,
+    policyStatus: null,
+    isWcagResult: false,
+    constraintsOptimization: false,
+    integrityFailures: [] as Array<{ captureId: string; observationId: string; artifactId: string; code: string; detail: string }>,
+    excludedCount: 1,
+    excludedSlots: [{
+      captureId: CAP_PD_D,
+      observationId: ambiguous.observationId,
+      pageId: ambiguous.pageId,
+      route: '/product-detail.html',
+      viewport: { width: 1280, height: 800, deviceScaleFactor: 1 },
+      cohort: 'product_actions',
+      browserRole: 'button',
+      workflowAction: 'product_page_action',
+      exclusionReason: 'outside_approved_cohort',
+    }],
+    viewports: [
+      {
+        viewport: { width: 1280, height: 800, deviceScaleFactor: 1 },
+        viewportKey: '1280x800@1',
+        cohort: 'checkout_progression',
+        missingSlots: [],
+        incompatibleReasons: [],
+        observed: { sourceKind: 'observed', outcome: 'equal', matchingColor: '#9E3F1C', slots: [cartDesktop, checkoutDesktop] },
+        inferred: {
+          sourceKind: 'inferred', method: 'cohort_color_observation', version: 1, advisoryOnly: true, hasPolicyForce: false,
+          summary: 'Observed matching primary CTA fill (#9E3F1C) across Cart and Checkout at 1280x800.',
+          observationIds: [cartDesktop.observationId, checkoutDesktop.observationId],
+        },
+        approved: null,
+        effectiveOutcome: 'equal',
+        isWcagResult: false,
+        constraintsOptimization: false,
+      },
+      {
+        viewport: { width: 320, height: 640, deviceScaleFactor: 1 },
+        viewportKey: '320x640@1',
+        cohort: 'checkout_progression',
+        missingSlots: [],
+        incompatibleReasons: [],
+        observed: { sourceKind: 'observed', outcome: 'difference_needs_review', matchingColor: null, slots: [cartMobile, checkoutMobile] },
+        inferred: {
+          sourceKind: 'inferred', method: 'cohort_color_observation', version: 1, advisoryOnly: true, hasPolicyForce: false,
+          summary: 'Observed different primary CTA fills (#9E3F1C vs #315C8F) across Cart and Checkout at 320x640.',
+          observationIds: [cartMobile.observationId, checkoutMobile.observationId],
+        },
+        approved: null,
+        effectiveOutcome: 'difference_needs_review',
+        isWcagResult: false,
+        constraintsOptimization: false,
+      },
+    ],
+    evaluatedAt: '2026-12-22T00:00:06.000Z',
+  };
+
+  const setBCart = makeObs({
+    setId: SET_B, capId: CAP_CART_D, artId: ART_CART_D, obsSuffix: '7', route: '/cart.html',
+    width: 1280, height: 800, status: 'verified', computed: 'rgb(16, 120, 80)', normalized: '#107850',
+    role: 'link', nativeAction: 'navigate', workflowAction: 'navigate_to_checkout',
+    selector: '#cart-proceed-checkout', name: 'Proceed to Checkout (Set B)',
+  });
+  const setB = {
+    ...setA,
+    captureSetId: SET_B,
+    status: 'completed',
+    summary: { planned: 1, attempted: 1, verified: 1, needsReview: 0, notEvaluated: 0, integrityFailures: 0 },
+    observations: [setBCart],
+  };
+  const evalB = {
+    ...evalA,
+    captureSetId: SET_B,
+    excludedCount: 0,
+    excludedSlots: [],
+    viewports: [
+      {
+        ...evalA.viewports[0],
+        missingSlots: ['/checkout.html'],
+        observed: { sourceKind: 'observed', outcome: 'not_evaluated', matchingColor: null, slots: [setBCart] },
+        inferred: null,
+        effectiveOutcome: 'not_evaluated',
+      },
+    ],
+  };
+
+  return { setA, evalA, setB, evalB };
+}
+
+async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtures>, seenMutations: string[]) {
+  await page.route('**/api/projects', (route) => {
+    if (route.request().method() !== 'GET') seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+    return route.fulfill({
+      json: {
+        projects: [{ projectId: PROJECT_ID, projectName: 'Frozen ecommerce-bench', revisionId: REV_1, pageCount: 5 }],
+      },
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/artifacts/**`, (route) => {
+    return route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+      body: TINY_PNG,
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets?*`, (route) => {
+    const rev = new URL(route.request().url()).searchParams.get('revisionId');
+    if (rev === REV_EMPTY) {
+      return route.fulfill({
+        json: { contractVersion: 'proofui.cta-intent/1.0.0', workflowMappingVersion: 'workflow-map/1.0.0', projectId: PROJECT_ID, revisionId: REV_EMPTY, state: 'empty', captureSets: [] },
+      });
+    }
+    return route.fulfill({
+      json: { contractVersion: 'proofui.cta-intent/1.0.0', workflowMappingVersion: 'workflow-map/1.0.0', projectId: PROJECT_ID, revisionId: REV_1, state: 'available', captureSets: [fixtures.setA, fixtures.setB] },
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_A}*`, (route) => {
+    if (route.request().method() !== 'GET') seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+    return route.fulfill({ json: fixtures.setA });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_B}*`, (route) => {
+    return route.fulfill({ json: fixtures.setB });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    const setId = new URL(route.request().url()).searchParams.get('captureSetId');
+    return route.fulfill({ json: setId === SET_B ? fixtures.evalB : fixtures.evalA });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) => {
+    seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+    return route.abort();
+  });
+}
+
+test('renders separated observed/inferred/M4-gated sections, tokens, states, and native screenshot inspector', async ({ page }) => {
+  const fixtures = makeFixtures();
+  const seenMutations: string[] = [];
+  await routeDefaultApi(page, fixtures, seenMutations);
+
+  await page.goto('/intent');
+  await expect(page.getByRole('heading', { name: 'Primary CTA Intent Evidence' })).toBeVisible();
+  await expect(page.getByText('Not a WCAG result')).toBeVisible();
+  await expect(page.getByText('Policy governance gated on M4')).toBeVisible();
+
+  // Comparison cards show Observed Match on desktop and Observed Difference — Review on mobile.
+  await expect(page.getByText('Observed Match')).toBeVisible();
+  await expect(page.getByText('Observed Difference — Review')).toBeVisible();
+  await expect(page.getByText('Excluded Non-Cohort Controls (1)')).toBeVisible();
+  await expect(page.getByText('ambiguous_primary_cta')).toBeVisible();
+  await expect(page.getByText('unsupported_background')).toBeVisible();
+
+  // Observed token table shows verified and diagnostic fills without policy violations.
+  await expect(page.getByRole('table')).toBeVisible();
+  await expect(page.getByText('linear-gradient(red, blue)').first()).toBeVisible();
+
+  // Zero M4 write controls or POST requests.
+  await expect(page.getByRole('button', { name: /standardize|approve exception|keep pending review/i })).toHaveCount(0);
+  expect(seenMutations).toEqual([]);
+
+  // Open native <dialog> screenshot inspector and toggle bounding-box overlay.
+  await page.getByRole('button', { name: 'Inspect screenshot' }).first().click();
+  const dialog = page.locator('dialog[open]');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(/Screenshot Evidence/)).toBeVisible();
+  await expect(dialog.getByLabel('Show CTA bounding box')).toBeChecked();
+  await dialog.getByLabel('Show CTA bounding box').uncheck();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+  // Confirm no secret token or base64 PNG strings appear in rendered content.
+  const bodyText = await page.content();
+  expect(bodyText).not.toContain('PROOFUI_INTENT_AUTH_TOKEN');
+  expect(bodyText).not.toContain('data:image/png;base64');
+});
+
+test('supports viewport, page, and pinned revision filtering including empty state', async ({ page }) => {
+  const fixtures = makeFixtures();
+  const seenMutations: string[] = [];
+  await routeDefaultApi(page, fixtures, seenMutations);
+
+  await page.goto('/intent');
+  await expect(page.getByText('Observed Match')).toBeVisible();
+
+  // Viewport filter to mobile hides desktop card.
+  await page.getByRole('button', { name: '320×640' }).click();
+  await expect(page.getByText('Observed Difference — Review')).toBeVisible();
+  await expect(page.getByText('Observed Match')).toHaveCount(0);
+
+  // Page filter narrows observations.
+  await page.getByRole('button', { name: 'All viewports' }).click();
+  await page.getByLabel('Page / Route').selectOption('/products.html');
+  await expect(page.getByText('Slot & Screenshot Evidence (1)')).toBeVisible();
+
+  // Applying a revision with no capture sets shows explicit empty state (no silent fallback).
+  await page.getByLabel('Pinned Revision ID').fill(REV_EMPTY);
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await expect(page.getByText('No capture sets for this revision')).toBeVisible();
+  await expect(page.getByText('Observed Match')).toHaveCount(0);
+});
+
+test('T17: ignores delayed superseded response when switching capture sets', async ({ page }) => {
+  const fixtures = makeFixtures();
+  const seenMutations: string[] = [];
+  await routeDefaultApi(page, fixtures, seenMutations);
+
+  let releaseSetA!: () => void;
+  const holdSetA = new Promise<void>((resolve) => { releaseSetA = resolve; });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_A}*`, async (route) => {
+    await holdSetA;
+    await route.fulfill({ json: fixtures.setA });
+  });
+
+  await page.goto('/intent');
+  await expect(page.getByLabel('Capture Set')).toHaveValue(SET_A);
+
+  // Switch to Set B while Set A is still held.
+  await page.getByLabel('Capture Set').selectOption(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+
+  // Release delayed Set A response — Set B MUST remain displayed.
+  releaseSetA();
+  await page.waitForTimeout(200);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  await expect(page.getByText('Observed Match')).toHaveCount(0);
+});
+
+test('displays per-slot integrity failure banner and fits cleanly on 320px mobile viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const fixtures = makeFixtures();
+  const corruptedSetA = {
+    ...fixtures.setA,
+    integrityFailures: [{
+      captureId: CAP_CART_D,
+      observationId: fixtures.setA.observations[0].observationId,
+      artifactId: ART_CART_D,
+      code: 'artifact_integrity_mismatch',
+      detail: 'PNG digest mismatch.',
+    }],
+    summary: { ...fixtures.setA.summary, verified: 3, notEvaluated: 2, integrityFailures: 1 },
+    observations: fixtures.setA.observations.map((obs, idx) =>
+      idx === 0
+        ? {
+            ...obs,
+            evaluationStatus: 'not_evaluated' as const,
+            artifact: null,
+            color: { property: 'background-color', computed: 'rgb(158, 63, 28)', normalized: null },
+            reason: { code: 'artifact_integrity_mismatch', detail: 'PNG digest mismatch.' },
+          }
+        : obs,
+    ),
+  };
+
+  await routeDefaultApi(page, { ...fixtures, setA: corruptedSetA }, []);
+  await page.goto('/intent');
+  await expect(page.getByRole('alert').filter({ hasText: 'Artifact integrity failure detected' })).toBeVisible();
+  await expect(page.getByText('PNG digest mismatch.').first()).toBeVisible();
+
+  // Confirm zero horizontal overflow at 320px width.
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+});
