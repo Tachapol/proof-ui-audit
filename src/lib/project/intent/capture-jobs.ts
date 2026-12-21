@@ -10,6 +10,9 @@ import { SetIdSchema, stateId, viewports, type CaptureViewport } from './contrac
 import { FrozenFixtureError, loadFrozenFixtures, sha256 } from './fixtures';
 import type { CaptureSetLifecycleStatus, CreateCaptureSetRequest } from './policy-contract';
 import { IntentStoreError, validateRevisionSlot, type IntentCaptureStore } from './store';
+import { manifest } from './fixtures';
+
+type SourceManifest = Pick<typeof manifest, 'bundleSha256' | 'pages'>;
 
 const CaptureRequestRecordSchema = z.object({
   captureSetId: SetIdSchema,
@@ -118,6 +121,7 @@ export class IntentCaptureManager {
     private readonly runner: CaptureRunner = runFrozenCapture,
     private readonly fixtureLoader: () => ReturnType<typeof loadFrozenFixtures> = () => loadFrozenFixtures(),
     private readonly limitReader: () => number = () => screenshotLimit(),
+    private readonly trustedManifest: SourceManifest = manifest,
   ) {
     this.directory = captureStore.directory;
   }
@@ -272,6 +276,7 @@ export class IntentCaptureManager {
               sourceContentSha256: fixturePage.sha256,
               viewport: vp,
             },
+            this.trustedManifest,
           );
         } catch {
           throw new ProjectApiError(

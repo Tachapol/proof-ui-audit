@@ -1,0 +1,543 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GET, POST } from '@/app/api/projects/[[...parts]]/route';
+import { respond } from '../../backend/http';
+import { enqueueAudit, ProjectAuditWorker } from '../../backend/jobs';
+import { buildImportedProject } from '../../backend/import';
+import { ProjectStore } from '../../backend/store';
+import { handleIntentGet, handleIntentPost, type IntentApiDependencies } from '../api';
+import { IntentCaptureManager } from '../capture-jobs';
+import { contractVersion, extractorVersion, stateDefinition, stateId, viewports, type CaptureSet } from '../contract';
+import { fixtureRoute, FrozenFixtureError, loadFrozenFixtures, manifest, sha256 } from '../fixtures';
+import { IntentPolicyStore } from '../policy-store';
+import { IntentCaptureStore, observationIdentity } from '../store';
+
+const configuredFrozenFixtureDir = process.env.PROOFUI_FROZEN_FIXTURE_DIR;
+
+function makeRequest(method: 'GET' | 'POST', urlPath: string, body?: unknown, headers?: Record<string, string>) {
+  return new Request(`http://127.0.0.1:3123${urlPath}`, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(headers ?? {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function callRoute(method: 'GET' | 'POST', parts: string[], search = '', body?: unknown, headers?: Record<string, string>) {
+  const req = makeRequest(method, `/api/projects/${parts.join('/')}${search}`, body, headers);
+  return (method === 'GET' ? GET : POST)(req, { params: Promise.resolve({ parts }) });
+}
+
+describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => {
+  let root: string;
+  let pngDesktop: Buffer;
+  let pngMobile: Buffer;
+  let projects: ProjectStore;
+  let captureStore: IntentCaptureStore;
+  let policyStore: IntentPolicyStore;
+  let projectId: string;
+  let revisionId: string;
+  let cartPageId: string;
+  let checkoutPageId: string;
+  let trusted: typeof manifest;
+  let cartEntry: { pageId: string; routePath: string; filename: string; byteLength: number; contentHash: string };
+  let checkoutEntry: { pageId: string; routePath: string; filename: string; byteLength: number; contentHash: string };
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'proofui-m2-api-'));
+    vi.stubEnv('PROOFUI_PROJECT_DATA_DIR', path.join(root, 'projects'));
+    vi.stubEnv('PROOFUI_INTENT_ARTIFACT_DIR', path.join(root, 'intent'));
+    vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', '');
+    vi.stubEnv('PROOFUI_INTENT_AUTH_TOKEN', '');
+    vi.stubEnv('PROOFUI_INTENT_REVIEWER_ID', 'reviewer-m2');
+
+    projects = new ProjectStore(path.join(root, 'projects'));
+    const snapshot = buildImportedProject({
+      projectName: 'Synthetic M2 API store',
+      pages: [
+        { filename: 'cart.html', routePath: '/cart.html', html: '<main><a id="cart-proceed-checkout" href="/checkout.html">Proceed to Checkout</a></main>' },
+        { filename: 'checkout.html', routePath: '/checkout.html', html: '<main><button id="checkout-submit-btn" type="submit">Confirm Test Reservation (No Payment)</button></main>' },
+      ],
+    });
+    await projects.create(snapshot);
+    projectId = snapshot.project.projectId;
+    revisionId = snapshot.project.revision.revisionId;
+    cartEntry = snapshot.project.revision.contentManifest.find((e) => e.filename === 'cart.html')!;
+    checkoutEntry = snapshot.project.revision.contentManifest.find((e) => e.filename === 'checkout.html')!;
+    cartPageId = cartEntry.pageId;
+    checkoutPageId = checkoutEntry.pageId;
+
+    trusted = {
+      ...manifest,
+      bundleSha256: sha256('m2-api-bundle'),
+      pages: [
+        { id: 'cart', filename: 'cart.html', title: 'Cart', bytes: cartEntry.byteLength, sha256: cartEntry.contentHash },
+        { id: 'checkout', filename: 'checkout.html', title: 'Checkout', bytes: checkoutEntry.byteLength, sha256: checkoutEntry.contentHash },
+      ],
+    };
+    captureStore = new IntentCaptureStore(projects, path.join(root, 'intent'), trusted);
+    policyStore = new IntentPolicyStore(projects, captureStore.directory);
+
+    if (!pngDesktop) {
+      const browser = await chromium.launch({ timeout: 10000 });
+      try {
+        const p1 = await browser.newPage({ viewport: viewports[0] });
+        await p1.setContent('<main>Desktop PNG</main>');
+        pngDesktop = await p1.screenshot();
+        const p2 = await browser.newPage({ viewport: viewports[1] });
+        await p2.setContent('<main>Mobile PNG</main>');
+        pngMobile = await p2.screenshot();
+      } finally {
+        await browser.close();
+      }
+    }
+  }, 20000);
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function publishPair(captureSetId = 'set_' + randomUUID(), checkoutColor = '#9E3F1C') {
+    const observations = [
+      { entry: cartEntry, vp: viewports[0], png: pngDesktop, selector: '#cart-proceed-checkout', role: 'link' as const, action: 'navigate' as const, color: 'rgb(158, 63, 28)', hex: '#9E3F1C' },
+      { entry: cartEntry, vp: viewports[1], png: pngMobile, selector: '#cart-proceed-checkout', role: 'link' as const, action: 'navigate' as const, color: 'rgb(158, 63, 28)', hex: '#9E3F1C' },
+      { entry: checkoutEntry, vp: viewports[0], png: pngDesktop, selector: '#checkout-submit-btn', role: 'button' as const, action: 'submit' as const, color: checkoutColor === '#9E3F1C' ? 'rgb(158, 63, 28)' : 'rgb(49, 92, 143)', hex: checkoutColor },
+      { entry: checkoutEntry, vp: viewports[1], png: pngMobile, selector: '#checkout-submit-btn', role: 'button' as const, action: 'submit' as const, color: checkoutColor === '#9E3F1C' ? 'rgb(158, 63, 28)' : 'rgb(49, 92, 143)', hex: checkoutColor },
+    ];
+    const blobs = new Map<string, Buffer>();
+    const set: CaptureSet = {
+      projectId,
+      revisionId,
+      contractVersion,
+      captureSetId,
+      bundleSha256: trusted.bundleSha256,
+      stateId,
+      renderMode: 'frozen_original_http',
+      screenshotLimitBytes: 5_000_000,
+      slots: observations.map((item) => ({
+        pageId: item.entry.pageId,
+        route: item.entry.routePath,
+        filename: item.entry.filename,
+        sourceContentSha256: item.entry.contentHash,
+        viewport: item.vp,
+      })),
+      observations: observations.map((item) => {
+        const capId = 'cap_' + randomUUID();
+        const artId = 'art_' + randomUUID();
+        blobs.set(artId, item.png);
+        return {
+          projectId, revisionId, contractVersion, captureSetId, captureId: capId,
+          observationId: observationIdentity(capId, `${item.entry.pageId}:${item.selector}`),
+          pageId: item.entry.pageId, route: item.entry.routePath,
+          url: `http://127.0.0.1:4567${fixtureRoute}${item.entry.filename}?reset=1&seed=default`,
+          stateId, stateDefinition, stateFingerprint: sha256(JSON.stringify(stateDefinition)),
+          renderMode: 'frozen_original_http', sourceContentSha256: item.entry.contentHash, bundleSha256: trusted.bundleSha256,
+          viewport: item.vp, renderEnvironment: { browser: 'chromium', version: 'test', colorScheme: 'light', reducedMotion: 'reduce' },
+          capturedAt: '2026-12-22T00:00:00.000Z',
+          provenance: { sourceKind: 'observed', method: 'deterministic_dom', producerVersion: extractorVersion },
+          ctaRole: 'primary_cta',
+          element: { key: `${item.entry.pageId}:${item.selector}`, selector: item.selector, accessibleName: 'Control', bounds: { x: 0, y: 0, width: 100, height: 40 } },
+          classification: { cohort: 'checkout_progression', method: 'semantic_context', version: 1, browserRole: item.role, workflowAction: item.action, basis: 'API test' },
+          color: { property: 'background-color', computed: item.color, normalized: item.hex },
+          artifact: { id: artId, captureId: capId, mimeType: 'image/png', sha256: sha256(item.png), byteLength: item.png.length, width: item.vp.width, height: item.vp.height },
+          evaluationStatus: 'verified', reason: null, durationMs: 10,
+        };
+      }),
+      timings: { fixtureVerificationMs: 1, chromiumLaunchMs: 50, chromiumLaunches: 1, sessionMs: 100, attemptedSlots: 4, blockedRequests: 0 },
+    };
+    const receiptPath = await captureStore.publish(set, blobs);
+    return { set, receiptPath };
+  }
+
+  it('T19: rejects missing/tampered frozen fixtures with 503 and rejects sandbox_snippet with 400', async () => {
+    const missing = await callRoute('POST', [projectId, 'intent', 'capture-sets'], '', {
+      revisionId,
+      idempotencyKey: 'missing-fixture-key',
+      pageIds: [cartPageId, checkoutPageId],
+      stateId,
+      viewports,
+      renderMode: 'frozen_original_http',
+    });
+    expect(missing.status).toBe(503);
+    const missingText = await missing.text();
+    expect(missingText).toContain('frozen_fixture_unavailable');
+    expect(missingText).not.toContain(root);
+
+    const badMode = await callRoute('POST', [projectId, 'intent', 'capture-sets'], '', {
+      revisionId,
+      idempotencyKey: 'sandbox-mode-key',
+      pageIds: [cartPageId, checkoutPageId],
+      stateId,
+      viewports,
+      renderMode: 'sandbox_snippet',
+    });
+    expect(badMode.status).toBe(400);
+
+    // Tampered fixture loader error via injected manager.
+    const tamperedManager = new IntentCaptureManager(
+      projects,
+      captureStore,
+      async () => { throw new Error('Should not run'); },
+      async () => { throw new FrozenFixtureError('frozen_fixture_integrity_mismatch', 'Frozen bytes mismatch for cart.html.'); },
+    );
+    const tampered = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, {
+        revisionId,
+        idempotencyKey: 'tampered-fixture-key',
+        pageIds: [cartPageId, checkoutPageId],
+        stateId,
+        viewports,
+        renderMode: 'frozen_original_http',
+      }),
+      projectId,
+      ['capture-sets'],
+      { projects, captureStore, policyStore, captureManager: tamperedManager },
+    ));
+    expect(tampered.status).toBe(503);
+    expect((await tampered.json()).error.code).toBe('frozen_fixture_integrity_mismatch');
+  });
+
+  it('T12: supports 202 admission, 409 active conflict, 200 idempotent replay, 409 incompatible reuse, and interrupted status', async () => {
+    let releaseRunner!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseRunner = resolve; });
+    const manager = new IntentCaptureManager(
+      projects,
+      captureStore,
+      async (req) => {
+        await gate;
+        const published = await publishPair(req.captureSetId);
+        return { set: published.set };
+      },
+      async () => trusted.pages.map((p) => ({
+        ...p,
+        bytes: Buffer.from(p.filename === 'cart.html' ? '<main><a id="cart-proceed-checkout" href="/checkout.html">Proceed to Checkout</a></main>' : '<main><button id="checkout-submit-btn" type="submit">Confirm Test Reservation (No Payment)</button></main>'),
+      })),
+      undefined,
+      trusted,
+    );
+    const deps: IntentApiDependencies = { projects, captureStore, policyStore, captureManager: manager };
+
+    const body = {
+      revisionId,
+      idempotencyKey: 'async-capture-key-1',
+      pageIds: [cartPageId, checkoutPageId],
+      stateId,
+      viewports,
+      renderMode: 'frozen_original_http' as const,
+    };
+    const start = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, body),
+      projectId, ['capture-sets'], deps,
+    ));
+    expect(start.status).toBe(202);
+    const startJson = await start.json();
+    expect(start.headers.get('location')).toContain(startJson.captureSetId);
+
+    // Concurrent different request -> 409 active_capture_conflict.
+    const conflict = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, { ...body, idempotencyKey: 'async-capture-key-2' }),
+      projectId, ['capture-sets'], deps,
+    ));
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()).error.code).toBe('active_capture_conflict');
+
+    // Idempotent replay with same key & scope -> 200 preserving captureSetId.
+    const replay = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, body),
+      projectId, ['capture-sets'], deps,
+    ));
+    expect(replay.status).toBe(200);
+    expect((await replay.json()).captureSetId).toBe(startJson.captureSetId);
+
+    // Incompatible scope reuse of same key -> 409 conflict.
+    const incompatible = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, { ...body, pageIds: [cartPageId] }),
+      projectId, ['capture-sets'], deps,
+    ));
+    expect(incompatible.status).toBe(409);
+
+    // Evaluations while unpublished -> 409 conflict.
+    const evalPending = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/evaluations?revisionId=${revisionId}&captureSetId=${startJson.captureSetId}`),
+      projectId, ['evaluations'], deps,
+    ));
+    expect(evalPending.status).toBe(409);
+
+    // Let capture complete cleanly.
+    releaseRunner();
+    await manager.waitForIdle();
+
+    const completed = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/capture-sets/${startJson.captureSetId}?revisionId=${revisionId}`),
+      projectId, ['capture-sets', startJson.captureSetId], deps,
+    ));
+    expect(completed.status).toBe(200);
+    const completedJson = await completed.json();
+    expect(completedJson.status).toBe('completed');
+    expect(completedJson.summary.verified).toBe(4);
+    expect(JSON.stringify(completedJson)).not.toContain(root);
+    expect(JSON.stringify(completedJson)).not.toContain('data:image/png;base64');
+
+    // Simulate interrupted request ledger record (no receipt published).
+    const interruptedId = 'set_' + randomUUID();
+    const ledgerPath = path.join(captureStore.directory, projectId, 'capture-requests.json');
+    const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'));
+    ledger.requests.push({
+      captureSetId: interruptedId,
+      projectId,
+      revisionId,
+      idempotencyKey: 'interrupted-key-1',
+      requestScopeHash: 'c'.repeat(64),
+      mode: 'pair',
+      pageIds: [cartPageId, checkoutPageId],
+      viewports,
+      stateId,
+      renderMode: 'frozen_original_http',
+      verifiedPairCaptureSetId: null,
+      status: 'running',
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
+      completedAt: null,
+      error: null,
+    });
+    await writeFile(ledgerPath, JSON.stringify(ledger, null, 2));
+    const interruptedRes = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/capture-sets/${interruptedId}?revisionId=${revisionId}`),
+      projectId, ['capture-sets', interruptedId], deps,
+    ));
+    expect(interruptedRes.status).toBe(200);
+    const interruptedJson = await interruptedRes.json();
+    expect(interruptedJson.status).toBe('interrupted');
+    expect(interruptedJson.observations).toEqual([]);
+  });
+
+  it('T09, T10, T13, T14, T15, L1: pins reads, handles tampered PNG per-slot, enforces auth, and isolates 36-metric re-audit', async () => {
+    const manager = new IntentCaptureManager(projects, captureStore);
+    const deps: IntentApiDependencies = { projects, captureStore, policyStore, captureManager: manager };
+
+    // Empty state for current revision (L1).
+    const empty = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/capture-sets?revisionId=${revisionId}`),
+      projectId, ['capture-sets'], deps,
+    ));
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toMatchObject({ state: 'empty', captureSets: [] });
+
+    const { set, receiptPath } = await publishPair(undefined, '#315C8F');
+    const receiptBefore = await readFile(receiptPath, 'utf8');
+    const cartDesktop = set.observations[0];
+
+    // Wrong revision returns 404 (never falls back to latest).
+    const wrongRev = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/capture-sets/${set.captureSetId}?revisionId=rev_wrong`),
+      projectId, ['capture-sets', set.captureSetId], deps,
+    ));
+    expect(wrongRev.status).toBe(404);
+
+    // Valid artifact serves raw PNG with nosniff and no-store.
+    const artRes = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/artifacts/${cartDesktop.artifact!.id}?revisionId=${revisionId}&captureSetId=${set.captureSetId}&captureId=${cartDesktop.captureId}`),
+      projectId, ['artifacts', cartDesktop.artifact!.id], deps,
+    ));
+    expect(artRes.status).toBe(200);
+    expect(artRes.headers.get('content-type')).toBe('image/png');
+    expect(artRes.headers.get('cache-control')).toBe('no-store');
+    expect(artRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(Buffer.from(await artRes.arrayBuffer())).toEqual(pngDesktop);
+
+    // Cross-capture artifact substitution returns scoped 404 (T09).
+    const wrongCapture = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/artifacts/${cartDesktop.artifact!.id}?revisionId=${revisionId}&captureSetId=${set.captureSetId}&captureId=${set.observations[1].captureId}`),
+      projectId, ['artifacts', cartDesktop.artifact!.id], deps,
+    ));
+    expect(wrongCapture.status).toBe(404);
+
+    // Token auth check on POST /policy-decisions.
+    vi.stubEnv('PROOFUI_INTENT_AUTH_TOKEN', 'secret-token');
+    const unauth = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {}),
+      projectId, ['policy-decisions'], deps,
+    ));
+    expect(unauth.status).toBe(401);
+
+    // Reject client-supplied approvedBy.
+    const spoofed = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {
+        action: 'standardize',
+        expectedPriorVersion: 0,
+        cohort: 'checkout_progression',
+        property: 'background-color',
+        targetColor: '#9E3F1C',
+        applicableRevisionIds: [revisionId],
+        scope: { pageIds: 'all', elementKeys: 'all', browserRoles: 'all', stateIds: 'all', viewports: 'all' },
+        evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: set.observations.map((o) => o.observationId) }],
+        rationale: 'Spoof attempt.',
+        approvedBy: 'impostor',
+      }, { Authorization: 'Bearer secret-token' }),
+      projectId, ['policy-decisions'], deps,
+    ));
+    expect(spoofed.status).toBe(400);
+
+    // Record v1 policy via authenticated request.
+    const v1Res = await respond(() => handleIntentPost(
+      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {
+        action: 'standardize',
+        expectedPriorVersion: 0,
+        cohort: 'checkout_progression',
+        property: 'background-color',
+        targetColor: '#9E3F1C',
+        applicableRevisionIds: [revisionId],
+        scope: { pageIds: 'all', elementKeys: 'all', browserRoles: 'all', stateIds: 'all', viewports: 'all' },
+        evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: set.observations.map((o) => o.observationId) }],
+        rationale: 'Standardize CTA fill.',
+      }, { Authorization: 'Bearer secret-token' }),
+      projectId, ['policy-decisions'], deps,
+    ));
+    expect(v1Res.status).toBe(201);
+    const v1 = await v1Res.json();
+    expect(v1.authMode).toBe('token_authenticated');
+    expect(v1.decidedBy).toBe('reviewer-m2');
+    expect(v1.constraintsOptimization).toBe(false);
+
+    // Evaluation without policyVersion = advisory only; with policyVersion=1 = policy_violation.
+    const evalObserved = await (await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/evaluations?revisionId=${revisionId}&captureSetId=${set.captureSetId}`),
+      projectId, ['evaluations'], deps,
+    ))).json();
+    expect(evalObserved.policyVersion).toBeNull();
+    expect(evalObserved.viewports[0].effectiveOutcome).toBe('difference_needs_review');
+
+    const evalV1 = await (await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/evaluations?revisionId=${revisionId}&captureSetId=${set.captureSetId}&policyVersion=1`),
+      projectId, ['evaluations'], deps,
+    ))).json();
+    expect(evalV1.policyVersion).toBe(1);
+    expect(evalV1.viewports[0].approved.outcome).toBe('policy_violation');
+
+    // T15: Run ordinary 36-metric audit; confirm intent receipts untouched and counts separate.
+    await enqueueAudit(projects, projectId, { revisionId, idempotencyKey: 'm2-reaudit-isolation' });
+    const worker = new ProjectAuditWorker(projects, async () => ({
+      findings: { 'document-metadata': {
+        id: 'document-metadata', status: 'pass', measuredSummary: 'Title ok.',
+        affectedCount: 0, samples: [], recommendation: 'Keep.',
+      } }, errors: [], issues: [], metricResults: [], focusPending: false,
+      executions: viewports.map(({ width, height }) => ({
+        viewport: { width, height }, loaded: true,
+        completed: ['target-size'], noCandidates: ['target-size'], errors: {},
+      })),
+    }));
+    await worker.runOnce();
+    await worker.runOnce();
+    const afterAudit = await projects.read(projectId);
+    expect(afterAudit.project.evidence).toHaveLength(72); // 2 pages * 36 metrics
+    expect(await readFile(receiptPath, 'utf8')).toBe(receiptBefore);
+
+    // T10: Tamper 1 byte of Cart desktop PNG -> capture-set degrades only that slot, artifact endpoint returns 422.
+    const pngFile = path.join(path.dirname(receiptPath), cartDesktop.captureId, cartDesktop.artifact!.id + '.png');
+    const tamperedBytes = Buffer.from(pngDesktop);
+    tamperedBytes[32] ^= 1;
+    await writeFile(pngFile, tamperedBytes);
+
+    const degradedRes = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/capture-sets/${set.captureSetId}?revisionId=${revisionId}`),
+      projectId, ['capture-sets', set.captureSetId], deps,
+    ));
+    expect(degradedRes.status).toBe(200);
+    const degradedJson = await degradedRes.json();
+    expect(degradedJson.status).toBe('partial');
+    expect(degradedJson.integrityFailures).toHaveLength(1);
+    const degradedSlot = degradedJson.observations.find((o: { captureId: string }) => o.captureId === cartDesktop.captureId);
+    expect(degradedSlot.evaluationStatus).toBe('not_evaluated');
+    expect(degradedSlot.artifact).toBeNull();
+    expect(degradedSlot.color.normalized).toBeNull();
+    expect(degradedSlot.reason.code).toBe('artifact_integrity_mismatch');
+    expect(await readFile(receiptPath, 'utf8')).toBe(receiptBefore);
+
+    const tamperedArt = await respond(() => handleIntentGet(
+      makeRequest('GET', `/api/projects/${projectId}/intent/artifacts/${cartDesktop.artifact!.id}?revisionId=${revisionId}&captureSetId=${set.captureSetId}&captureId=${cartDesktop.captureId}`),
+      projectId, ['artifacts', cartDesktop.artifact!.id], deps,
+    ));
+    expect(tamperedArt.status).toBe(422);
+    expect((await tamperedArt.json()).error.code).toBe('artifact_integrity_mismatch');
+  });
+
+  it.skipIf(!configuredFrozenFixtureDir)(
+    'runs end-to-end M2 HTTP flow on verified frozen Cart and Checkout bundle',
+    async () => {
+      const frozenDir = configuredFrozenFixtureDir!;
+      vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', frozenDir);
+      const pages = await loadFrozenFixtures(frozenDir);
+      const imported = buildImportedProject({
+        projectName: 'Frozen ecommerce-bench M2 HTTP check',
+        pages: pages.map((p) => ({ filename: p.filename, routePath: '/' + p.filename, html: p.bytes.toString('utf8') })),
+      });
+      await projects.create(imported);
+      const fProjectId = imported.project.projectId;
+      const fRevisionId = imported.project.revision.revisionId;
+      const fCart = imported.project.revision.contentManifest.find((e) => e.filename === 'cart.html')!;
+      const fCheckout = imported.project.revision.contentManifest.find((e) => e.filename === 'checkout.html')!;
+
+      const fStore = new IntentCaptureStore(projects, path.join(root, 'intent'));
+      const fPolicy = new IntentPolicyStore(projects, fStore.directory);
+      const fManager = new IntentCaptureManager(projects, fStore);
+      const deps: IntentApiDependencies = { projects, captureStore: fStore, policyStore: fPolicy, captureManager: fManager };
+
+      const enqueue = await respond(() => handleIntentPost(
+        makeRequest('POST', `/api/projects/${fProjectId}/intent/capture-sets`, {
+          revisionId: fRevisionId,
+          idempotencyKey: 'frozen-m2-http-pair',
+          pageIds: [fCart.pageId, fCheckout.pageId],
+          stateId,
+          viewports,
+          renderMode: 'frozen_original_http',
+        }),
+        fProjectId, ['capture-sets'], deps,
+      ));
+      expect(enqueue.status).toBe(202);
+      const { captureSetId } = await enqueue.json();
+      await fManager.waitForIdle();
+
+      const readRes = await respond(() => handleIntentGet(
+        makeRequest('GET', `/api/projects/${fProjectId}/intent/capture-sets/${captureSetId}?revisionId=${fRevisionId}`),
+        fProjectId, ['capture-sets', captureSetId], deps,
+      ));
+      expect(readRes.status).toBe(200);
+      const readJson = await readRes.json();
+      expect(readJson.status).toBe('completed');
+      expect(readJson.summary.verified).toBe(4);
+      expect(JSON.stringify(readJson)).not.toContain(frozenDir);
+      expect(JSON.stringify(readJson)).not.toContain(root);
+
+      const evalRes = await respond(() => handleIntentGet(
+        makeRequest('GET', `/api/projects/${fProjectId}/intent/evaluations?revisionId=${fRevisionId}&captureSetId=${captureSetId}`),
+        fProjectId, ['evaluations'], deps,
+      ));
+      expect(evalRes.status).toBe(200);
+      const evalJson = await evalRes.json();
+      for (const vp of evalJson.viewports) {
+        expect(vp.observed.outcome).toBe('equal');
+        expect(vp.observed.matchingColor).toBe('#9E3F1C');
+        const cartObs = vp.observed.slots.find((s: { route: string }) => s.route === '/cart.html');
+        const checkoutObs = vp.observed.slots.find((s: { route: string }) => s.route === '/checkout.html');
+        expect(cartObs.classification.workflowAction).toBe('navigate_to_checkout');
+        expect(checkoutObs.classification.workflowAction).toBe('submit_test_reservation');
+        const imgRes = await respond(() => handleIntentGet(
+          makeRequest('GET', cartObs.artifact.href),
+          fProjectId,
+          ['artifacts', cartObs.artifact.id],
+          deps,
+        ));
+        expect(imgRes.status).toBe(200);
+        expect(imgRes.headers.get('content-type')).toBe('image/png');
+      }
+    },
+    60000,
+  );
+});
