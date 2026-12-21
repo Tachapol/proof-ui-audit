@@ -1,14 +1,48 @@
 import { linkSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { ProjectStore, type ProjectSnapshot } from '../backend/store';
 import { CaptureSetSchema, ScopeSchema, SetIdSchema, slotKey, type CaptureSet, type Observation, type Slot } from './contract';
+import type { IntegrityFailure } from './policy-contract';
 import { fixtureRoute, manifest, sha256 } from './fixtures';
 import { normalizeBackground } from './capture';
 
 type Scope = z.infer<typeof ScopeSchema>;
 type SourceManifest = Pick<typeof manifest, 'bundleSha256' | 'pages'>;
+
+export type IntentStoreErrorCode =
+  | 'not_found'
+  | 'artifact_integrity_mismatch'
+  | 'capture_identity_mismatch';
+
+export class IntentStoreError extends Error {
+  constructor(readonly code: IntentStoreErrorCode, message: string) {
+    super(message);
+  }
+}
+
+export type InspectedCaptureSet = {
+  set: CaptureSet;
+  observations: Observation[];
+  integrityFailures: IntegrityFailure[];
+};
+
+export type VerifiedArtifactRead = {
+  bytes: Buffer;
+  mimeType: 'image/png';
+  sha256: string;
+  byteLength: number;
+  width: number;
+  height: number;
+};
+
+const CaptureIdCheckSchema = z.string().regex(/^cap_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+const ArtifactIdCheckSchema = z.string().regex(/^art_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+function isEnoent(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+}
 
 export const observationIdentity = (captureId: string, key: string | undefined) =>
   'obs_' + sha256(JSON.stringify([captureId, key ?? null, 'background-color']));
@@ -49,14 +83,8 @@ export function validateRevisionSlot(snapshot: ProjectSnapshot, scope: Scope, sl
   }
 }
 
-function validateSet(set: CaptureSet, snapshot: ProjectSnapshot, trusted: SourceManifest) {
+function validateSetInvariants(set: CaptureSet, slots: Map<string, Slot>, trusted: SourceManifest) {
   if (set.bundleSha256 !== trusted.bundleSha256) throw new Error('Frozen bundle identity mismatch.');
-  const slots = new Map<string, Slot>();
-  for (const slot of set.slots) {
-    if (slots.has(slotKey(slot))) throw new Error('Duplicate capture slot.');
-    validateRevisionSlot(snapshot, set, slot, trusted);
-    slots.set(slotKey(slot), slot);
-  }
   const captures = new Set<string>();
   const artifacts = new Set<string>();
   const environments = new Set(set.observations.flatMap(o => o.renderEnvironment ? [o.renderEnvironment.version] : []));
@@ -100,6 +128,37 @@ function validateSet(set: CaptureSet, snapshot: ProjectSnapshot, trusted: Source
   }
   if (slots.size) throw new Error('Missing declared capture slot results.');
   return artifacts;
+}
+
+function validateSet(set: CaptureSet, snapshot: ProjectSnapshot, trusted: SourceManifest) {
+  if (set.bundleSha256 !== trusted.bundleSha256) throw new Error('Frozen bundle identity mismatch.');
+  const slots = new Map<string, Slot>();
+  for (const slot of set.slots) {
+    if (slots.has(slotKey(slot))) throw new Error('Duplicate capture slot.');
+    validateRevisionSlot(snapshot, set, slot, trusted);
+    slots.set(slotKey(slot), slot);
+  }
+  return validateSetInvariants(set, slots, trusted);
+}
+
+function validateHistoricalSet(set: CaptureSet, snapshot: ProjectSnapshot, trusted: SourceManifest) {
+  if (snapshot.project.projectId !== set.projectId) {
+    throw new Error('Capture identity mismatch: project ownership.');
+  }
+  if (snapshot.project.revision.revisionId === set.revisionId) {
+    return validateSet(set, snapshot, trusted);
+  }
+  if (set.bundleSha256 !== trusted.bundleSha256) throw new Error('Frozen bundle identity mismatch.');
+  const slots = new Map<string, Slot>();
+  for (const slot of set.slots) {
+    if (slots.has(slotKey(slot))) throw new Error('Duplicate capture slot.');
+    const fixture = trusted.pages.find(p => p.filename === slot.filename);
+    if (!fixture || fixture.sha256 !== slot.sourceContentSha256) {
+      throw new Error('Capture identity mismatch: historical slot does not match trusted manifest.');
+    }
+    slots.set(slotKey(slot), slot);
+  }
+  return validateSetInvariants(set, slots, trusted);
 }
 
 async function syncDirectory(directory: string) {
@@ -180,6 +239,247 @@ export class IntentCaptureStore {
         Math.min(set.screenshotLimitBytes, o.artifact.byteLength)), set.screenshotLimitBytes);
     }
     return set;
+  }
+
+  async listCaptureSetIds(input: Scope): Promise<string[]> {
+    const scope = ScopeSchema.parse(input);
+    let scopeDir: string;
+    try {
+      scopeDir = await this.scopeDirectory(scope, false);
+    } catch (error) {
+      if (isEnoent(error)) return [];
+      throw error;
+    }
+    let entries: string[];
+    try {
+      entries = await readdir(scopeDir);
+    } catch (error) {
+      if (isEnoent(error)) return [];
+      throw error;
+    }
+    const found: string[] = [];
+    for (const entry of entries.sort()) {
+      if (!SetIdSchema.safeParse(entry).success) continue;
+      const receiptPath = path.join(scopeDir, entry, 'receipt.json');
+      try {
+        if ((await lstat(receiptPath)).isFile()) found.push(entry);
+      } catch (error) {
+        if (!isEnoent(error)) throw error;
+      }
+    }
+    return found;
+  }
+
+  async inspect(input: Scope, id: string): Promise<InspectedCaptureSet> {
+    const scope = ScopeSchema.parse(input);
+    const setId = SetIdSchema.parse(id);
+    const snapshot = await this.projects.read(scope.projectId);
+    let scopeDir: string;
+    try {
+      scopeDir = await this.scopeDirectory(scope, false);
+    } catch (error) {
+      if (isEnoent(error)) throw new IntentStoreError('not_found', 'Capture set does not exist.');
+      throw new IntentStoreError('artifact_integrity_mismatch', 'Capture storage path is invalid.');
+    }
+    const directory = path.join(scopeDir, setId);
+    try {
+      const dirStat = await lstat(directory);
+      if (!dirStat.isDirectory()) {
+        throw new IntentStoreError('artifact_integrity_mismatch', 'Capture set directory is not a regular directory.');
+      }
+    } catch (error) {
+      if (error instanceof IntentStoreError) throw error;
+      if (isEnoent(error)) throw new IntentStoreError('not_found', 'Capture set does not exist.');
+      throw new IntentStoreError('artifact_integrity_mismatch', 'Capture set directory could not be read.');
+    }
+    let set: CaptureSet;
+    try {
+      const raw = await readRegularFile(path.join(directory, 'receipt.json'), 256_000);
+      set = CaptureSetSchema.parse(JSON.parse(raw.toString('utf8')));
+    } catch (error) {
+      if (isEnoent(error)) throw new IntentStoreError('not_found', 'Capture set receipt does not exist.');
+      throw new IntentStoreError('artifact_integrity_mismatch', 'Capture set receipt is missing or corrupted.');
+    }
+    if (set.projectId !== scope.projectId || set.revisionId !== scope.revisionId || set.captureSetId !== setId) {
+      throw new IntentStoreError('capture_identity_mismatch', 'Receipt ownership does not match the requested scope.');
+    }
+    try {
+      validateHistoricalSet(set, snapshot, this.trustedManifest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Capture identity mismatch.';
+      throw new IntentStoreError('capture_identity_mismatch', message);
+    }
+
+    const realSetDir = await realpath(directory);
+    const observations: Observation[] = [];
+    const integrityFailures: IntegrityFailure[] = [];
+
+    for (const o of set.observations) {
+      if (!o.artifact) {
+        observations.push(o);
+        continue;
+      }
+      try {
+        const child = path.join(directory, o.captureId);
+        const childStat = await lstat(child);
+        if (!childStat.isDirectory()) throw new Error('Capture artifact directory is invalid.');
+        const file = path.join(child, o.artifact.id + '.png');
+        const fileStat = await lstat(file);
+        if (!fileStat.isFile()) throw new Error('Capture artifact is not a regular file.');
+        const realFile = await realpath(file);
+        if (!realFile.startsWith(realSetDir + path.sep)) {
+          throw new Error('Capture artifact path escapes capture directory.');
+        }
+        const maxAllowed = Math.min(set.screenshotLimitBytes, o.artifact.byteLength);
+        const bytes = await readRegularFile(file, maxAllowed);
+        verifyArtifact(o, bytes, set.screenshotLimitBytes);
+        observations.push(o);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'Artifact integrity verification failed.';
+        integrityFailures.push({
+          captureId: o.captureId,
+          observationId: o.observationId,
+          artifactId: o.artifact.id,
+          code: 'artifact_integrity_mismatch',
+          detail,
+        });
+        observations.push({
+          ...o,
+          evaluationStatus: 'not_evaluated',
+          artifact: null,
+          color: o.color
+            ? { property: 'background-color', computed: o.color.computed, normalized: null }
+            : null,
+          reason: { code: 'artifact_integrity_mismatch', detail },
+        });
+      }
+    }
+
+    return { set, observations, integrityFailures };
+  }
+
+  async readArtifact(
+    input: Scope,
+    captureSetId: string,
+    captureId: string,
+    artifactId: string,
+  ): Promise<VerifiedArtifactRead> {
+    const scope = ScopeSchema.parse(input);
+    const setId = SetIdSchema.parse(captureSetId);
+    const capId = CaptureIdCheckSchema.parse(captureId);
+    const artId = ArtifactIdCheckSchema.parse(artifactId);
+
+    const snapshot = await this.projects.read(scope.projectId);
+    let scopeDir: string;
+    try {
+      scopeDir = await this.scopeDirectory(scope, false);
+    } catch (error) {
+      if (isEnoent(error)) throw new IntentStoreError('not_found', 'Artifact does not exist.');
+      throw new IntentStoreError('artifact_integrity_mismatch', 'Capture storage path is invalid.');
+    }
+    const directory = path.join(scopeDir, setId);
+    let set: CaptureSet;
+    try {
+      const dirStat = await lstat(directory);
+      if (!dirStat.isDirectory()) throw new IntentStoreError('artifact_integrity_mismatch', 'Capture directory is invalid.');
+      const raw = await readRegularFile(path.join(directory, 'receipt.json'), 256_000);
+      set = CaptureSetSchema.parse(JSON.parse(raw.toString('utf8')));
+    } catch (error) {
+      if (error instanceof IntentStoreError) throw error;
+      if (isEnoent(error)) throw new IntentStoreError('not_found', 'Capture set does not exist.');
+      throw new IntentStoreError('artifact_integrity_mismatch', 'Capture set receipt is corrupted.');
+    }
+    if (set.projectId !== scope.projectId || set.revisionId !== scope.revisionId || set.captureSetId !== setId) {
+      throw new IntentStoreError('capture_identity_mismatch', 'Receipt ownership does not match the requested scope.');
+    }
+    try {
+      validateHistoricalSet(set, snapshot, this.trustedManifest);
+    } catch (error) {
+      throw new IntentStoreError('capture_identity_mismatch', error instanceof Error ? error.message : 'Capture identity mismatch.');
+    }
+
+    const observation = set.observations.find(
+      (o) => o.captureId === capId && o.artifact?.id === artId,
+    );
+    if (!observation || !observation.artifact) {
+      throw new IntentStoreError('not_found', 'Artifact does not exist in the specified capture scope.');
+    }
+
+    try {
+      const realSetDir = await realpath(directory);
+      const child = path.join(directory, capId);
+      const childStat = await lstat(child);
+      if (!childStat.isDirectory()) throw new Error('Artifact capture directory is invalid.');
+      const file = path.join(child, artId + '.png');
+      const fileStat = await lstat(file);
+      if (!fileStat.isFile()) throw new Error('Artifact is not a regular file.');
+      const realFile = await realpath(file);
+      if (!realFile.startsWith(realSetDir + path.sep)) {
+        throw new Error('Artifact path escapes capture directory.');
+      }
+      const maxAllowed = Math.min(set.screenshotLimitBytes, observation.artifact.byteLength);
+      const bytes = await readRegularFile(file, maxAllowed);
+      verifyArtifact(observation, bytes, set.screenshotLimitBytes);
+      return {
+        bytes,
+        mimeType: 'image/png',
+        sha256: observation.artifact.sha256,
+        byteLength: observation.artifact.byteLength,
+        width: observation.artifact.width,
+        height: observation.artifact.height,
+      };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Artifact integrity verification failed.';
+      throw new IntentStoreError('artifact_integrity_mismatch', detail);
+    }
+  }
+
+  async cleanupStaging(
+    input: Scope,
+    activeCaptureSetIds: ReadonlySet<string> = new Set(),
+  ): Promise<{ removed: string[] }> {
+    const scope = ScopeSchema.parse(input);
+    let scopeDir: string;
+    try {
+      scopeDir = await this.scopeDirectory(scope, false);
+    } catch (error) {
+      if (isEnoent(error)) return { removed: [] };
+      throw error;
+    }
+    let entries: string[];
+    try {
+      entries = await readdir(scopeDir);
+    } catch (error) {
+      if (isEnoent(error)) return { removed: [] };
+      throw error;
+    }
+    const removed: string[] = [];
+    for (const entry of entries.sort()) {
+      const fullPath = path.join(scopeDir, entry);
+      const stat = await lstat(fullPath).catch((error: unknown) => {
+        if (isEnoent(error)) return null;
+        throw error;
+      });
+      if (!stat) continue;
+      if (stat.isFile() && entry.endsWith('.tmp')) {
+        await unlink(fullPath);
+        removed.push(entry);
+        continue;
+      }
+      if (stat.isDirectory() && !activeCaptureSetIds.has(entry)) {
+        const receiptExists = await lstat(path.join(fullPath, 'receipt.json'))
+          .then((s) => s.isFile())
+          .catch((error: unknown) => {
+            if (isEnoent(error)) return false;
+            throw error;
+          });
+        if (!receiptExists) {
+          await rm(fullPath, { recursive: true, force: true });
+          removed.push(entry);
+        }
+      }
+    }
+    return { removed };
   }
 
   private async scopeDirectory(input: Scope, create: boolean) {
