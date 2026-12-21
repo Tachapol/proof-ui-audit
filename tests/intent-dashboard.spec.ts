@@ -333,8 +333,8 @@ test('renders separated observed/inferred/M4-gated sections, tokens, states, and
   await expect(page.getByText('Policy governance gated on M4')).toBeVisible();
 
   // Comparison cards show Observed Match on desktop and Observed Difference — Review on mobile.
-  await expect(page.getByText('Observed Match')).toBeVisible();
-  await expect(page.getByText('Observed Difference — Review')).toBeVisible();
+  await expect(page.getByText('Observed Match', { exact: true })).toBeVisible();
+  await expect(page.getByText('Observed Difference — Review', { exact: true })).toBeVisible();
   await expect(page.getByText('Excluded Non-Cohort Controls (1)')).toBeVisible();
   await expect(page.getByText('ambiguous_primary_cta')).toBeVisible();
   await expect(page.getByText('unsupported_background')).toBeVisible();
@@ -369,12 +369,12 @@ test('supports viewport, page, and pinned revision filtering including empty sta
   await routeDefaultApi(page, fixtures, seenMutations);
 
   await page.goto('/intent');
-  await expect(page.getByText('Observed Match')).toBeVisible();
+  await expect(page.getByText('Observed Match', { exact: true })).toBeVisible();
 
   // Viewport filter to mobile hides desktop card.
   await page.getByRole('button', { name: '320×640' }).click();
-  await expect(page.getByText('Observed Difference — Review')).toBeVisible();
-  await expect(page.getByText('Observed Match')).toHaveCount(0);
+  await expect(page.getByText('Observed Difference — Review', { exact: true })).toBeVisible();
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
 
   // Page filter narrows observations.
   await page.getByRole('button', { name: 'All viewports' }).click();
@@ -385,7 +385,7 @@ test('supports viewport, page, and pinned revision filtering including empty sta
   await page.getByLabel('Pinned Revision ID').fill(REV_EMPTY);
   await page.getByRole('button', { name: 'Apply' }).click();
   await expect(page.getByText('No capture sets for this revision')).toBeVisible();
-  await expect(page.getByText('Observed Match')).toHaveCount(0);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
 });
 
 test('T17: ignores delayed superseded response when switching capture sets', async ({ page }) => {
@@ -411,7 +411,7 @@ test('T17: ignores delayed superseded response when switching capture sets', asy
   releaseSetA();
   await page.waitForTimeout(200);
   await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
-  await expect(page.getByText('Observed Match')).toHaveCount(0);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
 });
 
 test('displays per-slot integrity failure banner and fits cleanly on 320px mobile viewport', async ({ page }) => {
