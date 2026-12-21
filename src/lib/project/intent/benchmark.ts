@@ -6,7 +6,7 @@ import { buildImportedProject } from '../backend/import';
 import { ProjectStore } from '../backend/store';
 import { capturePrimaryCta, unavailable, type CaptureMeasurement, type CtaRule } from './capture';
 import {
-  contractVersion, defaultScreenshotLimit, extractorVersion, ScopeSchema,
+  contractVersion, defaultScreenshotLimit, extractorVersion, ScopeSchema, SetIdSchema,
   StateDefinitionSchema, stateDefinition, stateId, viewports, type CaptureSet, type Observation, type Slot,
 } from './contract';
 import { fixtureRoute, loadFrozenFixtures, manifest, sha256, type FrozenPage } from './fixtures';
@@ -149,7 +149,9 @@ async function measureSlot(browser: Browser, server: Awaited<ReturnType<typeof s
 }
 
 type Scope = { projectId: string; revisionId: string };
-type Request = { mode: 'pair'; scope?: Scope } | { mode: 'all'; scope: Scope; verifiedPairCaptureSetId: string };
+type Request =
+  | { mode: 'pair'; scope?: Scope; captureSetId?: string }
+  | { mode: 'all'; scope: Scope; verifiedPairCaptureSetId: string; captureSetId?: string };
 
 export function screenshotLimit(value = process.env.PROOFUI_INTENT_MAX_SCREENSHOT_BYTES) {
   const limit = value === undefined ? defaultScreenshotLimit : Number(value);
@@ -193,7 +195,7 @@ export async function runFrozenCapture(request: Request, projects: ProjectStore,
     }
   }
   const slots = request.mode === 'pair' ? pairSlots : allSlots;
-  const captureSetId = 'set_' + randomUUID();
+  const captureSetId = request.captureSetId ? SetIdSchema.parse(request.captureSetId) : 'set_' + randomUUID();
   const observations: Observation[] = [];
   const blobs = new Map<string, Buffer>();
   const server = await startFixtureServer(pages);

@@ -6,6 +6,7 @@ import { json, parse, parseBody, respond } from '@/lib/project/backend/http';
 import { auditSelection, cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath, pageAuditResult } from '@/lib/project/backend/jobs';
 import { ProjectStore } from '@/lib/project/backend/store';
 import { jobAvailability, workerHealth } from '@/lib/project/backend/worker-health';
+import { handleIntentGet, handleIntentPost } from '@/lib/project/intent/api';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,7 @@ function notFound(): never {
   throw new ProjectApiError('not_found', 'Project resource does not exist.');
 }
 
-export function GET(_request: Request, context: RouteContext) {
+export function GET(request: Request, context: RouteContext) {
   return respond(async () => {
     const store = new ProjectStore();
     const parts = (await context.params).parts ?? [];
@@ -35,7 +36,11 @@ export function GET(_request: Request, context: RouteContext) {
     if (parts.length === 1 && parts[0] === 'worker') return json({ worker: workerHealth() });
 
     const [id, resource, jobParam, action, pageParam] = parts;
-    const snapshot = await store.read(parse(ProjectIdSchema, id));
+    const projectId = parse(ProjectIdSchema, id);
+    if (parts.length >= 2 && resource === 'intent') {
+      return handleIntentGet(request, projectId, parts.slice(2));
+    }
+    const snapshot = await store.read(projectId);
     if (parts.length === 1) return json({ project: snapshot.project, auditSelection: auditSelection(snapshot) });
     if (parts.length === 2 && resource === 'graph') return json({ graph: snapshot.project.graph });
     if (resource !== 'jobs' || (parts.length !== 3 && !(parts.length === 5 && action === 'results'))) {
@@ -64,8 +69,11 @@ export function POST(request: Request, context: RouteContext) {
     }
 
     const [id, resource, jobParam, action] = parts;
-    if (resource !== 'jobs') return notFound();
     const projectId = parse(ProjectIdSchema, id);
+    if (parts.length >= 2 && resource === 'intent') {
+      return handleIntentPost(request, projectId, parts.slice(2));
+    }
+    if (resource !== 'jobs') return notFound();
     if (parts.length === 2) {
       if (!projectAuditOrigin()) throw new ProjectApiError('worker_disabled', 'Project audit worker is disabled.');
       const input = await parseBody(request, StartAuditSchema, 16 * 1024);

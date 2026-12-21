@@ -37,11 +37,17 @@ export const StartAuditSchema = z.object({
 
 const errors = {
   invalid_request: 400,
+  unauthorized: 401,
   not_found: 404,
   conflict: 409,
   active_job_conflict: 409,
+  active_capture_conflict: 409,
   payload_too_large: 413,
+  artifact_integrity_mismatch: 422,
+  capture_identity_mismatch: 422,
   worker_disabled: 503,
+  frozen_fixture_unavailable: 503,
+  frozen_fixture_integrity_mismatch: 503,
 } as const;
 
 export class ProjectApiError extends Error {
@@ -51,6 +57,8 @@ export class ProjectApiError extends Error {
     readonly code: keyof typeof errors,
     message: string,
     readonly activeJob?: { jobId: string; revisionId: string; url: string },
+    readonly details?: Record<string, unknown>,
+    readonly location?: string,
   ) {
     super(message);
     this.status = errors[code];

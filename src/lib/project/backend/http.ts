@@ -15,8 +15,9 @@ export async function respond(run: () => Promise<Response>) {
       return json({ error: {
         code: error.code,
         message: error.message,
+        ...(error.details ?? {}),
         ...(error.activeJob && { activeJobId: error.activeJob.jobId, revisionId: error.activeJob.revisionId }),
-      } }, error.status, error.activeJob?.url);
+      } }, error.status, error.location ?? error.activeJob?.url);
     }
     console.error('Project API failure', error);
     return json({ error: { code: 'internal_error', message: 'Project operation failed.' } }, 500);
