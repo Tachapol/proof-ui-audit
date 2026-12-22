@@ -18,13 +18,19 @@ export function ScreenshotInspectorDialog({
 }: ScreenshotInspectorDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const artifact = observation?.artifact ?? null;
+  const scopeKey = observation
+    ? `${observation.projectId}:${observation.revisionId}:${observation.captureSetId}:${observation.captureId}:${observation.observationId}:${artifact?.id ?? 'none'}`
+    : '';
+  const scopeKeyRef = useRef(scopeKey);
   const [showOverlay, setShowOverlay] = useState(true);
   const [imageError, setImageError] = useState(false);
 
   useEffect(() => {
+    scopeKeyRef.current = scopeKey;
     setImageError(false);
     setShowOverlay(true);
-  }, [observation?.observationId]);
+  }, [scopeKey]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -79,8 +85,19 @@ export function ScreenshotInspectorDialog({
     };
   }, [onClose]);
 
-  const artifact = observation?.artifact ?? null;
-  const safeHref = artifact && isSafeArtifactHref(artifact.href) ? artifact.href : null;
+  const safeHref =
+    observation &&
+    artifact &&
+    artifact.captureId === observation.captureId &&
+    isSafeArtifactHref(artifact.href, {
+      projectId: observation.projectId,
+      revisionId: observation.revisionId,
+      captureSetId: observation.captureSetId,
+      captureId: observation.captureId,
+      artifactId: artifact.id,
+    })
+      ? artifact.href
+      : null;
   const bounds = observation?.element?.bounds ?? null;
 
   return (
@@ -152,13 +169,22 @@ export function ScreenshotInspectorDialog({
             {safeHref && artifact && !imageError ? (
               <div className={styles.dialogStage}>
                 <AnnotatedScreenshot
+                  key={scopeKey}
+                  scopeKey={scopeKey}
+                  captureSetId={observation.captureSetId}
+                  captureId={observation.captureId}
+                  artifactId={artifact.id}
                   src={safeHref}
                   alt={`Captured ${observation.viewport.width}x${observation.viewport.height} viewport for ${observation.route} showing ${observation.element?.accessibleName ?? 'CTA evidence'}`}
                   artifact={artifact}
                   bounds={bounds}
                   showOverlay={showOverlay}
                   maxHeightCss="min(52dvh, 460px)"
-                  onError={() => setImageError(true)}
+                  onError={() => {
+                    if (scopeKeyRef.current === scopeKey) {
+                      setImageError(true);
+                    }
+                  }}
                 />
               </div>
             ) : (

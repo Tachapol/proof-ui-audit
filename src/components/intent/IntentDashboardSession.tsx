@@ -134,6 +134,7 @@ export function IntentDashboardSession({
       !state.selectedRevisionId ||
       !state.selectedCaptureSetId
     ) {
+      detailSeqRef.current++;
       return;
     }
     const controller = new AbortController();
@@ -212,6 +213,18 @@ export function IntentDashboardSession({
     [state.projects],
   );
 
+  const handleApplyRevision = useCallback(
+    (revisionId: string) => {
+      const trimmed = revisionId.trim();
+      if (!trimmed) return;
+      dispatch({ type: 'apply_revision', revisionId: trimmed });
+      if (trimmed === state.selectedRevisionId) {
+        setRefreshNonce((n) => n + 1);
+      }
+    },
+    [state.selectedRevisionId],
+  );
+
   const handleRefresh = useCallback(() => {
     setRefreshNonce((n) => n + 1);
   }, []);
@@ -221,7 +234,7 @@ export function IntentDashboardSession({
       state={state}
       onSelectProject={handleSelectProject}
       onRevisionInputChange={(value) => dispatch({ type: 'set_revision_input', value })}
-      onApplyRevision={(revisionId) => dispatch({ type: 'apply_revision', revisionId })}
+      onApplyRevision={handleApplyRevision}
       onSelectCaptureSet={(captureSetId) =>
         dispatch({ type: 'select_capture_set', captureSetId })
       }

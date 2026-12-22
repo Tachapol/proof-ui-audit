@@ -1,3 +1,4 @@
+import { isArtifactBoundToObservation, isObservationBoundToScope } from './api';
 import type {
   ApiCaptureSetResponse,
   ApiObservation,
@@ -25,6 +26,7 @@ export interface IntentDashboardState {
   captureSetsSeq: number;
 
   selectedCaptureSetId: string;
+  captureSetPinned: boolean;
 
   detailStatus: 'idle' | 'loading' | 'ready' | 'error';
   detailError: string | null;
@@ -92,12 +94,14 @@ export function createInitialIntentDashboardState(initial?: {
   viewportFilter?: ViewportFilter;
   pageFilter?: string;
 }): IntentDashboardState {
-  const revision = initial?.revisionId ?? '';
+  const projectId = initial?.projectId?.trim() ?? '';
+  const revision = initial?.revisionId?.trim() ?? '';
+  const captureSetId = initial?.captureSetId?.trim() ?? '';
   return {
     projects: [],
     projectsStatus: 'idle',
     projectsError: null,
-    selectedProjectId: initial?.projectId ?? '',
+    selectedProjectId: projectId,
     selectedRevisionId: revision,
     revisionInput: revision,
     captureSets: [],
@@ -105,7 +109,8 @@ export function createInitialIntentDashboardState(initial?: {
     captureSetsError: null,
     captureSetsErrorCode: null,
     captureSetsSeq: 0,
-    selectedCaptureSetId: initial?.captureSetId ?? '',
+    selectedCaptureSetId: captureSetId,
+    captureSetPinned: captureSetId.length > 0,
     detailStatus: 'idle',
     detailError: null,
     detailErrorCode: null,
@@ -152,6 +157,12 @@ export function intentDashboardReducer(
       };
 
     case 'select_project':
+      if (
+        action.projectId === state.selectedProjectId &&
+        action.revisionId === state.selectedRevisionId
+      ) {
+        return state;
+      }
       return {
         ...state,
         selectedProjectId: action.projectId,
@@ -162,6 +173,7 @@ export function intentDashboardReducer(
         captureSetsError: null,
         captureSetsErrorCode: null,
         selectedCaptureSetId: '',
+        captureSetPinned: false,
         detailStatus: 'idle',
         detailError: null,
         detailErrorCode: null,
@@ -175,6 +187,12 @@ export function intentDashboardReducer(
 
     case 'apply_revision': {
       const trimmed = action.revisionId.trim();
+      if (trimmed === state.selectedRevisionId) {
+        return {
+          ...state,
+          revisionInput: trimmed,
+        };
+      }
       return {
         ...state,
         selectedRevisionId: trimmed,
@@ -184,6 +202,7 @@ export function intentDashboardReducer(
         captureSetsError: null,
         captureSetsErrorCode: null,
         selectedCaptureSetId: '',
+        captureSetPinned: false,
         detailStatus: 'idle',
         detailError: null,
         detailErrorCode: null,
@@ -210,6 +229,50 @@ export function intentDashboardReducer(
       ) {
         return state;
       }
+      const listMatchesScope = action.captureSets.every(
+        (item) =>
+          item.projectId === state.selectedProjectId &&
+          item.revisionId === state.selectedRevisionId,
+      );
+      if (!listMatchesScope) {
+        return {
+          ...state,
+          captureSets: [],
+          captureSetsState: 'error',
+          captureSetsError:
+            'Capture set list response did not match the selected project and revision.',
+          captureSetsErrorCode: 'response_scope_mismatch',
+        };
+      }
+
+      if (state.selectedCaptureSetId) {
+        const presentInList = action.captureSets.some(
+          (item) => item.captureSetId === state.selectedCaptureSetId,
+        );
+        const listState = action.captureSets.length === 0 ? 'empty' : 'available';
+        if (!presentInList && state.detailStatus === 'ready') {
+          return {
+            ...state,
+            captureSets: action.captureSets,
+            captureSetsState: listState,
+            captureSetsError: null,
+            captureSetsErrorCode: null,
+            detailStatus: 'error',
+            detailError: `Pinned capture set ${state.selectedCaptureSetId} is no longer available for revision ${state.selectedRevisionId}.`,
+            detailErrorCode: 'not_found',
+            captureSet: null,
+            evaluation: null,
+          };
+        }
+        return {
+          ...state,
+          captureSets: action.captureSets,
+          captureSetsState: listState,
+          captureSetsError: null,
+          captureSetsErrorCode: null,
+        };
+      }
+
       if (action.captureSets.length === 0) {
         return {
           ...state,
@@ -218,6 +281,7 @@ export function intentDashboardReducer(
           captureSetsError: null,
           captureSetsErrorCode: null,
           selectedCaptureSetId: '',
+          captureSetPinned: false,
           detailStatus: 'idle',
           detailError: null,
           detailErrorCode: null,
@@ -226,29 +290,20 @@ export function intentDashboardReducer(
           pageFilter: 'all',
         };
       }
-      const keepsSelection = action.captureSets.some(
-        (item) => item.captureSetId === state.selectedCaptureSetId,
-      );
-      const nextSelectedId = keepsSelection
-        ? state.selectedCaptureSetId
-        : action.captureSets[0].captureSetId;
       return {
         ...state,
         captureSets: action.captureSets,
         captureSetsState: 'available',
         captureSetsError: null,
         captureSetsErrorCode: null,
-        selectedCaptureSetId: nextSelectedId,
-        ...(keepsSelection
-          ? {}
-          : {
-              detailStatus: 'idle' as const,
-              detailError: null,
-              detailErrorCode: null,
-              captureSet: null,
-              evaluation: null,
-              pageFilter: 'all',
-            }),
+        selectedCaptureSetId: action.captureSets[0].captureSetId,
+        captureSetPinned: false,
+        detailStatus: 'idle',
+        detailError: null,
+        detailErrorCode: null,
+        captureSet: null,
+        evaluation: null,
+        pageFilter: 'all',
       };
     }
 
@@ -266,19 +321,26 @@ export function intentDashboardReducer(
         captureSetsState: 'error',
         captureSetsError: action.error,
         captureSetsErrorCode: action.code ?? null,
-        detailStatus: 'idle',
-        detailError: null,
-        detailErrorCode: null,
-        captureSet: null,
-        evaluation: null,
+        ...(state.selectedCaptureSetId
+          ? {}
+          : {
+              detailStatus: 'idle' as const,
+              detailError: null,
+              detailErrorCode: null,
+              captureSet: null,
+              evaluation: null,
+            }),
       };
     }
 
     case 'select_capture_set':
-      if (action.captureSetId === state.selectedCaptureSetId) return state;
+      if (action.captureSetId === state.selectedCaptureSetId && state.captureSetPinned) {
+        return state;
+      }
       return {
         ...state,
         selectedCaptureSetId: action.captureSetId,
+        captureSetPinned: action.captureSetId.length > 0,
         detailStatus: 'idle',
         detailError: null,
         detailErrorCode: null,
@@ -306,6 +368,43 @@ export function intentDashboardReducer(
         action.captureSetId !== state.selectedCaptureSetId
       ) {
         return state;
+      }
+      const expectedScope = {
+        projectId: state.selectedProjectId,
+        revisionId: state.selectedRevisionId,
+        captureSetId: state.selectedCaptureSetId,
+      };
+      const detailMatchesScope =
+        action.captureSet.projectId === expectedScope.projectId &&
+        action.captureSet.revisionId === expectedScope.revisionId &&
+        action.captureSet.captureSetId === expectedScope.captureSetId &&
+        action.captureSet.observations.every(
+          (obs) => isObservationBoundToScope(obs, expectedScope) && isArtifactBoundToObservation(obs),
+        );
+      const evaluationMatchesScope =
+        action.evaluation === null ||
+        (action.evaluation.projectId === expectedScope.projectId &&
+          action.evaluation.revisionId === expectedScope.revisionId &&
+          action.evaluation.captureSetId === expectedScope.captureSetId &&
+          action.evaluation.policyVersion === null &&
+          action.evaluation.policyStatus === null &&
+          action.evaluation.viewports.every(
+            (vp) =>
+              vp.approved === null &&
+              vp.observed.slots.every(
+                (slot) =>
+                  isObservationBoundToScope(slot, expectedScope) && isArtifactBoundToObservation(slot),
+              ),
+          ));
+      if (!detailMatchesScope || !evaluationMatchesScope) {
+        return {
+          ...state,
+          detailStatus: 'error',
+          detailError: `Rejected mismatched evidence response for capture set ${state.selectedCaptureSetId}.`,
+          detailErrorCode: 'response_scope_mismatch',
+          captureSet: null,
+          evaluation: null,
+        };
       }
       return {
         ...state,
