@@ -70,6 +70,7 @@ type ActiveEntry = {
 };
 
 const managerGlobals = globalThis as typeof globalThis & {
+  proofuiIntentAdmission?: Promise<void>;
   proofuiIntentLedgerLocks?: Map<string, Promise<unknown>>;
   proofuiIntentActiveCaptures?: Map<string, ActiveEntry>;
 };
@@ -137,6 +138,17 @@ export class IntentCaptureManager {
   }
 
   async enqueueCaptureSet(
+    projectId: string,
+    request: CreateCaptureSetRequest,
+  ): Promise<{ created: boolean; record: CaptureRequestRecord; location: string }> {
+    // Hold admission through ledger publication and runner start, across managers.
+    const previous = managerGlobals.proofuiIntentAdmission ?? Promise.resolve();
+    const admission = previous.then(() => this.admitCaptureSet(projectId, request));
+    managerGlobals.proofuiIntentAdmission = admission.then(() => undefined, () => undefined);
+    return admission;
+  }
+
+  private async admitCaptureSet(
     projectId: string,
     request: CreateCaptureSetRequest,
   ): Promise<{ created: boolean; record: CaptureRequestRecord; location: string }> {
@@ -338,49 +350,32 @@ export class IntentCaptureManager {
       error: null,
     };
 
-    const reserved = await this.updateLedger(validProjectId, (ledger) => {
-      const dupe = ledger.requests.find((r) => r.idempotencyKey === request.idempotencyKey);
-      if (dupe) {
-        if (dupe.requestScopeHash !== requestScopeHash) {
-          throw new ProjectApiError(
-            'conflict',
-            'Idempotency key was already used with a different capture scope.',
-          );
-        }
-        return { created: false as const, record: this.resolveLifecycle(dupe) };
-      }
-      const live = activeCaptures.values().next();
-      if (!live.done) {
-        const active = live.value;
-        throw new ProjectApiError(
-          'active_capture_conflict',
-          'Another intent capture session is already active.',
-          undefined,
-          { activeCaptureSetId: active.captureSetId, revisionId: active.revisionId },
-          captureSetLocation(active.projectId, active.revisionId, active.captureSetId),
-        );
-      }
-      ledger.requests.push(record);
-      activeCaptures.set(captureSetId, {
-        projectId: validProjectId,
-        revisionId: request.revisionId,
-        captureSetId,
-      });
-      return { created: true as const, record };
+    activeCaptures.set(captureSetId, {
+      projectId: validProjectId,
+      revisionId: request.revisionId,
+      captureSetId,
     });
-
-    if (reserved.created) {
-      const task = this.executeCapture(record).finally(() => {
-        activeCaptures.delete(captureSetId);
-        this.pending.delete(captureSetId);
+    try {
+      await this.updateLedger(validProjectId, (ledger) => {
+        ledger.requests.push(record);
       });
-      this.pending.set(captureSetId, task);
+    } catch (error) {
+      // If rename succeeded before the error, keep the ledger identity. Reads
+      // report the unstarted record as interrupted once its reservation is gone.
+      activeCaptures.delete(captureSetId);
+      throw error;
     }
 
+    const task = this.executeCapture(record).finally(() => {
+      activeCaptures.delete(captureSetId);
+      this.pending.delete(captureSetId);
+    });
+    this.pending.set(captureSetId, task);
+
     return {
-      created: reserved.created,
-      record: reserved.record,
-      location: captureSetLocation(validProjectId, reserved.record.revisionId, reserved.record.captureSetId),
+      created: true,
+      record,
+      location: captureSetLocation(validProjectId, record.revisionId, record.captureSetId),
     };
   }
 

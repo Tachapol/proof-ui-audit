@@ -346,6 +346,12 @@ export async function handleIntentPost(
 
     // 2. POST /intent/policy-decisions
     if (section === 'policy-decisions') {
+      if (process.env.PROOFUI_INTENT_POLICY_WRITES_ENABLED !== '1') {
+        throw new ProjectApiError(
+          'policy_writes_disabled',
+          'M4 policy writes are disabled. Use the read-only intent endpoints until the server operator authorizes M4 policy writes.',
+        );
+      }
       const actor = resolveActor(request);
       const input = await parseBody(request, PolicyDecisionRequestSchema, 64 * 1024);
       const decision = await deps.policyStore.recordDecision(projectId, input, actor, deps.captureStore);

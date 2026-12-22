@@ -38,6 +38,7 @@ export const StartAuditSchema = z.object({
 const errors = {
   invalid_request: 400,
   unauthorized: 401,
+  policy_writes_disabled: 403,
   not_found: 404,
   conflict: 409,
   active_job_conflict: 409,

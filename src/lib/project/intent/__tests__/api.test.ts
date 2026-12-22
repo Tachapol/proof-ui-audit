@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
@@ -10,13 +10,24 @@ import { enqueueAudit, ProjectAuditWorker } from '../../backend/jobs';
 import { buildImportedProject } from '../../backend/import';
 import { ProjectStore } from '../../backend/store';
 import { handleIntentGet, handleIntentPost, type IntentApiDependencies } from '../api';
-import { IntentCaptureManager } from '../capture-jobs';
+import { IntentCaptureManager, type CaptureRunner } from '../capture-jobs';
 import { contractVersion, extractorVersion, stateDefinition, stateId, viewports, type CaptureSet } from '../contract';
 import { fixtureRoute, FrozenFixtureError, loadFrozenFixtures, manifest, sha256 } from '../fixtures';
 import { IntentPolicyStore } from '../policy-store';
 import { IntentCaptureStore, observationIdentity } from '../store';
 
 const configuredFrozenFixtureDir = process.env.PROOFUI_FROZEN_FIXTURE_DIR;
+
+vi.mock(import('node:fs/promises'), async (importOriginal) => {
+  const fs = await importOriginal();
+  return { ...fs, open: vi.fn(fs.open), writeFile: vi.fn(fs.writeFile) };
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 function makeRequest(method: 'GET' | 'POST', urlPath: string, body?: unknown, headers?: Record<string, string>) {
   return new Request(`http://127.0.0.1:3123${urlPath}`, {
@@ -56,6 +67,7 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', '');
     vi.stubEnv('PROOFUI_INTENT_AUTH_TOKEN', '');
     vi.stubEnv('PROOFUI_INTENT_REVIEWER_ID', 'reviewer-m2');
+    vi.stubEnv('PROOFUI_INTENT_POLICY_WRITES_ENABLED', undefined);
 
     projects = new ProjectStore(path.join(root, 'projects'));
     const snapshot = buildImportedProject({
@@ -100,6 +112,8 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
   }, 20000);
 
   afterEach(async () => {
+    vi.mocked(open).mockReset();
+    vi.mocked(writeFile).mockReset();
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   });
@@ -318,6 +332,143 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     expect(interruptedJson.observations).toEqual([]);
   });
 
+  it.each(['temporary file write', 'directory sync after rename'])(
+    'recovers admission after a failed %s with concurrent submissions',
+    async (failure) => {
+      const realFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      const directory = path.join(captureStore.directory, projectId);
+      const ledgerPath = path.join(directory, 'capture-requests.json');
+      const faultReached = deferred<string>();
+      const releaseFault = deferred<void>();
+      const releaseRunner = deferred<void>();
+      const runner = vi.fn<CaptureRunner>(async (request) => {
+        await releaseRunner.promise;
+        return publishPair(request.captureSetId);
+      });
+      const loadFixtures = async () => {
+        const { htmlByPage } = await projects.read(projectId);
+        return trusted.pages.map((page) => ({
+          ...page,
+          bytes: Buffer.from(htmlByPage[page.filename === 'cart.html' ? cartPageId : checkoutPageId]),
+        }));
+      };
+      const manager = new IntentCaptureManager(projects, captureStore, runner, loadFixtures, undefined, trusted);
+      const deps = { projects, captureStore, policyStore, captureManager: manager };
+      const peer = new IntentCaptureManager(projects, captureStore, runner, loadFixtures, undefined, trusted);
+      const url = `/api/projects/${projectId}/intent/capture-sets`;
+      const key = 'capture-ledger-fault-key';
+      const recoveryKey = failure === 'temporary file write' ? key : 'capture-recovery-key';
+      const recoveryEntered = deferred<void>();
+      let recoveryCalls = 0;
+      const post = (idempotencyKey: string, captureManager = manager) => respond(() => handleIntentPost(
+        makeRequest('POST', url, {
+          revisionId, idempotencyKey, pageIds: [cartPageId, checkoutPageId], stateId, viewports,
+          renderMode: 'frozen_original_http',
+        }),
+        projectId, ['capture-sets'], { ...deps, captureManager },
+      ));
+      const injectedFailure = Object.assign(new Error('Injected ledger I/O failure'), { code: 'EIO' });
+      if (failure === 'temporary file write') {
+        vi.mocked(writeFile).mockImplementationOnce(async (file, data, options) => {
+          await realFs.writeFile(file, '{', options);
+          faultReached.resolve(JSON.parse(String(data)).requests[0].captureSetId);
+          await releaseFault.promise;
+          throw injectedFailure;
+        });
+      } else {
+        vi.mocked(open).mockImplementationOnce(async () => {
+          const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'));
+          faultReached.resolve(ledger.requests[0].captureSetId);
+          await releaseFault.promise;
+          throw injectedFailure;
+        });
+      }
+
+      const failed = post(key);
+      const failedSetId = await Promise.race([
+        faultReached.promise,
+        failed.then((response) => { throw new Error(`Admission returned ${response.status} before the injected fault.`); }),
+      ]);
+      for (const target of [manager, peer]) {
+        const enqueue = target.enqueueCaptureSet.bind(target);
+        vi.spyOn(target, 'enqueueCaptureSet').mockImplementation((id, request) => {
+          const admission = enqueue(id, request);
+          if (request.idempotencyKey === recoveryKey && ++recoveryCalls === 2) recoveryEntered.resolve();
+          return admission;
+        });
+      }
+      const recovery = [post(recoveryKey), post(recoveryKey, peer)];
+      const interruptedReplay = failure === 'directory sync after rename' ? post(key) : undefined;
+
+      try {
+        await recoveryEntered.promise;
+        releaseFault.resolve();
+        const failureResponse = await failed;
+        expect(failureResponse.status).toBe(500);
+        expect(failureResponse.headers.get('location')).toBeNull();
+        const [first, second] = await Promise.all(recovery);
+        expect([first.status, second.status].sort()).toEqual([200, 202]);
+        const admitted = await first.json();
+        expect((await second.json()).captureSetId).toBe(admitted.captureSetId);
+        expect(admitted.captureSetId).not.toBe(failedSetId);
+        expect([...manager.activeCaptureSetIds()]).toEqual([admitted.captureSetId]);
+
+        const contender = await post('distinct-capture-key', peer);
+        expect(contender.status).toBe(409);
+        expect(contender.headers.get('location')).toBe(first.headers.get('location'));
+        const records = await manager.listRequestRecords({ projectId, revisionId });
+        if (interruptedReplay) {
+          const replay = await interruptedReplay;
+          expect(replay.status).toBe(200);
+          expect(await replay.json()).toMatchObject({ captureSetId: failedSetId, status: 'interrupted' });
+          expect(records.find((item) => item.captureSetId === failedSetId)).toMatchObject({
+            status: 'interrupted', error: { code: 'capture_interrupted' },
+          });
+        } else {
+          expect(records.map((item) => item.captureSetId)).toEqual([admitted.captureSetId]);
+        }
+        releaseRunner.resolve();
+        await Promise.all([manager.waitForIdle(), peer.waitForIdle()]);
+        expect((await readdir(directory)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+        expect(runner).toHaveBeenCalledTimes(1);
+        expect(runner.mock.calls[0][0].captureSetId).toBe(admitted.captureSetId);
+        const replay = await post(recoveryKey);
+        expect(replay.status).toBe(200);
+        expect(await replay.json()).toMatchObject({ captureSetId: admitted.captureSetId, status: 'completed' });
+      } finally {
+        releaseFault.resolve();
+        releaseRunner.resolve();
+        await Promise.allSettled([...recovery, interruptedReplay, failed]);
+        await Promise.all([manager.waitForIdle(), peer.waitForIdle()]);
+      }
+    },
+  );
+
+  it.each([false, true])('denies policy writes by default with bearer token configured = %s', async (withToken) => {
+    const { set } = await publishPair();
+    const captureManager = new IntentCaptureManager(projects, captureStore);
+    const deps = { projects, captureStore, policyStore, captureManager };
+    const url = `/api/projects/${projectId}/intent/policy-decisions`;
+    const headers = withToken ? { Authorization: 'Bearer test-token' } : undefined;
+    if (withToken) vi.stubEnv('PROOFUI_INTENT_AUTH_TOKEN', 'test-token');
+    const denied = await respond(() => handleIntentPost(makeRequest('POST', url, {
+      action: 'keep_pending_review',
+      expectedPriorVersion: 0,
+      applicableRevisionIds: [revisionId],
+      evidenceRefs: [{
+        revisionId, captureSetId: set.captureSetId, observationIds: [set.observations[0].observationId],
+      }],
+      rationale: 'Keep pending until M4.',
+    }, headers), projectId, ['policy-decisions'], deps));
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get('cache-control')).toBe('no-store');
+    expect(await denied.json()).toMatchObject({ error: { code: 'policy_writes_disabled' } });
+    expect(await readdir(path.join(captureStore.directory, projectId))).not.toContain('policy');
+    const history = await callRoute('GET', [projectId, 'intent', 'policy-decisions']);
+    expect(history.status).toBe(200);
+    expect(await history.json()).toMatchObject({ latestVersion: 0, versions: [] });
+  });
+
   it('T09, T10, T13, T14, T15, L1: pins reads, handles tampered PNG per-slot, enforces auth, and isolates 36-metric re-audit', async () => {
     const manager = new IntentCaptureManager(projects, captureStore);
     const deps: IntentApiDependencies = { projects, captureStore, policyStore, captureManager: manager };
@@ -359,7 +510,8 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     ));
     expect(wrongCapture.status).toBe(404);
 
-    // Token auth check on POST /policy-decisions.
+    // Exercise the retained policy implementation only in this test.
+    vi.stubEnv('PROOFUI_INTENT_POLICY_WRITES_ENABLED', '1');
     vi.stubEnv('PROOFUI_INTENT_AUTH_TOKEN', 'secret-token');
     const unauth = await respond(() => handleIntentPost(
       makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {}),
@@ -405,6 +557,44 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     expect(v1.authMode).toBe('token_authenticated');
     expect(v1.decidedBy).toBe('reviewer-m2');
     expect(v1.constraintsOptimization).toBe(false);
+
+    const policyDir = path.join(captureStore.directory, projectId, 'policy');
+    const indexPath = path.join(policyDir, 'index.json');
+    const versionsDir = path.join(policyDir, 'versions');
+    const versionPath = path.join(versionsDir, 'v1.json');
+    const [indexBefore, versionBefore] = await Promise.all([readFile(indexPath), readFile(versionPath)]);
+    vi.stubEnv('PROOFUI_INTENT_POLICY_WRITES_ENABLED', '0');
+    const decision = {
+      expectedPriorVersion: 1,
+      applicableRevisionIds: [revisionId],
+      evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: [cartDesktop.observationId] }],
+      rationale: 'Exercise all M4 policy write actions.',
+    };
+    const allowedScope = { pageIds: 'all', elementKeys: 'all', browserRoles: 'all', stateIds: 'all', viewports: 'all' };
+    for (const action of [
+      { action: 'keep_pending_review' },
+      { action: 'standardize', cohort: 'checkout_progression', property: 'background-color', targetColor: '#315C8F', scope: allowedScope },
+      {
+        action: 'approve_scoped_exception', ruleId: v1.rule.ruleId, allowedColor: '#315C8F',
+        scope: { pageId: cartPageId, elementKey: 'all', browserRole: 'link', stateId, viewport: viewports[0] },
+      },
+    ]) {
+      const denied = await callRoute(
+        'POST', [projectId, 'intent', 'policy-decisions'], '', { ...decision, ...action },
+        { Authorization: 'Bearer secret-token' },
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ error: { code: 'policy_writes_disabled' } });
+    }
+    expect(await readFile(indexPath)).toEqual(indexBefore);
+    expect(await readdir(versionsDir)).toEqual(['v1.json']);
+    expect(await readFile(versionPath)).toEqual(versionBefore);
+    const history = await callRoute('GET', [projectId, 'intent', 'policy-decisions']);
+    expect(history.status).toBe(200);
+    expect(await history.json()).toMatchObject({ latestVersion: 1, versions: [v1] });
+    const exactVersion = await callRoute('GET', [projectId, 'intent', 'policy-decisions', '1']);
+    expect(exactVersion.status).toBe(200);
+    expect(await exactVersion.json()).toEqual(v1);
 
     // Evaluation without policyVersion = advisory only; with policyVersion=1 = policy_violation.
     const evalObserved = await (await respond(() => handleIntentGet(

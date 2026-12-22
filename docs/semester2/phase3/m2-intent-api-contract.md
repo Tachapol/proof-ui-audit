@@ -63,6 +63,9 @@ Behavior and status codes:
 - `409 active_capture_conflict`: another intent capture session is already active (details include `activeCaptureSetId` and `Location`).
 - `413 payload_too_large`: request exceeds body limit (16 KiB).
 - `503 frozen_fixture_unavailable` / `503 frozen_fixture_integrity_mismatch`: frozen fixture gate failed before launch (no local paths exposed).
+- `500 internal_error`: capture admission could not be persisted. The server releases the reservation without starting a capture. After storage recovers, retry the same request with the same idempotency key. If the ledger rename already published the request, the replay returns `200` with its original set ID and `interrupted` status. Use a new key to explicitly request a fresh capture in that case.
+
+Within the single-server deployment, capture admission checks the idempotency key and active capture after any preceding admission has finished publishing or released its reservation.
 
 ### 2.2 `GET /api/projects/{projectId}/intent/capture-sets?revisionId={revisionId}`
 Lists capture sets pinned to the exact `revisionId`.
@@ -108,7 +111,9 @@ Returns immutable policy version history `{ contractVersion, projectId, latestVe
 Returns one exact immutable policy version (`200 OK`, `400` if invalid version integer, `404` if absent).
 
 ### 2.8 `POST /api/projects/{projectId}/intent/policy-decisions`
-Records a new immutable policy version. Authentication and actor metadata are strictly server-assigned:
+Policy writes are disabled by default. Every action returns `403 policy_writes_disabled` unless the operator sets the server-only `PROOFUI_INTENT_POLICY_WRITES_ENABLED=1` after M4 authorization. The server checks this gate before authentication, request body validation, and storage access. A valid bearer token alone cannot enable the endpoint. While disabled, use the existing read endpoints for observed and advisory results and for explicit policy history and versions.
+
+When enabled, the endpoint records a new immutable policy version. The server assigns the actor:
 - When `PROOFUI_INTENT_AUTH_TOKEN` is configured, requests must send `Authorization: Bearer <token>` or receive `401 unauthorized`.
 - `decidedBy`/`approvedBy` comes from `PROOFUI_INTENT_REVIEWER_ID` (default `'local-designer'`); client-supplied `approvedBy`, `decidedBy`, `policyVersion`, or `approvedAt` are rejected with `400 invalid_request`.
 
@@ -119,7 +124,7 @@ Supported `action` values:
 
 Every referenced `evidenceRefs` entry is validated against `IntentCaptureStore.inspect`: missing set/observation returns `404`, corrupt referenced artifact returns `422 artifact_integrity_mismatch`.
 
-Status codes: `201 Created` (+ `Location`), `400 invalid_request`, `401 unauthorized`, `404 not_found`, `409 conflict`, `413 payload_too_large`, `422 artifact_integrity_mismatch`.
+Status codes: `201 Created` (+ `Location`), `400 invalid_request`, `401 unauthorized`, `403 policy_writes_disabled`, `404 not_found`, `409 conflict`, `413 payload_too_large`, `422 artifact_integrity_mismatch`.
 
 ---
 
@@ -137,12 +142,14 @@ Status codes: `201 Created` (+ `Location`), `400 invalid_request`, `401 unauthor
 Error codes and HTTP statuses:
 - `invalid_request` -> `400`
 - `unauthorized` -> `401`
+- `policy_writes_disabled` -> `403`
 - `not_found` -> `404`
 - `conflict` -> `409`
 - `active_capture_conflict` -> `409`
 - `payload_too_large` -> `413`
 - `artifact_integrity_mismatch` -> `422`
 - `capture_identity_mismatch` -> `422`
+- `internal_error` -> `500`
 - `frozen_fixture_unavailable` -> `503`
 - `frozen_fixture_integrity_mismatch` -> `503`
 
