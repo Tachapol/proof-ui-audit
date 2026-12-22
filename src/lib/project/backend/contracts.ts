@@ -46,6 +46,7 @@ const errors = {
   payload_too_large: 413,
   artifact_integrity_mismatch: 422,
   capture_identity_mismatch: 422,
+  frozen_revision_prerequisite: 422,
   worker_disabled: 503,
   frozen_fixture_unavailable: 503,
   frozen_fixture_integrity_mismatch: 503,

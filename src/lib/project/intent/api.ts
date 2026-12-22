@@ -42,7 +42,12 @@ function notFound(): never {
 function mapStoreError(error: unknown): never {
   if (error instanceof ProjectApiError) throw error;
   if (error instanceof IntentStoreError) {
-    throw new ProjectApiError(error.code, error.message);
+    throw new ProjectApiError(
+      error.code,
+      error.message,
+      undefined,
+      error.artifactReasonCode ? { reasonCode: error.artifactReasonCode } : undefined,
+    );
   }
   if (error instanceof IntentPolicyError) {
     throw new ProjectApiError(error.code, error.message, undefined, error.details);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
@@ -12,7 +12,7 @@ import { ProjectStore } from '../../backend/store';
 import { handleIntentGet, handleIntentPost, type IntentApiDependencies } from '../api';
 import { IntentCaptureManager, type CaptureRunner } from '../capture-jobs';
 import { contractVersion, extractorVersion, stateDefinition, stateId, viewports, type CaptureSet } from '../contract';
-import { fixtureRoute, FrozenFixtureError, loadFrozenFixtures, manifest, sha256 } from '../fixtures';
+import { fixtureRoute, loadFrozenFixtures, manifest, sha256 } from '../fixtures';
 import { IntentPolicyStore } from '../policy-store';
 import { IntentCaptureStore, observationIdentity } from '../store';
 
@@ -194,28 +194,80 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     });
     expect(badMode.status).toBe(400);
 
-    // Tampered fixture loader error via injected manager.
-    const tamperedManager = new IntentCaptureManager(
-      projects,
-      captureStore,
-      async () => { throw new Error('Should not run'); },
-      async () => { throw new FrozenFixtureError('frozen_fixture_integrity_mismatch', 'Frozen bytes mismatch for cart.html.'); },
-    );
-    const tampered = await respond(() => handleIntentPost(
+    const invalidProvisioning = await mkdtemp(path.join(root, 'fixture-provisioning-'));
+    vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', invalidProvisioning);
+    const runner = vi.fn<CaptureRunner>(async () => { throw new Error('Fixture errors must not reach the runner.'); });
+    const captureManager = new IntentCaptureManager(projects, captureStore, runner);
+    const requestCapture = () => respond(() => handleIntentPost(
       makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, {
-        revisionId,
-        idempotencyKey: 'tampered-fixture-key',
-        pageIds: [cartPageId, checkoutPageId],
-        stateId,
-        viewports,
-        renderMode: 'frozen_original_http',
+        revisionId, idempotencyKey: 'invalid-fixture-key', pageIds: [cartPageId, checkoutPageId],
+        stateId, viewports, renderMode: 'frozen_original_http',
       }),
-      projectId,
-      ['capture-sets'],
-      { projects, captureStore, policyStore, captureManager: tamperedManager },
+      projectId, ['capture-sets'], { projects, captureStore, policyStore, captureManager },
     ));
+    const missingPage = await requestCapture();
+    expect(missingPage.status).toBe(503);
+    expect(await missingPage.json()).toMatchObject({ error: { code: 'frozen_fixture_unavailable' } });
+    const first = manifest.pages[0];
+    await writeFile(path.join(invalidProvisioning, first.filename), Buffer.alloc(first.bytes));
+    const tampered = await requestCapture();
     expect(tampered.status).toBe(503);
-    expect((await tampered.json()).error.code).toBe('frozen_fixture_integrity_mismatch');
+    const diagnostic = await tampered.json();
+    expect(diagnostic.error.code).toBe('frozen_fixture_integrity_mismatch');
+    expect(JSON.stringify(diagnostic)).not.toContain(root);
+    expect(runner).not.toHaveBeenCalled();
+    expect(captureManager.activeCaptureSetIds().size).toBe(0);
+    expect(await captureManager.listRequestRecords({ projectId, revisionId })).toEqual([]);
+  });
+
+  it.skipIf(!configuredFrozenFixtureDir)('checks the whole locked benchmark revision before pair admission', async () => {
+    const directory = configuredFrozenFixtureDir!;
+    vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', directory);
+    const original = (await loadFrozenFixtures(directory)).map(page => ({
+      filename: page.filename, routePath: '/' + page.filename, html: page.bytes.toString('utf8'),
+    }));
+    const captureStore = new IntentCaptureStore(projects, path.join(root, 'intent'));
+    const runner = vi.fn<CaptureRunner>(async () => { throw new Error('Rejected requests must never reach the runner.'); });
+    const captureManager = new IntentCaptureManager(projects, captureStore, runner);
+    const deps = { projects, captureStore, policyStore, captureManager };
+
+    for (const { pages, reason } of [
+      { pages: original.filter(page => ['cart.html', 'checkout.html'].includes(page.filename)), reason: 'missing_page' },
+      {
+        pages: original.map(page => page.filename === 'index.html' ? { ...page, html: page.html + '<!-- changed -->' } : page),
+        reason: 'invalid_page',
+      },
+    ]) {
+      const imported = await callRoute('POST', [], '', { projectName: 'Admission prerequisite test', pages });
+      expect(imported.status).toBe(201);
+      const { projectId, revision } = await imported.json();
+      expect(revision.status).toBe('locked');
+      const body = {
+        revisionId: revision.revisionId,
+        idempotencyKey: 'benchmark-prerequisite',
+        pageIds: revision.contentManifest
+          .filter((page: { filename: string }) => ['cart.html', 'checkout.html'].includes(page.filename))
+          .map((page: { pageId: string }) => page.pageId),
+        stateId, viewports, renderMode: 'frozen_original_http',
+      };
+      const denied = await respond(() => handleIntentPost(
+        makeRequest('POST', `/api/projects/${projectId}/intent/capture-sets`, body), projectId, ['capture-sets'], deps,
+      ));
+      await captureManager.waitForIdle();
+      expect(denied.status).toBe(422);
+      expect(denied.headers.get('Location')).toBeNull();
+      const diagnostic = await denied.json();
+      expect(diagnostic).toMatchObject({ error: {
+        code: 'frozen_revision_prerequisite', reason, filename: 'index.html',
+        message: expect.stringContaining('Import the complete original bundle'),
+      } });
+      expect(JSON.stringify(diagnostic)).not.toContain(root);
+      expect(JSON.stringify(diagnostic)).not.toContain(directory);
+      expect(captureManager.activeCaptureSetIds().size).toBe(0);
+      expect(runner).not.toHaveBeenCalled();
+      await expect(readFile(path.join(captureStore.directory, projectId, 'capture-requests.json')))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+    }
   });
 
   it('T12: supports 202 admission, 409 active conflict, 200 idempotent replay, 409 incompatible reuse, and interrupted status', async () => {
@@ -657,6 +709,70 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     expect(tamperedArt.status).toBe(422);
     expect((await tamperedArt.json()).error.code).toBe('artifact_integrity_mismatch');
   });
+
+  it.each(['screenshot_missing', 'artifact_integrity_mismatch'] as const)(
+    'reports %s without leaking storage details or mutating the receipt',
+    async (reasonCode) => {
+      const { set, receiptPath } = await publishPair();
+      const originalReceipt = await readFile(receiptPath);
+      const mobileCart = set.observations[1];
+      const artifactId = mobileCart.artifact!.id;
+      const blob = path.join(path.dirname(receiptPath), mobileCart.captureId, artifactId + '.png');
+      const captureManager = new IntentCaptureManager(projects, captureStore);
+      const deps = { projects, captureStore, policyStore, captureManager };
+      const base = `/api/projects/${projectId}/intent`;
+      const query = `revisionId=${revisionId}&captureSetId=${set.captureSetId}`;
+      const detail = () => respond(() => handleIntentGet(
+        makeRequest('GET', `${base}/capture-sets/${set.captureSetId}?revisionId=${revisionId}`),
+        projectId, ['capture-sets', set.captureSetId], deps,
+      ));
+      const evaluation = () => respond(() => handleIntentGet(
+        makeRequest('GET', `${base}/evaluations?${query}`), projectId, ['evaluations'], deps,
+      ));
+      const artifact = () => respond(() => handleIntentGet(
+        makeRequest('GET', `${base}/artifacts/${artifactId}?${query}&captureId=${mobileCart.captureId}`),
+        projectId, ['artifacts', artifactId], deps,
+      ));
+
+      if (reasonCode === 'screenshot_missing') {
+        await unlink(blob);
+      } else {
+        const corrupt = Buffer.from(pngMobile);
+        corrupt[32] ^= 1;
+        await writeFile(blob, corrupt);
+      }
+      const [detailResponse, evaluationResponse, artifactResponse] = await Promise.all([detail(), evaluation(), artifact()]);
+      expect([detailResponse.status, evaluationResponse.status, artifactResponse.status]).toEqual([200, 200, 422]);
+      const [record, result, error] = await Promise.all([detailResponse.json(), evaluationResponse.json(), artifactResponse.json()]);
+      const message = reasonCode === 'screenshot_missing'
+        ? 'The stored screenshot is missing.'
+        : 'The stored screenshot failed integrity verification.';
+      const failure = {
+        code: 'artifact_integrity_mismatch', reasonCode, detail: message,
+        captureId: mobileCart.captureId, observationId: mobileCart.observationId, artifactId,
+      };
+      expect(record.integrityFailures).toEqual([failure]);
+      expect(result.integrityFailures).toEqual([failure]);
+      expect(error).toEqual({ error: { code: 'artifact_integrity_mismatch', reasonCode, message } });
+      expect(record.observations[1]).toMatchObject({
+        evaluationStatus: 'not_evaluated', artifact: null, color: { normalized: null },
+        reason: { code: reasonCode, detail: message },
+      });
+      expect(record.summary.verified).toBe(3);
+      expect(result.viewports.map((viewport: { observed: { outcome: string } }) => viewport.observed.outcome))
+        .toEqual(['equal', 'not_evaluated']);
+      expect(JSON.stringify([record, result, error])).not.toContain(root);
+      expect(await readFile(receiptPath)).toEqual(originalReceipt);
+
+      await writeFile(blob, pngMobile);
+      const restored = await detail();
+      expect((await restored.json()).summary.verified).toBe(4);
+      const restoredArtifact = await artifact();
+      expect(restoredArtifact.status).toBe(200);
+      expect(Buffer.from(await restoredArtifact.arrayBuffer())).toEqual(pngMobile);
+      expect(await readFile(receiptPath)).toEqual(originalReceipt);
+    },
+  );
 
   it.skipIf(!configuredFrozenFixtureDir)(
     'runs end-to-end M2 HTTP flow on verified frozen Cart and Checkout bundle',

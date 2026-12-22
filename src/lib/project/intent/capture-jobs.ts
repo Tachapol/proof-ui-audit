@@ -7,10 +7,9 @@ import { ProjectApiError } from '../backend/contracts';
 import type { ProjectStore } from '../backend/store';
 import { runFrozenCapture, screenshotLimit } from './benchmark';
 import { SetIdSchema, stateId, viewports, type CaptureViewport } from './contract';
-import { FrozenFixtureError, loadFrozenFixtures, sha256 } from './fixtures';
+import { FrozenFixtureError, loadFrozenFixtures, manifest, sha256 } from './fixtures';
 import type { CaptureSetLifecycleStatus, CreateCaptureSetRequest } from './policy-contract';
-import { IntentStoreError, validateRevisionSlot, type IntentCaptureStore } from './store';
-import { manifest } from './fixtures';
+import { FrozenRevisionPageError, frozenRevisionSlots, IntentStoreError, type IntentCaptureStore } from './store';
 
 type SourceManifest = Pick<typeof manifest, 'bundleSha256' | 'pages'>;
 
@@ -254,9 +253,8 @@ export class IntentCaptureManager {
     }
 
     // Frozen fixture gate MUST pass before scheduling any capture.
-    let pages;
     try {
-      pages = await this.fixtureLoader();
+      await this.fixtureLoader();
     } catch (error) {
       if (error instanceof FrozenFixtureError) {
         throw new ProjectApiError(error.code, error.message);
@@ -270,33 +268,19 @@ export class IntentCaptureManager {
       throw new ProjectApiError('frozen_fixture_unavailable', 'Screenshot byte limit configuration is invalid.');
     }
 
-    // Verify requested revision page hashes against the frozen manifest.
-    for (const entry of requestedEntries) {
-      const fixturePage = pages.find((p) => p.filename === entry.filename);
-      if (!fixturePage) {
-        throw new ProjectApiError('frozen_fixture_unavailable', `Frozen page unavailable: ${entry.filename}.`);
-      }
-      for (const vp of viewports) {
-        try {
-          validateRevisionSlot(
-            snapshot,
-            { projectId: validProjectId, revisionId: request.revisionId },
-            {
-              pageId: entry.pageId,
-              route: entry.routePath,
-              filename: entry.filename,
-              sourceContentSha256: fixturePage.sha256,
-              viewport: vp,
-            },
-            this.trustedManifest,
-          );
-        } catch {
-          throw new ProjectApiError(
-            'capture_identity_mismatch',
-            'Project revision page bytes or ownership do not match the frozen manifest.',
-          );
-        }
-      }
+    // Pair mode still requires every page the runner validates before selecting slots.
+    try {
+      const slots = frozenRevisionSlots(snapshot, { projectId: validProjectId, revisionId: request.revisionId }, this.trustedManifest);
+      const wrongSelection = requestedEntries.find(entry => !slots.some(slot => slot.pageId === entry.pageId));
+      if (wrongSelection) throw new FrozenRevisionPageError(wrongSelection.filename, 'invalid_page');
+    } catch (error) {
+      if (!(error instanceof FrozenRevisionPageError)) throw error;
+      throw new ProjectApiError(
+        'frozen_revision_prerequisite',
+        `Capture requires a locked revision with the original five frozen benchmark pages. Import the complete original bundle and use its page IDs. Check ${error.filename}.`,
+        undefined,
+        { filename: error.filename, reason: error.reason },
+      );
     }
 
     // For five-page runs, confirm the prerequisite verified four-slot pair.

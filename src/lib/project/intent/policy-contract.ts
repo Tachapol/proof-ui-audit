@@ -242,11 +242,14 @@ export type CaptureSetLifecycleStatus =
   | 'failed'
   | 'interrupted';
 
+export type ArtifactFailureReasonCode = 'screenshot_missing' | 'artifact_integrity_mismatch';
+
 export type IntegrityFailure = {
   captureId: string;
   observationId: string;
   artifactId: string;
   code: 'artifact_integrity_mismatch';
+  reasonCode?: ArtifactFailureReasonCode;
   detail: string;
 };
 

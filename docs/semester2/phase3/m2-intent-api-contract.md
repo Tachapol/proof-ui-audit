@@ -54,6 +54,8 @@ Request body (strict JSON):
 ```
 Optional `verifiedPairCaptureSetId` is required when requesting all 5 frozen pages (`mode: 'all'`).
 
+Both capture modes require the locked revision to contain the original five benchmark pages. Pair mode still captures only Cart and Checkout. Import the full original bundle and use the page IDs from that locked revision. Ordinary project imports support smaller page sets. A rejected prerequisite creates no capture record and starts no browser. Existing idempotent replays and historical reads retain their original scope.
+
 Behavior and status codes:
 - `202 Accepted` (+ `Location` header): new capture set queued and started asynchronously.
 - `200 OK` (+ `Location` header): idempotent replay with matching `idempotencyKey` and identical canonical scope hash (preserves `captureSetId` across completed, running, partial, failed, or interrupted runs).
@@ -62,6 +64,7 @@ Behavior and status codes:
 - `409 conflict`: `revisionId` does not match the locked project revision, `idempotencyKey` reused with a different scope, or `verifiedPairCaptureSetId` is not a verified four-slot Cart+Checkout pair.
 - `409 active_capture_conflict`: another intent capture session is already active (details include `activeCaptureSetId` and `Location`).
 - `413 payload_too_large`: request exceeds body limit (16 KiB).
+- `422 frozen_revision_prerequisite`: the locked revision is missing a required page, its bytes or ownership fail validation, or a requested ID does not identify the validated benchmark page. The error includes the canonical `filename` and `reason` (`missing_page` or `invalid_page`).
 - `503 frozen_fixture_unavailable` / `503 frozen_fixture_integrity_mismatch`: frozen fixture gate failed before launch (no local paths exposed).
 - `500 internal_error`: capture admission could not be persisted. The server releases the reservation without starting a capture. After storage recovers, retry the same request with the same idempotency key. If the ledger rename already published the request, the replay returns `200` with its original set ID and `interrupted` status. Use a new key to explicitly request a fresh capture in that case.
 
@@ -79,15 +82,15 @@ Lifecycle states: `queued`, `running`, `completed`, `partial`, `failed`, `interr
 - If a capture was interrupted before atomic receipt publication, status is `interrupted` and zero half-pair observations are published.
 - If a published receipt exists but an individual PNG is missing, corrupt, wrong length, or dimension-mismatched:
   - `receipt.json` is never mutated.
-  - The affected observation is returned with `evaluationStatus: 'not_evaluated'`, `artifact: null`, `color.normalized: null` (preserving raw diagnostic `color.computed` when present), and `reason.code: 'artifact_integrity_mismatch'`.
-  - The error entry appears in `integrityFailures`.
+  - The affected observation is returned with `evaluationStatus: 'not_evaluated'`, `artifact: null`, and `color.normalized: null`, with raw diagnostic `color.computed` retained when present. Its `reason.code` is `screenshot_missing` for absent storage and `artifact_integrity_mismatch` for an unreadable or invalid artifact.
+  - The entry in `integrityFailures` carries `code: 'artifact_integrity_mismatch'` and the specific `reasonCode`. Detail, list and evaluation responses use the same path-free diagnostic text. Raw filesystem exceptions go to server logs.
 - Status codes: `200 OK`, `400 invalid_request`, `404 not_found`, `422 artifact_integrity_mismatch` / `422 capture_identity_mismatch` (for corrupt receipt or ownership mismatch).
 
 ### 2.4 `GET /api/projects/{projectId}/intent/artifacts/{artifactId}?revisionId={revisionId}&captureSetId={captureSetId}&captureId={captureId}`
 Serves raw verified PNG bytes strictly scoped to `(projectId, revisionId, captureSetId, captureId, artifactId)`.
 - `200 OK`: `Content-Type: image/png`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `ETag: "<sha256>"`.
 - `404 not_found`: any ownership/scope mismatch (prevents cross-project, cross-revision, cross-set, or cross-capture substitution).
-- `422 artifact_integrity_mismatch`: stored PNG fails size limit, regular-file check, SHA-256 verification, or PNG viewport dimension check.
+- `422 artifact_integrity_mismatch`: the receipt identifies a PNG that is missing or fails the read or integrity checks. The error includes path-free `message` and `reasonCode` (`screenshot_missing` or `artifact_integrity_mismatch`). Receipt-level errors retain their existing codes.
 
 ### 2.5 `GET /api/projects/{projectId}/intent/evaluations?revisionId={revisionId}&captureSetId={captureSetId}[&policyVersion={n}]`
 Evaluates an explicit capture set with strict separation of **observed**, **inferred**, and **approved** layers.
@@ -149,6 +152,7 @@ Error codes and HTTP statuses:
 - `payload_too_large` -> `413`
 - `artifact_integrity_mismatch` -> `422`
 - `capture_identity_mismatch` -> `422`
+- `frozen_revision_prerequisite` -> `422`
 - `internal_error` -> `500`
 - `frozen_fixture_unavailable` -> `503`
 - `frozen_fixture_integrity_mismatch` -> `503`

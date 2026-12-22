@@ -3,8 +3,8 @@ import { lstat, mkdir, open, readdir, readFile, realpath, rm, unlink, writeFile 
 import path from 'node:path';
 import { z } from 'zod';
 import { ProjectStore, type ProjectSnapshot } from '../backend/store';
-import { CaptureSetSchema, ScopeSchema, SetIdSchema, slotKey, type CaptureSet, type Observation, type Slot } from './contract';
-import type { IntegrityFailure } from './policy-contract';
+import { CaptureSetSchema, ScopeSchema, SetIdSchema, slotKey, viewports, type CaptureSet, type Observation, type Slot } from './contract';
+import type { ArtifactFailureReasonCode, IntegrityFailure } from './policy-contract';
 import { fixtureRoute, manifest, sha256 } from './fixtures';
 import { normalizeBackground } from './capture';
 
@@ -17,7 +17,11 @@ export type IntentStoreErrorCode =
   | 'capture_identity_mismatch';
 
 export class IntentStoreError extends Error {
-  constructor(readonly code: IntentStoreErrorCode, message: string) {
+  constructor(
+    readonly code: IntentStoreErrorCode,
+    message: string,
+    readonly artifactReasonCode?: ArtifactFailureReasonCode,
+  ) {
     super(message);
   }
 }
@@ -81,6 +85,33 @@ export function validateRevisionSlot(snapshot: ProjectSnapshot, scope: Scope, sl
       sha256(html) !== slot.sourceContentSha256 || Buffer.byteLength(html) !== fixture.bytes) {
     throw new Error('Capture identity mismatch: page bytes or ownership do not match the project revision.');
   }
+}
+
+export class FrozenRevisionPageError extends Error {
+  constructor(readonly filename: string, readonly reason: 'missing_page' | 'invalid_page', options?: ErrorOptions) {
+    super(reason === 'missing_page'
+      ? `Capture revision is missing ${filename}.`
+      : 'Capture identity mismatch: page bytes or ownership do not match the project revision.', options);
+  }
+}
+
+export function frozenRevisionSlots(snapshot: ProjectSnapshot, scope: Scope, trusted: SourceManifest = manifest): Slot[] {
+  return trusted.pages.flatMap(fixture => {
+    const entry = snapshot.project.revision.contentManifest.find(page => page.filename === fixture.filename);
+    if (!entry) throw new FrozenRevisionPageError(fixture.filename, 'missing_page');
+    return viewports.map(viewport => {
+      const slot = {
+        pageId: entry.pageId, route: entry.routePath, filename: fixture.filename,
+        sourceContentSha256: fixture.sha256, viewport,
+      };
+      try {
+        validateRevisionSlot(snapshot, scope, slot, trusted);
+      } catch (error) {
+        throw new FrozenRevisionPageError(fixture.filename, 'invalid_page', { cause: error });
+      }
+      return slot;
+    });
+  });
 }
 
 function validateSetInvariants(set: CaptureSet, slots: Map<string, Slot>, trusted: SourceManifest) {
@@ -161,6 +192,15 @@ function validateHistoricalSet(set: CaptureSet, snapshot: ProjectSnapshot, trust
   return validateSetInvariants(set, slots, trusted);
 }
 
+function validateStoredSet(set: CaptureSet, snapshot: ProjectSnapshot, trusted: SourceManifest) {
+  try {
+    validateHistoricalSet(set, snapshot, trusted);
+  } catch (error) {
+    console.error('Intent capture receipt failed validation', { captureSetId: set.captureSetId }, error);
+    throw new IntentStoreError('capture_identity_mismatch', 'Capture receipt does not match the expected ownership or provenance.');
+  }
+}
+
 async function syncDirectory(directory: string) {
   const handle = await open(directory, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
@@ -170,6 +210,30 @@ async function readRegularFile(file: string, limit: number) {
   const stat = await lstat(file);
   if (!stat.isFile() || stat.size > limit) throw new Error('Artifact integrity mismatch: unexpected local file.');
   return readFile(file);
+}
+
+async function readStoredArtifact(directory: string, observation: Observation, limit: number): Promise<Buffer> {
+  const { captureId, artifact } = observation;
+  if (!artifact) throw new Error('Artifact reference is missing.');
+  const realSetDir = await realpath(directory);
+  const child = path.join(directory, captureId);
+  if (!(await lstat(child)).isDirectory()) throw new Error('Artifact capture directory is invalid.');
+  const file = path.join(child, artifact.id + '.png');
+  if (!(await lstat(file)).isFile()) throw new Error('Artifact is not a regular file.');
+  const realFile = await realpath(file);
+  if (!realFile.startsWith(realSetDir + path.sep)) throw new Error('Artifact path escapes capture directory.');
+  const bytes = await readRegularFile(file, Math.min(limit, artifact.byteLength));
+  verifyArtifact(observation, bytes, limit);
+  return bytes;
+}
+
+function artifactDiagnostic(observation: Observation, error: unknown): { code: ArtifactFailureReasonCode; detail: string } {
+  console.error('Intent screenshot verification failed', {
+    captureId: observation.captureId, artifactId: observation.artifact?.id,
+  }, error);
+  return isEnoent(error)
+    ? { code: 'screenshot_missing', detail: 'The stored screenshot is missing.' }
+    : { code: 'artifact_integrity_mismatch', detail: 'The stored screenshot failed integrity verification.' };
 }
 
 export class IntentCaptureStore {
@@ -303,14 +367,8 @@ export class IntentCaptureStore {
     if (set.projectId !== scope.projectId || set.revisionId !== scope.revisionId || set.captureSetId !== setId) {
       throw new IntentStoreError('capture_identity_mismatch', 'Receipt ownership does not match the requested scope.');
     }
-    try {
-      validateHistoricalSet(set, snapshot, this.trustedManifest);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Capture identity mismatch.';
-      throw new IntentStoreError('capture_identity_mismatch', message);
-    }
+    validateStoredSet(set, snapshot, this.trustedManifest);
 
-    const realSetDir = await realpath(directory);
     const observations: Observation[] = [];
     const integrityFailures: IntegrityFailure[] = [];
 
@@ -320,28 +378,17 @@ export class IntentCaptureStore {
         continue;
       }
       try {
-        const child = path.join(directory, o.captureId);
-        const childStat = await lstat(child);
-        if (!childStat.isDirectory()) throw new Error('Capture artifact directory is invalid.');
-        const file = path.join(child, o.artifact.id + '.png');
-        const fileStat = await lstat(file);
-        if (!fileStat.isFile()) throw new Error('Capture artifact is not a regular file.');
-        const realFile = await realpath(file);
-        if (!realFile.startsWith(realSetDir + path.sep)) {
-          throw new Error('Capture artifact path escapes capture directory.');
-        }
-        const maxAllowed = Math.min(set.screenshotLimitBytes, o.artifact.byteLength);
-        const bytes = await readRegularFile(file, maxAllowed);
-        verifyArtifact(o, bytes, set.screenshotLimitBytes);
+        await readStoredArtifact(directory, o, set.screenshotLimitBytes);
         observations.push(o);
       } catch (error) {
-        const detail = error instanceof Error ? error.message : 'Artifact integrity verification failed.';
+        const reason = artifactDiagnostic(o, error);
         integrityFailures.push({
           captureId: o.captureId,
           observationId: o.observationId,
           artifactId: o.artifact.id,
           code: 'artifact_integrity_mismatch',
-          detail,
+          reasonCode: reason.code,
+          detail: reason.detail,
         });
         observations.push({
           ...o,
@@ -350,7 +397,7 @@ export class IntentCaptureStore {
           color: o.color
             ? { property: 'background-color', computed: o.color.computed, normalized: null }
             : null,
-          reason: { code: 'artifact_integrity_mismatch', detail },
+          reason,
         });
       }
     }
@@ -392,11 +439,7 @@ export class IntentCaptureStore {
     if (set.projectId !== scope.projectId || set.revisionId !== scope.revisionId || set.captureSetId !== setId) {
       throw new IntentStoreError('capture_identity_mismatch', 'Receipt ownership does not match the requested scope.');
     }
-    try {
-      validateHistoricalSet(set, snapshot, this.trustedManifest);
-    } catch (error) {
-      throw new IntentStoreError('capture_identity_mismatch', error instanceof Error ? error.message : 'Capture identity mismatch.');
-    }
+    validateStoredSet(set, snapshot, this.trustedManifest);
 
     const observation = set.observations.find(
       (o) => o.captureId === capId && o.artifact?.id === artId,
@@ -406,20 +449,7 @@ export class IntentCaptureStore {
     }
 
     try {
-      const realSetDir = await realpath(directory);
-      const child = path.join(directory, capId);
-      const childStat = await lstat(child);
-      if (!childStat.isDirectory()) throw new Error('Artifact capture directory is invalid.');
-      const file = path.join(child, artId + '.png');
-      const fileStat = await lstat(file);
-      if (!fileStat.isFile()) throw new Error('Artifact is not a regular file.');
-      const realFile = await realpath(file);
-      if (!realFile.startsWith(realSetDir + path.sep)) {
-        throw new Error('Artifact path escapes capture directory.');
-      }
-      const maxAllowed = Math.min(set.screenshotLimitBytes, observation.artifact.byteLength);
-      const bytes = await readRegularFile(file, maxAllowed);
-      verifyArtifact(observation, bytes, set.screenshotLimitBytes);
+      const bytes = await readStoredArtifact(directory, observation, set.screenshotLimitBytes);
       return {
         bytes,
         mimeType: 'image/png',
@@ -429,8 +459,8 @@ export class IntentCaptureStore {
         height: observation.artifact.height,
       };
     } catch (error) {
-      const detail = error instanceof Error ? error.message : 'Artifact integrity verification failed.';
-      throw new IntentStoreError('artifact_integrity_mismatch', detail);
+      const reason = artifactDiagnostic(observation, error);
+      throw new IntentStoreError('artifact_integrity_mismatch', reason.detail, reason.code);
     }
   }
 

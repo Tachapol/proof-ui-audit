@@ -7,10 +7,10 @@ import { ProjectStore } from '../backend/store';
 import { capturePrimaryCta, unavailable, type CaptureMeasurement, type CtaRule } from './capture';
 import {
   contractVersion, defaultScreenshotLimit, extractorVersion, ScopeSchema, SetIdSchema,
-  StateDefinitionSchema, stateDefinition, stateId, viewports, type CaptureSet, type Observation, type Slot,
+  StateDefinitionSchema, stateDefinition, stateId, type CaptureSet, type Observation, type Slot,
 } from './contract';
 import { fixtureRoute, loadFrozenFixtures, manifest, sha256, type FrozenPage } from './fixtures';
-import { IntentCaptureStore, observationIdentity, pngDimensions, validateRevisionSlot } from './store';
+import { frozenRevisionSlots, IntentCaptureStore, observationIdentity, pngDimensions } from './store';
 
 // Benchmark context is separate from the general extractor. It describes the
 // approved actions by semantics and destination, without using element selectors.
@@ -177,15 +177,7 @@ export async function runFrozenCapture(request: Request, projects: ProjectStore,
   }
 
   const snapshot = await projects.read(scope.projectId);
-  const allSlots = pages.flatMap(p => {
-    const entry = snapshot.project.revision.contentManifest.find(e => e.filename === p.filename);
-    if (!entry) throw new Error(`Capture revision is missing ${p.filename}.`);
-    return viewports.map(viewport => {
-      const slot = { pageId: entry.pageId, route: entry.routePath, filename: p.filename, sourceContentSha256: p.sha256, viewport };
-      validateRevisionSlot(snapshot, scope, slot);
-      return slot;
-    });
-  });
+  const allSlots = frozenRevisionSlots(snapshot, scope);
   const pairSlots = allSlots.filter(slot => Boolean(cartCheckoutRules[slot.filename]));
   if (request.mode === 'all') {
     const pair = await store.read(scope, request.verifiedPairCaptureSetId);
