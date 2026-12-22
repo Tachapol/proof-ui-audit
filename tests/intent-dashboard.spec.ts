@@ -3,19 +3,26 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const PROJECT_ID = 'prj_11111111-1111-4111-8111-111111111111';
 const REV_1 = 'rev_11111111-1111-4111-8111-111111111111';
+const REV_2 = 'rev_22222222-2222-4222-8222-222222222222';
 const REV_EMPTY = 'rev_empty0000';
 const SET_A = 'set_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const SET_B = 'set_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const SET_C = 'set_cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const SET_MISSING = 'set_99999999-9999-4999-8999-999999999999';
 const ART_CART_D = 'art_11111111-1111-4111-8111-111111111111';
 const ART_CHECK_D = 'art_22222222-2222-4222-8222-222222222222';
 const ART_CART_M = 'art_33333333-3333-4333-8333-333333333333';
 const ART_CHECK_M = 'art_44444444-4444-4444-8444-444444444444';
+const ART_B_CART_D = 'art_77777777-7777-4777-8777-777777777777';
+const ART_C_CART_D = 'art_88888888-8888-4888-8888-888888888888';
 const CAP_CART_D = 'cap_11111111-1111-4111-8111-111111111111';
 const CAP_CHECK_D = 'cap_22222222-2222-4222-8222-222222222222';
 const CAP_CART_M = 'cap_33333333-3333-4333-8333-333333333333';
 const CAP_CHECK_M = 'cap_44444444-4444-4444-8444-444444444444';
 const CAP_PD_D = 'cap_55555555-5555-4555-8555-555555555555';
 const CAP_UNAVAIL_D = 'cap_66666666-6666-4666-8666-666666666666';
+const CAP_B_CART_D = 'cap_77777777-7777-4777-8777-777777777777';
+const CAP_C_CART_D = 'cap_88888888-8888-4888-8888-888888888888';
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -63,6 +70,8 @@ function makeSolidPng(width: number, height: number, r: number, g: number, b: nu
 
 const PNG_LANDSCAPE = makeSolidPng(1280, 800, 248, 245, 241);
 const PNG_PORTRAIT = makeSolidPng(320, 640, 248, 245, 241);
+const PNG_SET_B = makeSolidPng(1280, 800, 16, 120, 80);
+const PNG_SET_C = makeSolidPng(1280, 800, 75, 59, 153);
 const TINY_PNG = PNG_LANDSCAPE;
 
 async function expectOverlayAligned(img: Locator, overlay: Locator, tolerancePx = 2) {
@@ -100,11 +109,12 @@ const STATE_DEF = {
   interaction: 'resting',
 };
 
-function artHref(setId: string, capId: string, artId: string) {
-  return `/api/projects/${PROJECT_ID}/intent/artifacts/${artId}?revisionId=${REV_1}&captureSetId=${setId}&captureId=${capId}`;
+function artHref(setId: string, capId: string, artId: string, revisionId = REV_1) {
+  return `/api/projects/${PROJECT_ID}/intent/artifacts/${artId}?revisionId=${revisionId}&captureSetId=${setId}&captureId=${capId}`;
 }
 
 function makeObs(opts: {
+  revisionId?: string;
   setId: string;
   capId: string;
   artId?: string;
@@ -123,9 +133,10 @@ function makeObs(opts: {
   reason?: { code: string; detail: string } | null;
 }) {
   const verified = opts.status === 'verified';
+  const revisionId = opts.revisionId ?? REV_1;
   return {
     projectId: PROJECT_ID,
-    revisionId: REV_1,
+    revisionId,
     contractVersion: 'proofui.cta-intent/1.0.0',
     captureSetId: opts.setId,
     captureId: opts.capId,
@@ -172,7 +183,7 @@ function makeObs(opts: {
         ? {
             id: opts.artId,
             captureId: opts.capId,
-            href: artHref(opts.setId, opts.capId, opts.artId),
+            href: artHref(opts.setId, opts.capId, opts.artId, revisionId),
             mimeType: 'image/png',
             sha256: 'd'.repeat(64),
             byteLength: TINY_PNG.length,
@@ -314,7 +325,7 @@ function makeFixtures() {
   };
 
   const setBCart = makeObs({
-    setId: SET_B, capId: CAP_CART_D, artId: ART_CART_D, obsSuffix: '7', route: '/cart.html',
+    setId: SET_B, capId: CAP_B_CART_D, artId: ART_B_CART_D, obsSuffix: '7', route: '/cart.html',
     width: 1280, height: 800, status: 'verified', computed: 'rgb(16, 120, 80)', normalized: '#107850',
     role: 'link', nativeAction: 'navigate', workflowAction: 'navigate_to_checkout',
     selector: '#cart-proceed-checkout', name: 'Proceed to Checkout (Set B)',
@@ -342,7 +353,34 @@ function makeFixtures() {
     ],
   };
 
-  return { setA, evalA, setB, evalB };
+  const setCCart = makeObs({
+    revisionId: REV_2,
+    setId: SET_C, capId: CAP_C_CART_D, artId: ART_C_CART_D, obsSuffix: '8', route: '/cart.html',
+    width: 1280, height: 800, status: 'verified', computed: 'rgb(75, 59, 153)', normalized: '#4B3B99',
+    role: 'link', nativeAction: 'navigate', workflowAction: 'navigate_to_checkout',
+    selector: '#cart-proceed-checkout', name: 'Proceed to Checkout (Rev 2 Set C)',
+  });
+  const setC = {
+    ...setA,
+    revisionId: REV_2,
+    captureSetId: SET_C,
+    status: 'completed',
+    summary: { planned: 1, attempted: 1, verified: 1, needsReview: 0, notEvaluated: 0, integrityFailures: 0 },
+    observations: [setCCart],
+  };
+  const evalC = {
+    ...evalB,
+    revisionId: REV_2,
+    captureSetId: SET_C,
+    viewports: [
+      {
+        ...evalB.viewports[0],
+        observed: { sourceKind: 'observed', outcome: 'not_evaluated', matchingColor: null, slots: [setCCart] },
+      },
+    ],
+  };
+
+  return { setA, evalA, setB, evalB, setC, evalC };
 }
 
 async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtures>, seenMutations: string[]) {
@@ -357,11 +395,18 @@ async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtu
   await page.route(`**/api/projects/${PROJECT_ID}/intent/artifacts/**`, (route) => {
     const url = route.request().url();
     const isPortrait = url.includes(ART_CART_M) || url.includes(ART_CHECK_M);
+    const body = url.includes(ART_B_CART_D)
+      ? PNG_SET_B
+      : url.includes(ART_C_CART_D)
+        ? PNG_SET_C
+        : isPortrait
+          ? PNG_PORTRAIT
+          : PNG_LANDSCAPE;
     return route.fulfill({
       status: 200,
       contentType: 'image/png',
       headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
-      body: isPortrait ? PNG_PORTRAIT : PNG_LANDSCAPE,
+      body,
     });
   });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets?*`, (route) => {
@@ -369,6 +414,11 @@ async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtu
     if (rev === REV_EMPTY) {
       return route.fulfill({
         json: { contractVersion: 'proofui.cta-intent/1.0.0', workflowMappingVersion: 'workflow-map/1.0.0', projectId: PROJECT_ID, revisionId: REV_EMPTY, state: 'empty', captureSets: [] },
+      });
+    }
+    if (rev === REV_2) {
+      return route.fulfill({
+        json: { contractVersion: 'proofui.cta-intent/1.0.0', workflowMappingVersion: 'workflow-map/1.0.0', projectId: PROJECT_ID, revisionId: REV_2, state: 'available', captureSets: [fixtures.setC] },
       });
     }
     return route.fulfill({
@@ -382,9 +432,13 @@ async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtu
   await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_B}*`, (route) => {
     return route.fulfill({ json: fixtures.setB });
   });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_C}*`, (route) => {
+    return route.fulfill({ json: fixtures.setC });
+  });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
     const setId = new URL(route.request().url()).searchParams.get('captureSetId');
-    return route.fulfill({ json: setId === SET_B ? fixtures.evalB : fixtures.evalA });
+    const json = setId === SET_B ? fixtures.evalB : setId === SET_C ? fixtures.evalC : fixtures.evalA;
+    return route.fulfill({ json });
   });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) => {
     seenMutations.push(`${route.request().method()} ${route.request().url()}`);
@@ -582,4 +636,273 @@ test('displays per-slot integrity failure banner and fits cleanly on 320px mobil
   }));
   expect(metrics.overflow).toBeLessThanOrEqual(1);
   expect(metrics.tokensTop).toBeLessThan(600);
+});
+
+async function sampleImgCenterRgb(img: Locator): Promise<[number, number, number]> {
+  return img.evaluate(async (el) => {
+    const image = el as HTMLImageElement;
+    if (!image.complete) {
+      await new Promise<void>((resolve, reject) => {
+        image.addEventListener('load', () => resolve(), { once: true });
+        image.addEventListener('error', () => reject(new Error('Image failed to load')), { once: true });
+      });
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Unable to create 2D canvas context');
+    ctx.drawImage(image, 0, 0);
+    const data = ctx.getImageData(
+      Math.floor(image.naturalWidth / 2),
+      Math.floor(image.naturalHeight / 2),
+      1,
+      1,
+    ).data;
+    return [data[0], data[1], data[2]] as [number, number, number];
+  });
+}
+
+test('M3.2 scenarios 1 & 6: preserves unavailable pinned capture, blocks substitution on refresh, and recovers only on explicit selection', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_MISSING}*`, (route) =>
+    route.fulfill({
+      status: 404,
+      json: { error: { code: 'not_found', message: `Capture set ${SET_MISSING} was not found.` } },
+    }),
+  );
+
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_MISSING}`);
+  const alert = page.getByRole('alert').filter({ hasText: SET_MISSING });
+  await expect(alert).toBeVisible();
+  await expect(alert).toContainText('not_found');
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_MISSING);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_MISSING);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toHaveCount(0);
+  await expect(page.getByTestId('cta-screenshot-img')).toHaveCount(0);
+
+  // Explicit user action switches to SET_B.
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  await expect(page.getByText('#107850').first()).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+  await expect(page.locator('main').getByRole('alert')).toHaveCount(0);
+
+  // Pinned SET_B disappears on refresh -> must stay pinned to SET_B and NOT auto-switch to SET_A.
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets?*`, (route) =>
+    route.fulfill({
+      json: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        workflowMappingVersion: 'workflow-map/1.0.0',
+        projectId: PROJECT_ID,
+        revisionId: REV_1,
+        state: 'available',
+        captureSets: [fixtures.setA],
+      },
+    }),
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_B}*`, (route) =>
+    route.fulfill({
+      status: 404,
+      json: { error: { code: 'not_found', message: `Capture set ${SET_B} was not found.` } },
+    }),
+  );
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: SET_B })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_B);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toHaveCount(0);
+});
+
+test('M3.2 scenario 2: ignores delayed screenshot response from prior capture after switch', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  let releaseSetAPng!: () => void;
+  const holdSetAPng = new Promise<void>((resolve) => { releaseSetAPng = resolve; });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/artifacts/${ART_CART_D}*`, async (route) => {
+    await holdSetAPng;
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+      body: PNG_LANDSCAPE,
+    });
+  });
+
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}`);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_A);
+
+  // Switch to SET_B while SET_A's PNG response is still in flight.
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  const img = page.getByTestId('cta-screenshot-img').first();
+  await expect(img).toBeVisible();
+  expect(await sampleImgCenterRgb(img)).toEqual([16, 120, 80]);
+
+  // Release delayed SET_A screenshot and confirm SET_B pixels, src, and provenance remain intact.
+  releaseSetAPng();
+  await page.waitForTimeout(200);
+  const allImgs = page.getByTestId('cta-screenshot-img');
+  expect(await allImgs.count()).toBe(1);
+  const src = await allImgs.first().getAttribute('src');
+  expect(src).toContain(`captureSetId=${SET_B}`);
+  expect(src).toContain(ART_B_CART_D);
+  expect(await sampleImgCenterRgb(allImgs.first())).toEqual([16, 120, 80]);
+
+  await page.getByRole('button', { name: 'Inspect screenshot' }).first().click();
+  const dialog = page.locator('dialog[open]');
+  await expect(dialog).toContainText(CAP_B_CART_D);
+  await expect(dialog).toContainText(ART_B_CART_D);
+  await expect(dialog).not.toContainText(CAP_CART_D);
+});
+
+test('M3.2 scenario 3: rejects evaluation and detail responses belonging to a different capture', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  // Case A: evaluation envelope belongs to SET_B while SET_A is requested.
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    return route.fulfill({ json: fixtures.evalB });
+  });
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}`);
+  await expect(page.getByRole('alert').filter({ hasText: 'response_scope_mismatch' })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_A);
+  await expect(page.getByTestId('cta-screenshot-img')).toHaveCount(0);
+  await expect(page.getByText('#107850')).toHaveCount(0);
+
+  // Case B: detail envelope belongs to SET_B while SET_A is requested.
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_A}*`, (route) => {
+    return route.fulfill({ json: fixtures.setB });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    return route.fulfill({ json: fixtures.evalA });
+  });
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'response_scope_mismatch' })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_A);
+  await expect(page.getByTestId('cta-screenshot-img')).toHaveCount(0);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toHaveCount(0);
+});
+
+test('M3.2 scenario 4: failed refresh while pinned preserves pin and clears stale evidence', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}`);
+  await expect(page.getByText('Observed Match', { exact: true })).toBeVisible();
+
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets?*`, (route) =>
+    route.fulfill({
+      status: 500,
+      json: { error: { code: 'internal_error', message: 'List endpoint unavailable.' } },
+    }),
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_A}*`, (route) =>
+    route.fulfill({
+      status: 500,
+      json: { error: { code: 'internal_error', message: 'Detail endpoint unavailable.' } },
+    }),
+  );
+
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: SET_A })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_A);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_A);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toHaveCount(0);
+  await expect(page.getByTestId('cta-screenshot-img')).toHaveCount(0);
+});
+
+test('M3.2 scenario 5: rapid capture and revision switching plus same-revision re-apply keep authoritative pin', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  let releaseSetA!: () => void;
+  const holdSetA = new Promise<void>((resolve) => { releaseSetA = resolve; });
+  let releaseRev2!: () => void;
+  const holdRev2 = new Promise<void>((resolve) => { releaseRev2 = resolve; });
+
+  let holdFirstSetA = true;
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_A}*`, async (route) => {
+    if (holdFirstSetA) {
+      holdFirstSetA = false;
+      await holdSetA;
+    }
+    await route.fulfill({ json: fixtures.setA });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/capture-sets/${SET_C}*`, async (route) => {
+    await holdRev2;
+    await route.fulfill({ json: fixtures.setC });
+  });
+
+  await page.goto('/intent');
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_A);
+
+  // Rapidly switch SET_B -> REV_2 -> REV_1 -> SET_B.
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
+  await page.getByLabel('Pinned Revision ID').fill(REV_2);
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await page.getByLabel('Pinned Revision ID').fill(REV_1);
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+
+  // Release delayed responses out of order.
+  releaseRev2();
+  releaseSetA();
+  await page.waitForTimeout(200);
+
+  expect(new URL(page.url()).searchParams.get('revision')).toBe(REV_1);
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  await expect(page.getByText('#4B3B99')).toHaveCount(0);
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
+  const src = await page.getByTestId('cta-screenshot-img').first().getAttribute('src');
+  expect(src).toContain(`captureSetId=${SET_B}`);
+  expect(src).toContain(ART_B_CART_D);
+
+  // Re-applying the same revision preserves SET_B and its evidence.
+  await page.getByLabel('Pinned Revision ID').fill(REV_1);
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_B);
+});
+
+test('M3.2 scenario 7: reload preserves pinned non-default capture set, screenshot, and provenance', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  await page.goto('/intent');
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_A);
+
+  await page.locator('#intent-capture-set-select').selectOption(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+
+  await page.reload();
+  await expect(page.locator('#intent-capture-set-select')).toHaveValue(SET_B);
+  expect(new URL(page.url()).searchParams.get('captureSet')).toBe(SET_B);
+  await expect(page.getByText('Proceed to Checkout (Set B)')).toBeVisible();
+  await expect(page.getByText('#107850').first()).toBeVisible();
+  await expect(page.getByText('Observed Match', { exact: true })).toHaveCount(0);
+
+  const img = page.getByTestId('cta-screenshot-img').first();
+  const src = await img.getAttribute('src');
+  expect(src).toContain(`captureSetId=${SET_B}`);
+  expect(src).toContain(ART_B_CART_D);
+  expect(await sampleImgCenterRgb(img)).toEqual([16, 120, 80]);
+
+  await page.getByText('Technical Provenance & Digests').click();
+  await expect(page.getByText(SET_B).first()).toBeVisible();
+
+  await page.getByRole('button', { name: 'Inspect screenshot' }).first().click();
+  const dialog = page.locator('dialog[open]');
+  await expect(dialog).toContainText(CAP_B_CART_D);
+  await expect(dialog).toContainText(ART_B_CART_D);
 });

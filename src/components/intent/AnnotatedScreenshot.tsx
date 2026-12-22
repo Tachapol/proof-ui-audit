@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useRef } from 'react';
 import type { ApiObservation } from '@/lib/intent-dashboard/types';
 import styles from './intent-dashboard.module.css';
 
@@ -8,6 +9,10 @@ interface AnnotatedScreenshotProps {
   alt: string;
   artifact: NonNullable<ApiObservation['artifact']>;
   bounds: { x: number; y: number; width: number; height: number } | null;
+  scopeKey?: string;
+  captureSetId?: string;
+  captureId?: string;
+  artifactId?: string;
   showOverlay?: boolean;
   maxHeightCss?: string;
   onError?: () => void;
@@ -23,22 +28,41 @@ export function AnnotatedScreenshot({
   alt,
   artifact,
   bounds,
+  scopeKey,
+  captureSetId,
+  captureId,
+  artifactId,
   showOverlay = true,
   maxHeightCss = '220px',
   onError,
 }: AnnotatedScreenshotProps) {
+  const activeKey = scopeKey ?? src;
+  const activeKeyRef = useRef(activeKey);
+
+  useEffect(() => {
+    activeKeyRef.current = activeKey;
+  }, [activeKey]);
+
   return (
     <div className={styles.screenshotFrame}>
       <div className={styles.screenshotInner}>
         <img
+          key={activeKey}
           data-testid="cta-screenshot-img"
+          data-capture-set-id={captureSetId}
+          data-capture-id={captureId}
+          data-artifact-id={artifactId}
           src={src}
           alt={alt}
           width={artifact.width}
           height={artifact.height}
           className={styles.screenshotImg}
           style={{ maxHeight: maxHeightCss }}
-          onError={onError}
+          onError={() => {
+            if (activeKeyRef.current === activeKey) {
+              onError?.();
+            }
+          }}
         />
         {showOverlay && bounds && (
           <div

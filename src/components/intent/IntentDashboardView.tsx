@@ -49,6 +49,10 @@ function slotStatusPill(status: ApiObservation['evaluationStatus']) {
   return styles.pillUnavailable;
 }
 
+function observationScopeKey(obs: ApiObservation): string {
+  return `${obs.projectId}:${obs.revisionId}:${obs.captureSetId}:${obs.captureId}:${obs.observationId}:${obs.artifact?.id ?? 'none'}`;
+}
+
 function ObservationThumbnail({
   obs,
   onInspect,
@@ -58,7 +62,19 @@ function ObservationThumbnail({
 }) {
   const [broken, setBroken] = useState(false);
   const artifact = obs.artifact;
-  const safeHref = artifact && isSafeArtifactHref(artifact.href) ? artifact.href : null;
+  const scopeKey = observationScopeKey(obs);
+  const safeHref =
+    artifact &&
+    artifact.captureId === obs.captureId &&
+    isSafeArtifactHref(artifact.href, {
+      projectId: obs.projectId,
+      revisionId: obs.revisionId,
+      captureSetId: obs.captureSetId,
+      captureId: obs.captureId,
+      artifactId: artifact.id,
+    })
+      ? artifact.href
+      : null;
   const bounds = obs.element?.bounds ?? null;
 
   if (!artifact || !safeHref) return null;
@@ -74,6 +90,11 @@ function ObservationThumbnail({
   return (
     <>
       <AnnotatedScreenshot
+        key={scopeKey}
+        scopeKey={scopeKey}
+        captureSetId={obs.captureSetId}
+        captureId={obs.captureId}
+        artifactId={artifact.id}
         src={safeHref}
         alt={`Viewport screenshot for ${obs.route} at ${obs.viewport.width}x${obs.viewport.height}`}
         artifact={artifact}
@@ -105,22 +126,81 @@ export function IntentDashboardView({
   onPageFilterChange,
   onStatusFilterChange,
 }: IntentDashboardViewProps) {
-  const [inspectedObservation, setInspectedObservation] = useState<ApiObservation | null>(null);
+  const [inspectedSelection, setInspectedSelection] = useState<{
+    projectId: string;
+    revisionId: string;
+    captureSetId: string;
+    observationId: string;
+  } | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
+  const activeSet = useMemo(() => {
+    const candidate = state.captureSet;
+    if (!candidate) return null;
+    if (
+      candidate.projectId !== state.selectedProjectId ||
+      candidate.revisionId !== state.selectedRevisionId ||
+      candidate.captureSetId !== state.selectedCaptureSetId
+    ) {
+      return null;
+    }
+    return candidate;
+  }, [state.captureSet, state.selectedProjectId, state.selectedRevisionId, state.selectedCaptureSetId]);
+
+  const activeEvaluation = useMemo(() => {
+    const candidate = state.evaluation;
+    if (!candidate || !activeSet) return null;
+    if (
+      candidate.projectId !== state.selectedProjectId ||
+      candidate.revisionId !== state.selectedRevisionId ||
+      candidate.captureSetId !== state.selectedCaptureSetId ||
+      candidate.policyVersion !== null ||
+      candidate.policyStatus !== null
+    ) {
+      return null;
+    }
+    return candidate;
+  }, [
+    state.evaluation,
+    activeSet,
+    state.selectedProjectId,
+    state.selectedRevisionId,
+    state.selectedCaptureSetId,
+  ]);
+
+  const inspectedObservation = useMemo(() => {
+    if (!inspectedSelection || !activeSet) return null;
+    if (
+      inspectedSelection.projectId !== activeSet.projectId ||
+      inspectedSelection.revisionId !== activeSet.revisionId ||
+      inspectedSelection.captureSetId !== activeSet.captureSetId
+    ) {
+      return null;
+    }
+    return (
+      activeSet.observations.find(
+        (obs) => obs.observationId === inspectedSelection.observationId,
+      ) ?? null
+    );
+  }, [inspectedSelection, activeSet]);
+
+  const pinnedCaptureMissingFromList =
+    Boolean(state.selectedCaptureSetId) &&
+    !state.captureSets.some((set) => set.captureSetId === state.selectedCaptureSetId);
+
   const routes = useMemo(
-    () => availableRoutes(state.captureSet, state.evaluation),
-    [state.captureSet, state.evaluation],
+    () => availableRoutes(activeSet, activeEvaluation),
+    [activeSet, activeEvaluation],
   );
 
   const filteredObservations = useMemo(
     () =>
-      filterObservations(state.captureSet?.observations ?? [], {
+      filterObservations(activeSet?.observations ?? [], {
         viewportFilter: state.viewportFilter,
         pageFilter: state.pageFilter,
         statusFilter: state.statusFilter,
       }),
-    [state.captureSet, state.viewportFilter, state.pageFilter, state.statusFilter],
+    [activeSet, state.viewportFilter, state.pageFilter, state.statusFilter],
   );
 
   const observedTokens = useMemo(
@@ -131,14 +211,14 @@ export function IntentDashboardView({
   const filteredViewports = useMemo(
     () =>
       filterViewportEvaluations(
-        state.evaluation?.viewports ?? [],
+        activeEvaluation?.viewports ?? [],
         state.viewportFilter,
       ),
-    [state.evaluation, state.viewportFilter],
+    [activeEvaluation, state.viewportFilter],
   );
 
   const filteredExcluded = useMemo(() => {
-    const items = state.evaluation?.excludedSlots ?? [];
+    const items = activeEvaluation?.excludedSlots ?? [];
     return items.filter((item) => {
       if (state.viewportFilter !== 'all' && viewportKeyOf(item.viewport) !== state.viewportFilter) {
         return false;
@@ -148,9 +228,8 @@ export function IntentDashboardView({
       }
       return true;
     });
-  }, [state.evaluation, state.viewportFilter, state.pageFilter]);
+  }, [activeEvaluation, state.viewportFilter, state.pageFilter]);
 
-  const activeSet = state.captureSet;
   const isBusy =
     state.projectsStatus === 'loading' ||
     state.captureSetsState === 'loading' ||
@@ -205,15 +284,19 @@ export function IntentDashboardView({
                 disabled={state.captureSets.length === 0}
                 onChange={(e) => onSelectCaptureSet(e.target.value)}
               >
-                {state.captureSets.length === 0 ? (
+                {state.captureSets.length === 0 && !state.selectedCaptureSetId && (
                   <option value="">No capture sets</option>
-                ) : (
-                  state.captureSets.map((set) => (
-                    <option key={set.captureSetId} value={set.captureSetId}>
-                      {set.captureSetId.slice(0, 14)}… ({set.status})
-                    </option>
-                  ))
                 )}
+                {pinnedCaptureMissingFromList && (
+                  <option value={state.selectedCaptureSetId}>
+                    {state.selectedCaptureSetId.slice(0, 14)}… (pinned · unavailable)
+                  </option>
+                )}
+                {state.captureSets.map((set) => (
+                  <option key={set.captureSetId} value={set.captureSetId}>
+                    {set.captureSetId.slice(0, 14)}… ({set.status})
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -327,15 +410,19 @@ export function IntentDashboardView({
                 disabled={state.captureSets.length === 0}
                 onChange={(e) => onSelectCaptureSet(e.target.value)}
               >
-                {state.captureSets.length === 0 ? (
+                {state.captureSets.length === 0 && !state.selectedCaptureSetId && (
                   <option value="">No capture sets</option>
-                ) : (
-                  state.captureSets.map((set) => (
-                    <option key={set.captureSetId} value={set.captureSetId}>
-                      {set.captureSetId.slice(0, 14)}… ({set.status})
-                    </option>
-                  ))
                 )}
+                {pinnedCaptureMissingFromList && (
+                  <option value={state.selectedCaptureSetId}>
+                    {state.selectedCaptureSetId.slice(0, 14)}… (pinned · unavailable)
+                  </option>
+                )}
+                {state.captureSets.map((set) => (
+                  <option key={set.captureSetId} value={set.captureSetId}>
+                    {set.captureSetId.slice(0, 14)}… ({set.status})
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -474,10 +561,15 @@ export function IntentDashboardView({
         {state.detailStatus === 'error' && (
           <div className={styles.noticeAlert} role="alert">
             <strong>
-              Evidence read failed
+              {state.detailErrorCode === 'not_found'
+                ? `Pinned capture set ${state.selectedCaptureSetId} is unavailable`
+                : `Evidence read failed for ${state.selectedCaptureSetId}`}
               {state.detailErrorCode ? ` (${state.detailErrorCode})` : ''}:
             </strong>{' '}
-            {state.detailError}{' '}
+            {state.detailError}
+            {state.captureSets.length > 0 && (
+              <> Select another capture set from the selector above to switch.</>
+            )}{' '}
             <button type="button" className={styles.button} onClick={onRefresh} style={{ marginLeft: 8 }}>
               Retry
             </button>
@@ -500,7 +592,7 @@ export function IntentDashboardView({
         )}
 
         {/* Empty state */}
-        {state.captureSetsState === 'empty' && !isBusy && (
+        {state.captureSetsState === 'empty' && !state.selectedCaptureSetId && !isBusy && (
           <section className={styles.emptyState}>
             <h2 className={styles.sectionTitle}>No capture sets for this revision</h2>
             <p className={styles.mutedText}>
@@ -597,7 +689,7 @@ export function IntentDashboardView({
         )}
 
         {/* 2. Cross-Page CTA Comparison */}
-        {state.evaluation && (
+        {activeEvaluation && (
           <section className={styles.section} aria-labelledby="comparison-heading">
             <div className={styles.sectionHeader}>
               <h2 id="comparison-heading" className={styles.sectionTitle}>
@@ -670,7 +762,7 @@ export function IntentDashboardView({
         )}
 
         {/* 3. Candidate Design Intent (Inferred, Advisory Only) */}
-        {state.evaluation && (
+        {activeEvaluation && (
           <section className={styles.section} aria-labelledby="inferred-heading">
             <div className={styles.sectionHeader}>
               <h2 id="inferred-heading" className={styles.sectionTitle}>
@@ -731,8 +823,9 @@ export function IntentDashboardView({
                       ? `${styles.evidenceEntry} ${styles.evidenceEntryUnavailable}`
                       : styles.evidenceEntry;
 
+                  const scopeKey = observationScopeKey(obs);
                   return (
-                    <article key={obs.observationId} className={entryClass}>
+                    <article key={scopeKey} className={entryClass}>
                       <div className={styles.evidenceHeader}>
                         <div>
                           <span className={styles.routeLabel}>{obs.route}</span>{' '}
@@ -792,7 +885,18 @@ export function IntentDashboardView({
                         </p>
                       )}
 
-                      <ObservationThumbnail obs={obs} onInspect={setInspectedObservation} />
+                      <ObservationThumbnail
+                        key={scopeKey}
+                        obs={obs}
+                        onInspect={(selected) =>
+                          setInspectedSelection({
+                            projectId: selected.projectId,
+                            revisionId: selected.revisionId,
+                            captureSetId: selected.captureSetId,
+                            observationId: selected.observationId,
+                          })
+                        }
+                      />
                     </article>
                   );
                 })}
@@ -906,7 +1010,7 @@ export function IntentDashboardView({
 
       <ScreenshotInspectorDialog
         observation={inspectedObservation}
-        onClose={() => setInspectedObservation(null)}
+        onClose={() => setInspectedSelection(null)}
       />
     </div>
   );

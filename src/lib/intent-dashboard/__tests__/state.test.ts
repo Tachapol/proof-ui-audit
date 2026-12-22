@@ -13,12 +13,17 @@ import {
 import type { ApiCaptureSetResponse, ApiObservation } from '../types';
 
 function makeObs(overrides: Partial<ApiObservation> = {}): ApiObservation {
+  const projectId = overrides.projectId ?? 'prj_11111111-1111-4111-8111-111111111111';
+  const revisionId = overrides.revisionId ?? 'rev_11111111-1111-4111-8111-111111111111';
+  const captureSetId = overrides.captureSetId ?? 'set_11111111-1111-4111-8111-111111111111';
+  const captureId = overrides.captureId ?? 'cap_11111111-1111-4111-8111-111111111111';
+  const artifactId = 'art_11111111-1111-4111-8111-111111111111';
   return {
-    projectId: 'prj_11111111-1111-4111-8111-111111111111',
-    revisionId: 'rev_11111111-1111-4111-8111-111111111111',
+    projectId,
+    revisionId,
     contractVersion: 'proofui.cta-intent/1.0.0',
-    captureSetId: 'set_11111111-1111-4111-8111-111111111111',
-    captureId: 'cap_11111111-1111-4111-8111-111111111111',
+    captureSetId,
+    captureId,
     observationId: 'obs_' + '1'.repeat(64),
     pageId: 'page_cart1111',
     route: '/cart.html',
@@ -64,9 +69,9 @@ function makeObs(overrides: Partial<ApiObservation> = {}): ApiObservation {
       normalized: '#9E3F1C',
     },
     artifact: {
-      id: 'art_11111111-1111-4111-8111-111111111111',
-      captureId: 'cap_11111111-1111-4111-8111-111111111111',
-      href: '/api/projects/prj_11111111-1111-4111-8111-111111111111/intent/artifacts/art_11111111-1111-4111-8111-111111111111?revisionId=rev_1&captureSetId=set_1&captureId=cap_1',
+      id: artifactId,
+      captureId,
+      href: `/api/projects/${projectId}/intent/artifacts/${artifactId}?revisionId=${revisionId}&captureSetId=${captureSetId}&captureId=${captureId}`,
       mimeType: 'image/png',
       sha256: 'd'.repeat(64),
       byteLength: 1200,
@@ -243,5 +248,281 @@ describe('M3 intent dashboard state & hygiene', () => {
     expect(apiSource).not.toContain('policy-decisions');
     expect(apiSource).not.toContain("method: 'POST'");
     expect(apiSource).not.toContain('Authorization');
+  });
+
+  it('repro 1: preserves explicitly pinned unavailable capture set instead of substituting another or clearing it', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const rev = 'rev_aaaa1111';
+    const setMissing = 'set_99999999-9999-4999-8999-999999999999';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+    const setB = 'set_22222222-2222-4222-8222-222222222222';
+
+    let state = createInitialIntentDashboardState({ projectId, revisionId: rev, captureSetId: setMissing });
+    state = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 1 });
+    const afterOtherSets = intentDashboardReducer(state, {
+      type: 'capture_sets_loaded',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSets: [makeSet(setA, rev), makeSet(setB, rev)],
+    });
+    expect(afterOtherSets.selectedCaptureSetId).toBe(setMissing);
+
+    const afterEmpty = intentDashboardReducer(state, {
+      type: 'capture_sets_loaded',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSets: [],
+    });
+    expect(afterEmpty.selectedCaptureSetId).toBe(setMissing);
+  });
+
+  it('repro 2: rejects mismatched detail and evaluation envelopes even when action wrapper IDs match', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const rev = 'rev_aaaa1111';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+    const setB = 'set_22222222-2222-4222-8222-222222222222';
+
+    let state = createInitialIntentDashboardState({ projectId, revisionId: rev, captureSetId: setA });
+    state = intentDashboardReducer(state, { type: 'detail_loading', seq: 1 });
+
+    const mismatchedDetail = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSetId: setA,
+      captureSet: makeSet(setB, rev),
+      evaluation: null,
+    });
+    expect(mismatchedDetail.detailStatus).toBe('error');
+    expect(mismatchedDetail.captureSet).toBeNull();
+
+    const mismatchedEval = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSetId: setA,
+      captureSet: makeSet(setA, rev),
+      evaluation: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        workflowMappingVersion: 'workflow-map/1.0.0',
+        projectId,
+        revisionId: rev,
+        captureSetId: setB,
+        bundleSha256: 'c'.repeat(64),
+        stateId: 'state_cart_default_v1',
+        renderMode: 'frozen_original_http',
+        producerVersions: ['cta-dom/1.0.2'],
+        policyVersion: null,
+        policyStatus: null,
+        isWcagResult: false,
+        constraintsOptimization: false,
+        integrityFailures: [],
+        excludedCount: 0,
+        excludedSlots: [],
+        viewports: [],
+        evaluatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    });
+    expect(mismatchedEval.detailStatus).toBe('error');
+    expect(mismatchedEval.captureSet).toBeNull();
+    expect(mismatchedEval.evaluation).toBeNull();
+  });
+
+  it('repro 3: preserves pinned capture and detail error when list refresh fails', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const rev = 'rev_aaaa1111';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+
+    let state = createInitialIntentDashboardState({ projectId, revisionId: rev, captureSetId: setA });
+    state = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 1 });
+    state = intentDashboardReducer(state, { type: 'detail_loading', seq: 1 });
+    state = intentDashboardReducer(state, {
+      type: 'detail_failed',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSetId: setA,
+      error: 'Detail unavailable',
+      code: 'not_found',
+    });
+    state = intentDashboardReducer(state, {
+      type: 'capture_sets_failed',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      error: 'List refresh failed',
+      code: 'internal_error',
+    });
+    expect(state.selectedCaptureSetId).toBe(setA);
+    expect(state.detailStatus).toBe('error');
+    expect(state.detailError).toBe('Detail unavailable');
+  });
+
+  it('repro 4: preserves selected capture set and loaded list when re-applying the same revision', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const rev = 'rev_aaaa1111';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+
+    let state = createInitialIntentDashboardState({ projectId, revisionId: rev, captureSetId: setA });
+    state = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 1 });
+    state = intentDashboardReducer(state, {
+      type: 'capture_sets_loaded',
+      seq: 1,
+      projectId,
+      revisionId: rev,
+      captureSets: [makeSet(setA, rev)],
+    });
+    const afterSameRev = intentDashboardReducer(state, { type: 'apply_revision', revisionId: rev });
+    expect(afterSameRev.selectedCaptureSetId).toBe(setA);
+    expect(afterSameRev.captureSets).toHaveLength(1);
+  });
+
+  it('validates artifact href full scope and rejects path traversal, duplicate queries, and mismatched IDs', () => {
+    const scope = {
+      projectId: 'prj_11111111-1111-4111-8111-111111111111',
+      revisionId: 'rev_11111111-1111-4111-8111-111111111111',
+      captureSetId: 'set_11111111-1111-4111-8111-111111111111',
+      captureId: 'cap_11111111-1111-4111-8111-111111111111',
+      artifactId: 'art_11111111-1111-4111-8111-111111111111',
+    };
+    const valid = `/api/projects/${scope.projectId}/intent/artifacts/${scope.artifactId}?revisionId=${scope.revisionId}&captureSetId=${scope.captureSetId}&captureId=${scope.captureId}`;
+    expect(isSafeArtifactHref(valid, scope)).toBe(true);
+    expect(isSafeArtifactHref(valid.replace(scope.projectId, 'prj_other'), scope)).toBe(false);
+    expect(isSafeArtifactHref(valid.replace(scope.revisionId, 'rev_other'), scope)).toBe(false);
+    expect(isSafeArtifactHref(valid.replace(scope.captureSetId, 'set_other'), scope)).toBe(false);
+    expect(isSafeArtifactHref(valid.replace(scope.captureId, 'cap_other'), scope)).toBe(false);
+    expect(isSafeArtifactHref(valid.replace(scope.artifactId, 'art_other'), scope)).toBe(false);
+    expect(isSafeArtifactHref(`${valid}&captureSetId=set_other`, scope)).toBe(false);
+    expect(isSafeArtifactHref('/api/projects/../intent/artifacts/art_1?revisionId=r&captureSetId=s&captureId=c')).toBe(false);
+    expect(isSafeArtifactHref('/api/projects/prj_1/intent/artifacts/art_1/extra?revisionId=r&captureSetId=s&captureId=c')).toBe(false);
+  });
+
+  it('rejects policy-bearing evaluations, cross-capture observations, and handles disappearing pins and explicit recovery', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const revA = 'rev_aaaa1111';
+    const revB = 'rev_bbbb2222';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+    const setB = 'set_22222222-2222-4222-8222-222222222222';
+
+    // Scenario 1: Pinned setA disappears on refresh -> clears stale data, keeps pin, shows error.
+    let state = createInitialIntentDashboardState({ projectId, revisionId: revA, captureSetId: setA });
+    state = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 1 });
+    state = intentDashboardReducer(state, {
+      type: 'capture_sets_loaded',
+      seq: 1,
+      projectId,
+      revisionId: revA,
+      captureSets: [makeSet(setA, revA), makeSet(setB, revA)],
+    });
+    state = intentDashboardReducer(state, { type: 'detail_loading', seq: 1 });
+    state = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 1,
+      projectId,
+      revisionId: revA,
+      captureSetId: setA,
+      captureSet: makeSet(setA, revA, [makeObs({ revisionId: revA, captureSetId: setA })]),
+      evaluation: null,
+    });
+    expect(state.detailStatus).toBe('ready');
+
+    state = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 2 });
+    state = intentDashboardReducer(state, {
+      type: 'capture_sets_loaded',
+      seq: 2,
+      projectId,
+      revisionId: revA,
+      captureSets: [makeSet(setB, revA)],
+    });
+    expect(state.selectedCaptureSetId).toBe(setA);
+    expect(state.captureSetPinned).toBe(true);
+    expect(state.detailStatus).toBe('error');
+    expect(state.detailErrorCode).toBe('not_found');
+    expect(state.captureSet).toBeNull();
+
+    // Scenario 6: Explicit user selection recovers cleanly to setB.
+    state = intentDashboardReducer(state, { type: 'select_capture_set', captureSetId: setB });
+    expect(state.selectedCaptureSetId).toBe(setB);
+    expect(state.captureSetPinned).toBe(true);
+    expect(state.detailStatus).toBe('idle');
+    expect(state.detailError).toBeNull();
+
+    // Scenario 3: Observation from setA embedded inside setB detail envelope must be rejected.
+    state = intentDashboardReducer(state, { type: 'detail_loading', seq: 2 });
+    const crossObs = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 2,
+      projectId,
+      revisionId: revA,
+      captureSetId: setB,
+      captureSet: makeSet(setB, revA, [makeObs({ revisionId: revA, captureSetId: setA })]),
+      evaluation: null,
+    });
+    expect(crossObs.detailStatus).toBe('error');
+    expect(crossObs.detailErrorCode).toBe('response_scope_mismatch');
+    expect(crossObs.captureSet).toBeNull();
+
+    // Scenario 3: Evaluation with unexpected policyVersion must be rejected in read-only M3.
+    const policyEval = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 2,
+      projectId,
+      revisionId: revA,
+      captureSetId: setB,
+      captureSet: makeSet(setB, revA, [makeObs({ revisionId: revA, captureSetId: setB })]),
+      evaluation: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        workflowMappingVersion: 'workflow-map/1.0.0',
+        projectId,
+        revisionId: revA,
+        captureSetId: setB,
+        bundleSha256: 'c'.repeat(64),
+        stateId: 'state_cart_default_v1',
+        renderMode: 'frozen_original_http',
+        producerVersions: ['cta-dom/1.0.2'],
+        policyVersion: 1,
+        policyStatus: 'approved',
+        isWcagResult: false,
+        constraintsOptimization: false,
+        integrityFailures: [],
+        excludedCount: 0,
+        excludedSlots: [],
+        viewports: [],
+        evaluatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    });
+    expect(policyEval.detailStatus).toBe('error');
+    expect(policyEval.detailErrorCode).toBe('response_scope_mismatch');
+    expect(policyEval.evaluation).toBeNull();
+
+    // Scenario 4 (list fails first, then detail fails) keeps pinned selection and error.
+    let errState = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 3 });
+    errState = intentDashboardReducer(errState, {
+      type: 'capture_sets_failed',
+      seq: 3,
+      projectId,
+      revisionId: revA,
+      error: 'List failed',
+      code: 'internal_error',
+    });
+    expect(errState.selectedCaptureSetId).toBe(setB);
+    expect(errState.captureSetsState).toBe('error');
+
+    // Scenario 5: Mismatched list envelope is rejected without overwriting pinned captureSetId.
+    let listMismatch = intentDashboardReducer(state, { type: 'capture_sets_loading', seq: 4 });
+    listMismatch = intentDashboardReducer(listMismatch, {
+      type: 'capture_sets_loaded',
+      seq: 4,
+      projectId,
+      revisionId: revA,
+      captureSets: [makeSet(setB, revB)],
+    });
+    expect(listMismatch.captureSetsState).toBe('error');
+    expect(listMismatch.captureSetsErrorCode).toBe('response_scope_mismatch');
+    expect(listMismatch.selectedCaptureSetId).toBe(setB);
   });
 });
