@@ -7,6 +7,7 @@ import { auditSelection, cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath
 import { ProjectStore } from '@/lib/project/backend/store';
 import { jobAvailability, workerHealth } from '@/lib/project/backend/worker-health';
 import { handleIntentGet, handleIntentPost } from '@/lib/project/intent/api';
+import { handleProjectReportGet } from '@/lib/project/report/api';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -39,6 +40,9 @@ export function GET(request: Request, context: RouteContext) {
     const projectId = parse(ProjectIdSchema, id);
     if (parts.length >= 2 && resource === 'intent') {
       return handleIntentGet(request, projectId, parts.slice(2));
+    }
+    if (parts.length === 2 && resource === 'report') {
+      return handleProjectReportGet(request, projectId);
     }
     const snapshot = await store.read(projectId);
     if (parts.length === 1) return json({ project: snapshot.project, auditSelection: auditSelection(snapshot) });

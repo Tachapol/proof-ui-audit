@@ -369,6 +369,23 @@ export function IntentDashboardView({
     state.captureSetsState === 'loading' ||
     state.detailStatus === 'loading';
 
+  const reportHref = useMemo(() => {
+    const params = new URLSearchParams();
+    if (state.selectedProjectId) params.set('project', state.selectedProjectId);
+    if (state.selectedRevisionId) params.set('revision', state.selectedRevisionId);
+    if (state.selectedCaptureSetId) params.set('captureSet', state.selectedCaptureSetId);
+    if (state.selectedPolicyVersion !== null) {
+      params.set('policyVersion', String(state.selectedPolicyVersion));
+    }
+    const qs = params.toString();
+    return `/report${qs ? `?${qs}` : ''}`;
+  }, [
+    state.selectedProjectId,
+    state.selectedRevisionId,
+    state.selectedCaptureSetId,
+    state.selectedPolicyVersion,
+  ]);
+
   return (
     <div className={styles.pageRoot}>
       <a href="#intent-dashboard-main" className={styles.skipLink}>
@@ -384,6 +401,9 @@ export function IntentDashboardView({
             </Link>
             <Link href="/project-map" className={styles.navLink}>
               Project Map
+            </Link>
+            <Link href={reportHref} className={styles.navLink}>
+              Report
             </Link>
             <div className={`${styles.divider} ${styles.desktopOnly}`} aria-hidden="true" />
             <div className={styles.desktopOnly} style={{ alignItems: 'center', gap: 8, minWidth: 0 }}>
