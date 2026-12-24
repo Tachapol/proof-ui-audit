@@ -1,4 +1,5 @@
 import { contractVersion, viewports, type CaptureReason, type CaptureViewport, type Observation } from './contract';
+import { viewportKey } from './policy-contract';
 import type {
   ApiObservation,
   ApprovedPolicyOutcome,
@@ -16,7 +17,6 @@ import type {
 import type { InspectedCaptureSet } from './store';
 import { isValidCheckoutProgressionSlot, mapWorkflowAction, WORKFLOW_MAPPING_VERSION } from './workflow-action';
 
-const viewportKey = (vp: CaptureViewport) => `${vp.width}x${vp.height}@${vp.deviceScaleFactor}`;
 const sameViewport = (a: CaptureViewport, b: CaptureViewport) =>
   a.width === b.width && a.height === b.height && a.deviceScaleFactor === b.deviceScaleFactor;
 
@@ -106,7 +106,7 @@ function matchesExceptionExactly(
   exc: CtaScopedException,
 ): boolean {
   if (exc.ruleId !== ruleId) return false;
-  if (exc.policyVersion !== policyVersion) return false;
+  if (exc.policyVersion > policyVersion) return false;
   if (!exc.applicableRevisionIds.includes(revisionId)) return false;
   if (exc.allowedColor !== normalizedColor) return false;
   if (exc.scope.pageId !== 'all' && exc.scope.pageId !== obs.pageId) return false;
@@ -381,6 +381,21 @@ export function evaluateCaptureSet(
           targetColor: policy.rule.targetColor,
           applicable: false,
           inapplicabilityReason: 'revision_not_applicable',
+          outcome: null,
+          slotOutcomes: [],
+        };
+      } else if (
+        (policy.rule.scope.viewports !== 'all' && !policy.rule.scope.viewports.some(scope => sameViewport(scope, vp)))
+        || (cart?.evaluationStatus === 'verified' && checkout?.evaluationStatus === 'verified'
+          && !isInRuleScope(cart, policy.rule.scope) && !isInRuleScope(checkout, policy.rule.scope))
+      ) {
+        approved = {
+          sourceKind: 'designer_approved',
+          policyVersion: policy.policyVersion,
+          ruleId: policy.rule.ruleId,
+          targetColor: policy.rule.targetColor,
+          applicable: false,
+          inapplicabilityReason: 'scope_not_applicable',
           outcome: null,
           slotOutcomes: [],
         };

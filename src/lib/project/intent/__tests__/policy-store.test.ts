@@ -1,15 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildImportedProject } from '../../backend/import';
 import { ProjectStore } from '../../backend/store';
 import { contractVersion, extractorVersion, stateDefinition, stateId, viewports, type CaptureSet } from '../contract';
 import { fixtureRoute, manifest, sha256 } from '../fixtures';
+import type { PolicyDecisionRequest } from '../policy-contract';
 import { IntentPolicyStore } from '../policy-store';
 import { IntentCaptureStore, observationIdentity } from '../store';
+
+vi.mock(import('node:fs/promises'), async importOriginal => {
+  const fs = await importOriginal();
+  return { ...fs, rename: vi.fn(fs.rename) };
+});
 
 describe('M2 immutable policy store & staging cleanup (T04, T13, T14, T21)', () => {
   let root: string;
@@ -134,124 +140,53 @@ describe('M2 immutable policy store & staging cleanup (T04, T13, T14, T21)', () 
     if (root) await rm(root, { recursive: true, force: true });
   });
 
-  it('persists immutable v1/v2/v3 history, rejects stale/conflicting writes, and leaves HTML/receipts untouched', async () => {
-    const actor = { actorId: 'designer-a', authMode: 'local_workspace' as const };
-    const evidenceRefs = [{ revisionId, captureSetId, observationIds: obsIds }];
-
-    // Concurrent v1 writes -> exactly one succeeds, one fails with conflict.
-    const [r1, r2] = await Promise.allSettled([
-      policyStore.recordDecision(projectId, {
-        action: 'standardize',
-        expectedPriorVersion: 0,
-        cohort: 'checkout_progression',
-        property: 'background-color',
-        targetColor: '#9E3F1C',
-        applicableRevisionIds: [revisionId],
-        scope: { pageIds: [cartPageId, checkoutPageId], elementKeys: 'all', browserRoles: 'all', stateIds: [stateId], viewports: 'all' },
-        evidenceRefs,
-        rationale: 'Standardize checkout progression to terracotta.',
-      }, actor, captureStore),
-      policyStore.recordDecision(projectId, {
-        action: 'keep_pending_review',
-        expectedPriorVersion: 0,
-        applicableRevisionIds: [revisionId],
-        evidenceRefs,
-        rationale: 'Concurrent pending review attempt.',
-      }, actor, captureStore),
-    ]);
-    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
-    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
-    expect(fulfilled).toHaveLength(1);
-    expect(rejected).toHaveLength(1);
-
-    const v1 = (await policyStore.readVersion(projectId, 1));
-    expect(v1.policyVersion).toBe(1);
-    expect(v1.constraintsOptimization).toBe(false);
-
-    // Ensure v1 is an approved rule for subsequent exception tests.
-    let current = v1;
-    if (v1.status !== 'approved') {
-      current = await policyStore.recordDecision(projectId, {
-        action: 'standardize',
-        expectedPriorVersion: 1,
-        cohort: 'checkout_progression',
-        property: 'background-color',
-        targetColor: '#9E3F1C',
-        applicableRevisionIds: [revisionId],
-        scope: { pageIds: [cartPageId, checkoutPageId], elementKeys: 'all', browserRoles: 'all', stateIds: [stateId], viewports: 'all' },
-        evidenceRefs,
-        rationale: 'Approve standardized rule.',
-      }, actor, captureStore);
-    }
-
-    const ruleId = current.rule!.ruleId;
-
-    // Reject stale expectedPriorVersion.
-    await expect(policyStore.recordDecision(projectId, {
-      action: 'keep_pending_review',
+  it('publishes immutable history, recovers interrupted publication, and leaves HTML and receipts untouched', async () => {
+    const actor = { actorId: 'designer-a', authMode: 'owner_session' as const };
+    const request: PolicyDecisionRequest = {
+      action: 'standardize',
       expectedPriorVersion: 0,
+      cohort: 'checkout_progression',
+      property: 'background-color',
+      targetColor: '#9E3F1C',
       applicableRevisionIds: [revisionId],
-      evidenceRefs,
-      rationale: 'Stale decision.',
-    }, actor, captureStore)).rejects.toThrow(/expected prior policy version/i);
+      scope: {
+        pageIds: [cartPageId, checkoutPageId],
+        elementKeys: [`${cartPageId}:#cart-proceed-checkout`, `${checkoutPageId}:#checkout-submit-btn`],
+        browserRoles: ['link', 'button'],
+        stateIds: [stateId],
+        viewports: [viewports[0]],
+      },
+      evidenceRefs: [{ revisionId, captureSetId, observationIds: obsIds }],
+      rationale: 'Standardize checkout progression to terracotta.',
+    };
 
-    // Reject exception matching targetColor.
-    await expect(policyStore.recordDecision(projectId, {
-      action: 'approve_scoped_exception',
-      expectedPriorVersion: current.policyVersion,
-      ruleId,
-      allowedColor: '#9E3F1C',
-      applicableRevisionIds: [revisionId],
-      scope: { pageId: checkoutPageId, elementKey: 'all', browserRole: 'button', stateId, viewport: viewports[0] },
-      evidenceRefs,
-      rationale: 'Invalid same-color exception.',
-    }, actor, captureStore)).rejects.toThrow(/must differ/i);
+    const [first, competing] = await Promise.allSettled([
+      policyStore.recordDecision(projectId, request, actor, captureStore),
+      policyStore.recordDecision(projectId, { ...request, targetColor: '#315C8F' }, actor, captureStore),
+    ]);
+    expect(first.status).toBe('fulfilled');
+    expect(competing).toMatchObject({ status: 'rejected', reason: { code: 'conflict' } });
+    const v1 = await policyStore.readVersion(projectId, 1);
+    const v1Path = path.join(policyStore.directory, projectId, 'policy', 'versions', 'v1.json');
+    const v1Bytes = await readFile(v1Path);
 
-    // Reject exception widening outside rule scope (pageId: 'all' when rule pins specific pageIds).
-    await expect(policyStore.recordDecision(projectId, {
-      action: 'approve_scoped_exception',
-      expectedPriorVersion: current.policyVersion,
-      ruleId,
-      allowedColor: '#315C8F',
-      applicableRevisionIds: [revisionId],
-      scope: { pageId: 'all', elementKey: 'all', browserRole: 'button', stateId, viewport: viewports[0] },
-      evidenceRefs,
-      rationale: 'Too broad exception scope.',
-    }, actor, captureStore)).rejects.toThrow(/strictly within/i);
+    // Interrupt publication after the version file is staged, before index rename.
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(rename).mockImplementationOnce(actual.rename)
+      .mockRejectedValueOnce(new Error('Injected failure publishing policy index'));
+    await expect(policyStore.recordDecision(projectId, { ...request, expectedPriorVersion: 1 }, actor, captureStore))
+      .rejects.toThrow('Injected failure publishing policy index');
 
-    // Approve valid scoped exception.
-    const withExc = await policyStore.recordDecision(projectId, {
-      action: 'approve_scoped_exception',
-      expectedPriorVersion: current.policyVersion,
-      ruleId,
-      allowedColor: '#315C8F',
-      applicableRevisionIds: [revisionId],
-      scope: { pageId: checkoutPageId, elementKey: `${checkoutPageId}:#checkout-submit-btn`, browserRole: 'button', stateId, viewport: viewports[0] },
-      evidenceRefs,
-      rationale: 'Allow Checkout blue at desktop.',
+    const reopened = new IntentPolicyStore(new ProjectStore(projects.directory), captureStore.directory);
+    expect(await reopened.listVersions(projectId)).toEqual([v1]);
+    await expect(reopened.readVersion(projectId, 2)).rejects.toMatchObject({ code: 'not_found' });
+    const v2 = await reopened.recordDecision(projectId, {
+      ...request, expectedPriorVersion: 1, targetColor: '#315C8F',
     }, actor, captureStore);
-    expect(withExc.exceptions).toHaveLength(1);
+    expect(v2).toMatchObject({ policyVersion: 2, rule: { targetColor: '#315C8F' }, constraintsOptimization: false });
+    expect(await reopened.listVersions(projectId)).toEqual([v1, v2]);
+    expect(await readFile(v1Path)).toEqual(v1Bytes);
 
-    // Reject conflicting overlapping exception (same scope, different color).
-    await expect(policyStore.recordDecision(projectId, {
-      action: 'approve_scoped_exception',
-      expectedPriorVersion: withExc.policyVersion,
-      ruleId,
-      allowedColor: '#224466',
-      applicableRevisionIds: [revisionId],
-      scope: { pageId: checkoutPageId, elementKey: `${checkoutPageId}:#checkout-submit-btn`, browserRole: 'button', stateId, viewport: viewports[0] },
-      evidenceRefs,
-      rationale: 'Conflicting color exception.',
-    }, actor, captureStore)).rejects.toThrow(/overlaps/i);
-
-    // Simulate restart with fresh store instances; verify historical versions remain immutable.
-    const restartedPolicy = new IntentPolicyStore(new ProjectStore(projects.directory), captureStore.directory);
-    const list = await restartedPolicy.listVersions(projectId);
-    expect(list.length).toBe(withExc.policyVersion);
-    expect(await restartedPolicy.readVersion(projectId, 1)).toEqual(v1);
-    expect(await restartedPolicy.readVersion(projectId, withExc.policyVersion)).toEqual(withExc);
-
-    // T14: zero mutation of project HTML, revision ID, or receipt bytes.
     const afterProject = await projects.read(projectId);
     expect(afterProject.project.revision.revisionId).toBe(revisionId);
     expect(afterProject.htmlByPage).toEqual(htmlBefore);

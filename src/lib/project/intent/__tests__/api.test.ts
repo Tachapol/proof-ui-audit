@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POST as signIn } from '@/app/api/intent/owner-session/route';
 import { GET, POST } from '@/app/api/projects/[[...parts]]/route';
 import { respond } from '../../backend/http';
 import { enqueueAudit, ProjectAuditWorker } from '../../backend/jobs';
@@ -13,10 +14,51 @@ import { handleIntentGet, handleIntentPost, type IntentApiDependencies } from '.
 import { IntentCaptureManager, type CaptureRunner } from '../capture-jobs';
 import { contractVersion, extractorVersion, stateDefinition, stateId, viewports, type CaptureSet } from '../contract';
 import { fixtureRoute, loadFrozenFixtures, manifest, sha256 } from '../fixtures';
+import type { PolicyDecisionRequest } from '../policy-contract';
 import { IntentPolicyStore } from '../policy-store';
 import { IntentCaptureStore, observationIdentity } from '../store';
 
 const configuredFrozenFixtureDir = process.env.PROOFUI_FROZEN_FIXTURE_DIR;
+const ownerOrigin = 'http://127.0.0.1:3123';
+const browserHeaders = { Host: '127.0.0.1:3123', Origin: ownerOrigin, 'Sec-Fetch-Site': 'same-origin' };
+
+function standardize(
+  set: CaptureSet,
+  targetColor = '#9E3F1C',
+  expectedPriorVersion = 0,
+): Extract<PolicyDecisionRequest, { action: 'standardize' }> {
+  return {
+    action: 'standardize',
+    expectedPriorVersion,
+    cohort: 'checkout_progression',
+    property: 'background-color',
+    targetColor,
+    applicableRevisionIds: [set.revisionId],
+    scope: {
+      pageIds: [...new Set(set.observations.map(obs => obs.pageId))],
+      elementKeys: [...new Set(set.observations.map(obs => obs.element!.key))],
+      browserRoles: [...new Set(set.observations.map(obs => obs.classification!.browserRole))],
+      stateIds: [stateId],
+      viewports: [...viewports],
+    },
+    evidenceRefs: [{
+      revisionId: set.revisionId,
+      captureSetId: set.captureSetId,
+      observationIds: set.observations.map(obs => obs.observationId),
+    }],
+    rationale: 'Standardize the verified CTA comparison.',
+  };
+}
+
+async function ownerHeaders() {
+  const ownerSecret = randomUUID().replaceAll('-', '').repeat(2);
+  vi.stubEnv('PROOFUI_INTENT_POLICY_WRITES_ENABLED', '1');
+  vi.stubEnv('PROOFUI_INTENT_OWNER_ORIGIN', ownerOrigin);
+  vi.stubEnv('PROOFUI_INTENT_OWNER_SECRET', ownerSecret);
+  const session = await signIn(makeRequest('POST', '/api/intent/owner-session', { ownerSecret }, browserHeaders));
+  expect(session.status).toBe(200);
+  return { ...browserHeaders, Cookie: session.headers.get('set-cookie')!.split(';')[0] };
+}
 
 vi.mock(import('node:fs/promises'), async (importOriginal) => {
   const fs = await importOriginal();
@@ -573,35 +615,16 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
 
     // Reject client-supplied approvedBy.
     const spoofed = await respond(() => handleIntentPost(
-      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {
-        action: 'standardize',
-        expectedPriorVersion: 0,
-        cohort: 'checkout_progression',
-        property: 'background-color',
-        targetColor: '#9E3F1C',
-        applicableRevisionIds: [revisionId],
-        scope: { pageIds: 'all', elementKeys: 'all', browserRoles: 'all', stateIds: 'all', viewports: 'all' },
-        evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: set.observations.map((o) => o.observationId) }],
-        rationale: 'Spoof attempt.',
-        approvedBy: 'impostor',
-      }, { Authorization: 'Bearer secret-token' }),
+      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`,
+        { ...standardize(set), approvedBy: 'impostor' }, { Authorization: 'Bearer secret-token' }),
       projectId, ['policy-decisions'], deps,
     ));
     expect(spoofed.status).toBe(400);
 
     // Record v1 policy via authenticated request.
     const v1Res = await respond(() => handleIntentPost(
-      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`, {
-        action: 'standardize',
-        expectedPriorVersion: 0,
-        cohort: 'checkout_progression',
-        property: 'background-color',
-        targetColor: '#9E3F1C',
-        applicableRevisionIds: [revisionId],
-        scope: { pageIds: 'all', elementKeys: 'all', browserRoles: 'all', stateIds: 'all', viewports: 'all' },
-        evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: set.observations.map((o) => o.observationId) }],
-        rationale: 'Standardize CTA fill.',
-      }, { Authorization: 'Bearer secret-token' }),
+      makeRequest('POST', `/api/projects/${projectId}/intent/policy-decisions`,
+        standardize(set), { Authorization: 'Bearer secret-token' }),
       projectId, ['policy-decisions'], deps,
     ));
     expect(v1Res.status).toBe(201);
@@ -774,8 +797,88 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
     },
   );
 
+  it('authorizes only evidence-matched exceptions and preserves prior versions and viewport scope', async () => {
+    const { set, receiptPath } = await publishPair(undefined, '#315C8F');
+    const receiptBefore = await readFile(receiptPath);
+    const headers = await ownerHeaders();
+    const deps = { projects, captureStore, policyStore, captureManager: new IntentCaptureManager(projects, captureStore) };
+    const base = `/api/projects/${projectId}/intent`;
+    const post = (body: unknown, requestHeaders: Record<string, string> = headers) => respond(() => handleIntentPost(
+      makeRequest('POST', base + '/policy-decisions', body, requestHeaders), projectId, ['policy-decisions'], deps,
+    ));
+    const evaluate = async (version: number) => {
+      const result = await respond(() => handleIntentGet(
+        makeRequest('GET', base + `/evaluations?revisionId=${revisionId}&captureSetId=${set.captureSetId}&policyVersion=${version}`),
+        projectId, ['evaluations'], deps,
+      ));
+      expect(result.status).toBe(200);
+      return result.json();
+    };
+    const submission = standardize(set);
+    expect((await post(submission, {})).status).toBe(401);
+    expect((await post(submission, { ...headers, Origin: 'http://127.0.0.1:4001' })).status).toBe(403);
+    expect((await post({ ...submission, decidedBy: 'impostor' })).status).toBe(400);
+    expect(await policyStore.listVersions(projectId)).toEqual([]);
+    const approved = await post(submission);
+    expect(approved.status).toBe(201);
+    const v1 = await approved.json();
+    expect(v1).toMatchObject({ policyVersion: 1, authMode: 'owner_session', decidedBy: 'reviewer-m2' });
+    const exceptionFor = (obs: CaptureSet['observations'][number], expectedPriorVersion: number) => ({
+      action: 'approve_scoped_exception',
+      expectedPriorVersion,
+      ruleId: v1.rule.ruleId,
+      allowedColor: '#315C8F',
+      applicableRevisionIds: [revisionId],
+      scope: {
+        pageId: obs.pageId, elementKey: obs.element!.key, browserRole: obs.classification!.browserRole,
+        stateId: obs.stateId, viewport: obs.viewport,
+      },
+      evidenceRefs: [{ revisionId, captureSetId: set.captureSetId, observationIds: [obs.observationId] }],
+      rationale: 'Allow the verified Checkout fill in this viewport only.',
+    });
+    const desktop = exceptionFor(set.observations[2], 1);
+    expect((await post({ ...desktop, allowedColor: '#112233' })).status).toBe(400);
+    expect((await post({ ...desktop, scope: { ...desktop.scope, elementKey: 'all' } })).status).toBe(400);
+    expect((await post({ ...desktop, scope: { ...desktop.scope, viewport: viewports[1] } })).status).toBe(400);
+    const artifact = set.observations[2].artifact!;
+    const blob = path.join(path.dirname(receiptPath), artifact.captureId, artifact.id + '.png');
+    await unlink(blob);
+    const corrupt = await post(desktop);
+    expect(corrupt.status).toBe(422);
+    expect(await corrupt.json()).toMatchObject({ error: { code: 'artifact_integrity_mismatch' } });
+    await writeFile(blob, pngDesktop);
+
+    const desktopApproved = await post(desktop);
+    expect(desktopApproved.status).toBe(201);
+    const v2 = await desktopApproved.json();
+    expect(v2.exceptions).toEqual([expect.objectContaining({
+      policyVersion: 2, approvedBy: 'reviewer-m2', scope: desktop.scope, allowedColor: '#315C8F',
+    })]);
+    const stale = await post(desktop);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: { currentPolicyVersion: 2, expectedPriorVersion: 1 } });
+    const overlap = await post({ ...desktop, expectedPriorVersion: 2 });
+    expect(overlap.status).toBe(409);
+    expect(await overlap.json()).toMatchObject({ error: { conflictingExceptionId: v2.exceptions[0].exceptionId } });
+
+    const v2Result = await evaluate(2);
+    expect(v2Result.viewports.map((vp: { approved: { outcome: string } }) => vp.approved.outcome))
+      .toEqual(['approved_exception', 'policy_violation']);
+    const mobileApproved = await post(exceptionFor(set.observations[3], 2));
+    expect(mobileApproved.status).toBe(201);
+    const v3 = await mobileApproved.json();
+    expect(v3.exceptions.map((entry: { policyVersion: number }) => entry.policyVersion)).toEqual([2, 3]);
+    expect((await evaluate(3)).viewports.map((vp: { approved: { outcome: string } }) => vp.approved.outcome))
+      .toEqual(['approved_exception', 'approved_exception']);
+    expect(await evaluate(2)).toEqual({ ...v2Result, evaluatedAt: expect.any(String) });
+    expect((await evaluate(1)).viewports[0].approved.outcome).toBe('policy_violation');
+    const reloaded = new IntentPolicyStore(new ProjectStore(projects.directory), captureStore.directory);
+    expect(await reloaded.listVersions(projectId)).toEqual([v1, v2, v3]);
+    expect(await readFile(receiptPath)).toEqual(receiptBefore);
+  });
+
   it.skipIf(!configuredFrozenFixtureDir)(
-    'runs end-to-end M2 HTTP flow on verified frozen Cart and Checkout bundle',
+    'evaluates real frozen agreement independently from the selected owner-approved target',
     async () => {
       const frozenDir = configuredFrozenFixtureDir!;
       vi.stubEnv('PROOFUI_FROZEN_FIXTURE_DIR', frozenDir);
@@ -843,6 +946,50 @@ describe('M2 HTTP intent API matrix (T09, T10, T12, T14–T16, T19, L1)', () => 
         expect(imgRes.status).toBe(200);
         expect(imgRes.headers.get('content-type')).toBe('image/png');
       }
+
+      const captured = await fStore.read({ projectId: fProjectId, revisionId: fRevisionId }, captureSetId);
+      const headers = await ownerHeaders();
+      const approve = (body: unknown) => respond(() => handleIntentPost(
+        makeRequest('POST', `/api/projects/${fProjectId}/intent/policy-decisions`, body, headers),
+        fProjectId, ['policy-decisions'], deps,
+      ));
+      const verifiedScope = standardize(captured);
+      const unrelatedRevision = 'rev_' + randomUUID();
+      const wrongRevision = await approve({ ...verifiedScope, applicableRevisionIds: [unrelatedRevision] });
+      expect(wrongRevision.status).toBe(400);
+      const incomplete = await approve({ ...verifiedScope, evidenceRefs: [{
+        ...verifiedScope.evidenceRefs[0], observationIds: [captured.observations[0].observationId],
+      }] });
+      expect(incomplete.status).toBe(400);
+      expect(await fPolicy.listVersions(fProjectId)).toEqual([]);
+
+      const accepted = await approve(verifiedScope);
+      expect(accepted.status).toBe(201);
+      expect(accepted.headers.get('location')).toBe(`/api/projects/${fProjectId}/intent/policy-decisions/1`);
+      const v1 = await accepted.json();
+      expect(v1).toMatchObject({
+        constraintsOptimization: false, decidedBy: 'reviewer-m2', authMode: 'owner_session',
+        rule: { approvedBy: 'reviewer-m2', targetColor: '#9E3F1C' },
+      });
+      const newTarget = await approve(standardize(captured, '#315C8F', 1));
+      expect(newTarget.status).toBe(201);
+      for (const [version, outcome] of [[1, 'conforms'], [2, 'policy_violation']] as const) {
+        const result = await respond(() => handleIntentGet(
+          makeRequest('GET', `/api/projects/${fProjectId}/intent/evaluations?revisionId=${fRevisionId}&captureSetId=${captureSetId}&policyVersion=${version}`),
+          fProjectId, ['evaluations'], deps,
+        ));
+        expect(result.status).toBe(200);
+        const evaluation = await result.json();
+        expect(evaluation).toMatchObject({ policyVersion: version, constraintsOptimization: false });
+        for (const vp of evaluation.viewports) {
+          expect(vp.observed).toMatchObject({ outcome: 'equal', matchingColor: '#9E3F1C' });
+          expect(vp.inferred).toMatchObject({ advisoryOnly: true, hasPolicyForce: false });
+          expect(vp.approved).toMatchObject({ applicable: true, outcome });
+        }
+      }
+      expect((await projects.read(fProjectId)).htmlByPage).toEqual(imported.htmlByPage);
+      expect(await fStore.read({ projectId: fProjectId, revisionId: fRevisionId }, captureSetId)).toEqual(captured);
+      expect((await loadFrozenFixtures(frozenDir)).map(page => page.bytes)).toEqual(pages.map(page => page.bytes));
     },
     60000,
   );

@@ -38,30 +38,23 @@ export const NormalizedHexColorSchema = z.string().regex(/^#[0-9A-F]{6}$/);
 export type NormalizedHexColor = z.infer<typeof NormalizedHexColorSchema>;
 
 const uniqueStrings = (values: string[]) => new Set(values).size === values.length;
-const viewportKey = (vp: CaptureViewport) => `${vp.width}x${vp.height}@${vp.deviceScaleFactor}`;
+export const viewportKey = (vp: CaptureViewport) => `${vp.width}x${vp.height}@${vp.deviceScaleFactor}`;
 const uniqueViewports = (values: CaptureViewport[]) => new Set(values.map(viewportKey)).size === values.length;
 
+const ExplicitRuleScopeSchema = z.object({
+  pageIds: z.array(PageNodeIdSchema).min(1).refine(uniqueStrings, 'Duplicate pageIds in rule scope.'),
+  elementKeys: z.array(z.string().min(1)).min(1).refine(uniqueStrings, 'Duplicate elementKeys in rule scope.'),
+  browserRoles: z.array(BrowserRoleSchema).min(1).refine(uniqueStrings, 'Duplicate browserRoles in rule scope.'),
+  stateIds: z.array(StateNodeIdSchema).min(1).refine(uniqueStrings, 'Duplicate stateIds in rule scope.'),
+  viewports: z.array(ViewportSchema).min(1).refine(uniqueViewports, 'Duplicate viewports in rule scope.'),
+}).strict();
+
 export const RuleScopeSchema = z.object({
-  pageIds: z.union([
-    z.literal('all'),
-    z.array(PageNodeIdSchema).min(1).refine(uniqueStrings, 'Duplicate pageIds in rule scope.'),
-  ]),
-  elementKeys: z.union([
-    z.literal('all'),
-    z.array(z.string().min(1)).min(1).refine(uniqueStrings, 'Duplicate elementKeys in rule scope.'),
-  ]),
-  browserRoles: z.union([
-    z.literal('all'),
-    z.array(BrowserRoleSchema).min(1).refine(uniqueStrings, 'Duplicate browserRoles in rule scope.'),
-  ]),
-  stateIds: z.union([
-    z.literal('all'),
-    z.array(StateNodeIdSchema).min(1).refine(uniqueStrings, 'Duplicate stateIds in rule scope.'),
-  ]),
-  viewports: z.union([
-    z.literal('all'),
-    z.array(ViewportSchema).min(1).refine(uniqueViewports, 'Duplicate viewports in rule scope.'),
-  ]),
+  pageIds: z.union([z.literal('all'), ExplicitRuleScopeSchema.shape.pageIds]),
+  elementKeys: z.union([z.literal('all'), ExplicitRuleScopeSchema.shape.elementKeys]),
+  browserRoles: z.union([z.literal('all'), ExplicitRuleScopeSchema.shape.browserRoles]),
+  stateIds: z.union([z.literal('all'), ExplicitRuleScopeSchema.shape.stateIds]),
+  viewports: z.union([z.literal('all'), ExplicitRuleScopeSchema.shape.viewports]),
 }).strict();
 export type RuleScope = z.infer<typeof RuleScopeSchema>;
 
@@ -130,7 +123,7 @@ export const CtaPolicyVersionSchema = z.object({
   rationale: z.string().trim().min(3).max(2000),
   decidedBy: z.string().min(1),
   decidedAt: z.string().datetime(),
-  authMode: z.enum(['local_workspace', 'token_authenticated']),
+  authMode: z.enum(['local_workspace', 'token_authenticated', 'owner_session']),
 }).strict().superRefine((policy, ctx) => {
   if (policy.priorPolicyVersion !== policy.policyVersion - 1) {
     ctx.addIssue({
@@ -156,41 +149,42 @@ export const CtaPolicyVersionSchema = z.object({
 });
 export type CtaPolicyVersion = z.infer<typeof CtaPolicyVersionSchema>;
 
+export type PolicyActor = { actorId: string; authMode: 'owner_session' | 'token_authenticated' };
+
+const approvalFields = {
+  applicableRevisionIds: z.tuple([RevisionIdSchema]),
+  evidenceRefs: z.tuple([EvidenceReferenceSchema]),
+  rationale: z.string().trim().min(3).max(2000),
+};
+
 const StandardizeRequestSchema = z.object({
+  ...approvalFields,
   action: z.literal('standardize'),
   expectedPriorVersion: z.number().int().nonnegative(),
   cohort: z.literal('checkout_progression'),
   property: z.literal('background-color'),
   targetColor: NormalizedHexColorSchema,
-  applicableRevisionIds: z.array(RevisionIdSchema).min(1).refine(uniqueStrings, 'Duplicate revision IDs.'),
-  scope: RuleScopeSchema,
-  evidenceRefs: z.array(EvidenceReferenceSchema).min(1),
-  rationale: z.string().trim().min(3).max(2000),
+  scope: ExplicitRuleScopeSchema,
 }).strict();
 
 const ApproveScopedExceptionRequestSchema = z.object({
+  ...approvalFields,
   action: z.literal('approve_scoped_exception'),
   expectedPriorVersion: z.number().int().positive(),
   ruleId: PolicyRuleIdSchema,
   allowedColor: NormalizedHexColorSchema,
-  applicableRevisionIds: z.array(RevisionIdSchema).min(1).refine(uniqueStrings, 'Duplicate revision IDs.'),
-  scope: ExceptionScopeSchema,
-  evidenceRefs: z.array(EvidenceReferenceSchema).min(1),
-  rationale: z.string().trim().min(3).max(2000),
-}).strict();
-
-const KeepPendingReviewRequestSchema = z.object({
-  action: z.literal('keep_pending_review'),
-  expectedPriorVersion: z.number().int().nonnegative(),
-  applicableRevisionIds: z.array(RevisionIdSchema).min(1).refine(uniqueStrings, 'Duplicate revision IDs.'),
-  evidenceRefs: z.array(EvidenceReferenceSchema).min(1),
-  rationale: z.string().trim().min(3).max(2000),
+  scope: z.object({
+    pageId: PageNodeIdSchema,
+    elementKey: z.string().min(1).refine(key => key !== 'all', 'Exception element must be explicit.'),
+    browserRole: BrowserRoleSchema,
+    stateId: StateNodeIdSchema,
+    viewport: ViewportSchema,
+  }).strict(),
 }).strict();
 
 export const PolicyDecisionRequestSchema = z.discriminatedUnion('action', [
   StandardizeRequestSchema,
   ApproveScopedExceptionRequestSchema,
-  KeepPendingReviewRequestSchema,
 ]);
 export type PolicyDecisionRequest = z.infer<typeof PolicyDecisionRequestSchema>;
 
@@ -360,7 +354,7 @@ export type ViewportEvaluation = {
     ruleId: string | null;
     targetColor: string | null;
     applicable: boolean;
-    inapplicabilityReason: 'policy_not_approved' | 'revision_not_applicable' | null;
+    inapplicabilityReason: 'policy_not_approved' | 'revision_not_applicable' | 'scope_not_applicable' | null;
     outcome: ApprovedPolicyOutcome | null;
     slotOutcomes: EvaluatedSlotPolicy[];
   } | null;

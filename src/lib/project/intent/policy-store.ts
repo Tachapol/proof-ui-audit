@@ -4,17 +4,18 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProjectIdSchema } from '../ids';
 import type { ProjectStore } from '../backend/store';
-import { contractVersion, type CaptureViewport } from './contract';
+import { contractVersion, type CaptureViewport, type Observation } from './contract';
 import {
   CtaPolicyVersionSchema,
   PolicyDecisionRequestSchema,
   type CtaPolicyVersion,
   type CtaScopedException,
-  type ExceptionScope,
+  type PolicyActor,
   type PolicyDecisionRequest,
-  type RuleScope,
+  viewportKey,
 } from './policy-contract';
-import type { IntentCaptureStore } from './store';
+import { IntentStoreError, type IntentCaptureStore } from './store';
+import { isValidCheckoutProgressionSlot } from './workflow-action';
 
 export type IntentPolicyErrorCode =
   | 'invalid_request'
@@ -82,37 +83,80 @@ function exceptionsOverlap(
 }
 
 function isExceptionWithinRuleScope(
-  ruleRevisions: string[],
-  ruleScope: RuleScope,
-  excRevisions: string[],
-  excScope: ExceptionScope,
+  rule: NonNullable<CtaPolicyVersion['rule']>,
+  request: Extract<PolicyDecisionRequest, { action: 'approve_scoped_exception' }>,
 ) {
-  if (!excRevisions.every((rev) => ruleRevisions.includes(rev))) return false;
-  if (ruleScope.pageIds !== 'all' && (excScope.pageId === 'all' || !ruleScope.pageIds.includes(excScope.pageId))) {
-    return false;
+  const scope = rule.scope;
+  const exception = request.scope;
+  return rule.applicableRevisionIds.includes(request.applicableRevisionIds[0])
+    && (scope.pageIds === 'all' || scope.pageIds.includes(exception.pageId))
+    && (scope.elementKeys === 'all' || scope.elementKeys.includes(exception.elementKey))
+    && (scope.browserRoles === 'all' || scope.browserRoles.includes(exception.browserRole))
+    && (scope.stateIds === 'all' || scope.stateIds.includes(exception.stateId))
+    && (scope.viewports === 'all' || scope.viewports.some(vp => sameViewport(vp, exception.viewport)));
+}
+
+function matchesEvidenceValues(values: string[], observedValues: string[]) {
+  const distinct = new Set(observedValues);
+  return values.length === distinct.size && values.every(value => distinct.has(value));
+}
+
+async function validateApprovalEvidence(
+  projectId: string,
+  revisionId: string,
+  request: PolicyDecisionRequest,
+  captureStore: IntentCaptureStore,
+) {
+  const [ref] = request.evidenceRefs;
+  if (ref.revisionId !== revisionId || request.applicableRevisionIds[0] !== revisionId) {
+    throw new IntentPolicyError('invalid_request', 'The approval and evidence must identify the current locked revision.');
   }
-  if (
-    ruleScope.elementKeys !== 'all' &&
-    (excScope.elementKey === 'all' || !ruleScope.elementKeys.includes(excScope.elementKey))
-  ) {
-    return false;
+
+  let inspected;
+  try {
+    inspected = await captureStore.inspect({ projectId, revisionId }, ref.captureSetId);
+  } catch (error) {
+    if (error instanceof IntentStoreError) throw new IntentPolicyError(error.code, error.message);
+    throw error;
   }
-  if (
-    ruleScope.browserRoles !== 'all' &&
-    (excScope.browserRole === 'all' || !ruleScope.browserRoles.includes(excScope.browserRole))
-  ) {
-    return false;
+  const observations = ref.observationIds.map(id => {
+    const obs = inspected.observations.find(entry => entry.observationId === id);
+    if (!obs) throw new IntentPolicyError('not_found', 'Referenced observation does not exist in the specified capture set.');
+    if (inspected.integrityFailures.some(failure => failure.observationId === id)) {
+      throw new IntentPolicyError('artifact_integrity_mismatch', 'Referenced observation artifact failed integrity verification.');
+    }
+    if (obs.evaluationStatus !== 'verified' || obs.ctaRole !== 'primary_cta' || !obs.artifact || !obs.stateFingerprint
+      || !obs.element || !obs.color?.normalized || !obs.classification
+      || !isValidCheckoutProgressionSlot(obs.route, obs.classification)) {
+      throw new IntentPolicyError('invalid_request', 'Approval requires verified Cart or Checkout primary CTA evidence.');
+    }
+    return { ...obs, element: obs.element, normalizedColor: obs.color.normalized, browserRole: obs.classification.browserRole };
+  });
+
+  if (request.action === 'approve_scoped_exception') {
+    const [obs] = observations;
+    const scope = request.scope;
+    if (observations.length !== 1 || obs.pageId !== scope.pageId || obs.element.key !== scope.elementKey
+      || obs.browserRole !== scope.browserRole || obs.stateId !== scope.stateId
+      || !sameViewport(obs.viewport, scope.viewport) || obs.normalizedColor !== request.allowedColor) {
+      throw new IntentPolicyError('invalid_request', 'Exception scope and color must match exactly one verified observation.');
+    }
+    return;
   }
-  if (ruleScope.stateIds !== 'all' && (excScope.stateId === 'all' || !ruleScope.stateIds.includes(excScope.stateId))) {
-    return false;
+
+  const scope = request.scope;
+  if (!matchesEvidenceValues(scope.pageIds, observations.map(obs => obs.pageId))
+    || !matchesEvidenceValues(scope.elementKeys, observations.map(obs => obs.element.key))
+    || !matchesEvidenceValues(scope.browserRoles, observations.map(obs => obs.browserRole))
+    || !matchesEvidenceValues(scope.stateIds, observations.map(obs => obs.stateId))
+    || !matchesEvidenceValues(scope.viewports.map(viewportKey), observations.map(obs => viewportKey(obs.viewport)))
+    || !scope.viewports.every(viewport => hasVerifiedPair(observations.filter(obs => sameViewport(obs.viewport, viewport))))) {
+    throw new IntentPolicyError('invalid_request', 'Rule scope must match verified Cart and Checkout pairs at each selected viewport.');
   }
-  if (
-    ruleScope.viewports !== 'all' &&
-    (excScope.viewport === 'all' || !ruleScope.viewports.some((vp) => sameViewport(vp, excScope.viewport as CaptureViewport)))
-  ) {
-    return false;
-  }
-  return true;
+}
+
+function hasVerifiedPair(pair: Pick<Observation, 'route' | 'stateFingerprint'>[]) {
+  return pair.length === 2 && pair[0].route !== pair[1].route && pair[0].stateFingerprint === pair[1].stateFingerprint;
 }
 
 async function syncDirectory(directory: string) {
@@ -121,6 +165,20 @@ async function syncDirectory(directory: string) {
     await handle.sync();
   } finally {
     await handle.close();
+  }
+}
+
+async function publishJson(target: string, value: unknown) {
+  const directory = path.dirname(target);
+  const temporary = path.join(directory, `.policy.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+    await rename(temporary, target);
+    await syncDirectory(directory);
+  } finally {
+    await unlink(temporary).catch((error: unknown) => {
+      if (!isEnoent(error)) throw error;
+    });
   }
 }
 
@@ -152,55 +210,28 @@ export class IntentPolicyStore {
       throw new IntentPolicyError('invalid_request', 'Policy version must be a positive integer.');
     }
     await this.projects.read(validProjectId);
+    const index = await this.readIndex(validProjectId);
+    if (!index || version > index.latestVersion) {
+      throw new IntentPolicyError('not_found', `Policy version ${version} does not exist.`);
+    }
     return this.readVersionUnchecked(validProjectId, version);
   }
 
   async recordDecision(
     projectId: string,
     rawRequest: PolicyDecisionRequest,
-    actor: { actorId: string; authMode: 'local_workspace' | 'token_authenticated' },
+    actor: PolicyActor,
     captureStore: IntentCaptureStore,
   ): Promise<CtaPolicyVersion> {
     const validProjectId = ProjectIdSchema.parse(projectId);
     const request = PolicyDecisionRequestSchema.parse(rawRequest);
-    await this.projects.read(validProjectId);
-
-    // Validate all referenced observations before acquiring the write lock.
-    for (const ref of request.evidenceRefs) {
-      let inspected;
-      try {
-        inspected = await captureStore.inspect(
-          { projectId: validProjectId, revisionId: ref.revisionId },
-          ref.captureSetId,
-        );
-      } catch (error) {
-        const code = (error as { code?: string }).code;
-        const message = error instanceof Error ? error.message : 'Referenced capture set could not be verified.';
-        if (code === 'not_found') throw new IntentPolicyError('not_found', message);
-        if (code === 'artifact_integrity_mismatch') throw new IntentPolicyError('artifact_integrity_mismatch', message);
-        if (code === 'capture_identity_mismatch') throw new IntentPolicyError('capture_identity_mismatch', message);
-        throw error;
-      }
-
-      const knownObsIds = new Set(inspected.set.observations.map((o) => o.observationId));
-      const failedObsIds = new Set(inspected.integrityFailures.map((f) => f.observationId));
-      for (const obsId of ref.observationIds) {
-        if (!knownObsIds.has(obsId)) {
-          throw new IntentPolicyError('not_found', 'Referenced observation does not exist in the specified capture set.');
-        }
-        if (failedObsIds.has(obsId)) {
-          throw new IntentPolicyError(
-            'artifact_integrity_mismatch',
-            'Referenced observation artifact failed integrity verification.',
-          );
-        }
-      }
-    }
-
     const lockKey = path.join(this.directory, validProjectId, 'policy');
     const previous = locks.get(lockKey) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
-      const { policyDir, versionsDir } = await this.ensureDirectories(validProjectId);
+      const { project } = await this.projects.read(validProjectId);
+      if (project.revision.status !== 'locked') {
+        throw new IntentPolicyError('invalid_request', 'Policy approvals require a locked project revision.');
+      }
       const index = await this.readIndex(validProjectId);
       const latestVersion = index?.latestVersion ?? 0;
 
@@ -254,7 +285,7 @@ export class IntentPolicyStore {
           decidedAt: now,
           authMode: actor.authMode,
         });
-      } else if (request.action === 'approve_scoped_exception') {
+      } else {
         if (!priorPolicy || priorPolicy.status !== 'approved' || !priorPolicy.rule) {
           throw new IntentPolicyError(
             'conflict',
@@ -273,14 +304,7 @@ export class IntentPolicyStore {
             'Exception allowedColor must differ from the rule targetColor.',
           );
         }
-        if (
-          !isExceptionWithinRuleScope(
-            priorPolicy.rule.applicableRevisionIds,
-            priorPolicy.rule.scope,
-            request.applicableRevisionIds,
-            request.scope,
-          )
-        ) {
+        if (!isExceptionWithinRuleScope(priorPolicy.rule, request)) {
           throw new IntentPolicyError(
             'invalid_request',
             'Exception scope and applicable revisions must fall strictly within the approved rule scope.',
@@ -324,55 +348,19 @@ export class IntentPolicyStore {
           decidedAt: now,
           authMode: actor.authMode,
         });
-      } else {
-        nextPolicy = CtaPolicyVersionSchema.parse({
-          contractVersion,
-          decisionId,
-          projectId: validProjectId,
-          policyVersion: nextVersion,
-          priorPolicyVersion: latestVersion,
-          action: 'keep_pending_review',
-          status: 'pending_review',
-          constraintsOptimization: false,
-          applicableRevisionIds: request.applicableRevisionIds,
-          rule: null,
-          exceptions: [],
-          evidenceRefs: request.evidenceRefs,
-          rationale: request.rationale,
-          decidedBy: actor.actorId,
-          decidedAt: now,
-          authMode: actor.authMode,
-        });
       }
 
-      const versionFile = path.join(versionsDir, `v${nextVersion}.json`);
-      await writeFile(versionFile, JSON.stringify(nextPolicy, null, 2) + '\n', {
-        flag: 'wx',
-        mode: 0o600,
-        flush: true,
-      });
-      await syncDirectory(versionsDir);
-
+      await validateApprovalEvidence(validProjectId, project.revision.revisionId, request, captureStore);
+      const { policyDir, versionsDir } = await this.ensureDirectories(validProjectId);
       const nextIndex: PolicyIndex = {
         projectId: validProjectId,
         latestVersion: nextVersion,
         updatedAt: now,
       };
-      const indexFile = path.join(policyDir, 'index.json');
-      const indexTemp = path.join(policyDir, `.index.${randomUUID()}.tmp`);
-      try {
-        await writeFile(indexTemp, JSON.stringify(nextIndex, null, 2) + '\n', {
-          flag: 'wx',
-          mode: 0o600,
-          flush: true,
-        });
-        await rename(indexTemp, indexFile);
-        await syncDirectory(policyDir);
-      } finally {
-        await unlink(indexTemp).catch((error: unknown) => {
-          if (!isEnoent(error)) throw error;
-        });
-      }
+      // The index rename publishes the version. An interrupted attempt can leave
+      // an unindexed next version, which a subsequent approval may replace.
+      await publishJson(path.join(versionsDir, `v${nextVersion}.json`), nextPolicy);
+      await publishJson(path.join(policyDir, 'index.json'), nextIndex);
 
       return nextPolicy;
     });

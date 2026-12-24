@@ -341,7 +341,7 @@ describe('M2 CTA comparison engine (T01–T11, T18)', () => {
       { ...baseExc, scope: { ...baseExc.scope, viewport: viewports[1] } },
       { ...baseExc, applicableRevisionIds: [otherRevisionId] },
       { ...baseExc, allowedColor: '#112233' },
-      { ...baseExc, policyVersion: 1 },
+      { ...baseExc, policyVersion: 3 },
     ];
     for (const mutated of mutations) {
       const p = makeApprovedPolicy({ policyVersion: 2, priorPolicyVersion: 1, action: 'approve_scoped_exception', exceptions: [mutated] });
@@ -441,6 +441,15 @@ describe('M2 CTA comparison engine (T01–T11, T18)', () => {
     expect(result.viewports[0].observed.outcome).toBe('equal');
     expect(result.viewports[1].viewportKey).toBe('320x640@1');
     expect(result.viewports[1].observed.outcome).toBe('difference_needs_review');
+
+    const desktopPolicy = makeApprovedPolicy();
+    desktopPolicy.rule!.scope.viewports = [viewports[0]];
+    const approved = evaluateCaptureSet(makeInspected(obs), desktopPolicy);
+    expect(approved.viewports[0].approved).toMatchObject({ applicable: true, outcome: 'conforms' });
+    expect(approved.viewports[1]).toMatchObject({
+      approved: { applicable: false, inapplicabilityReason: 'scope_not_applicable', outcome: null },
+      effectiveOutcome: 'difference_needs_review',
+    });
   });
 
   it('T13: marks policy inapplicable for revisions outside applicableRevisionIds', () => {

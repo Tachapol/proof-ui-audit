@@ -1,4 +1,3 @@
-import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { RevisionIdSchema } from '../ids';
 import { ProjectApiError } from '../backend/contracts';
@@ -7,6 +6,7 @@ import { ProjectStore } from '../backend/store';
 import { IntentCaptureManager, type CaptureRequestRecord } from './capture-jobs';
 import { contractVersion, SetIdSchema, stateId } from './contract';
 import { evaluateCaptureSet, toApiObservation } from './evaluate';
+import { requirePolicyActor, requirePolicyJson, requirePolicyWriteGate } from './owner-session';
 import {
   CreateCaptureSetRequestSchema,
   PolicyDecisionRequestSchema,
@@ -64,25 +64,6 @@ function requirePositiveIntParam(raw: string | null, name: string): number {
     throw new ProjectApiError('invalid_request', `${name} must be a valid positive integer.`);
   }
   return value;
-}
-
-function resolveActor(request: Request): { actorId: string; authMode: 'local_workspace' | 'token_authenticated' } {
-  const configuredToken = process.env.PROOFUI_INTENT_AUTH_TOKEN;
-  const reviewerId = process.env.PROOFUI_INTENT_REVIEWER_ID?.trim() || 'local-designer';
-  if (configuredToken && configuredToken.length > 0) {
-    const header = request.headers.get('authorization') ?? '';
-    const prefix = 'Bearer ';
-    if (!header.startsWith(prefix)) {
-      throw new ProjectApiError('unauthorized', 'Bearer authorization token is required for policy decisions.');
-    }
-    const provided = Buffer.from(header.slice(prefix.length), 'utf8');
-    const expected = Buffer.from(configuredToken, 'utf8');
-    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
-      throw new ProjectApiError('unauthorized', 'Invalid authorization token.');
-    }
-    return { actorId: reviewerId, authMode: 'token_authenticated' };
-  }
-  return { actorId: reviewerId, authMode: 'local_workspace' };
 }
 
 function formatPublishedResponse(
@@ -351,13 +332,9 @@ export async function handleIntentPost(
 
     // 2. POST /intent/policy-decisions
     if (section === 'policy-decisions') {
-      if (process.env.PROOFUI_INTENT_POLICY_WRITES_ENABLED !== '1') {
-        throw new ProjectApiError(
-          'policy_writes_disabled',
-          'M4 policy writes are disabled. Use the read-only intent endpoints until the server operator authorizes M4 policy writes.',
-        );
-      }
-      const actor = resolveActor(request);
+      requirePolicyWriteGate();
+      const actor = requirePolicyActor(request);
+      requirePolicyJson(request);
       const input = await parseBody(request, PolicyDecisionRequestSchema, 64 * 1024);
       const decision = await deps.policyStore.recordDecision(projectId, input, actor, deps.captureStore);
       const location = `/api/projects/${encodeURIComponent(projectId)}/intent/policy-decisions/${decision.policyVersion}`;

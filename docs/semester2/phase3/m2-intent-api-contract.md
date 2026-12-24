@@ -114,6 +114,9 @@ Returns immutable policy version history `{ contractVersion, projectId, latestVe
 Returns one exact immutable policy version (`200 OK`, `400` if invalid version integer, `404` if absent).
 
 ### 2.8 `POST /api/projects/{projectId}/intent/policy-decisions`
+
+For the current owner session, required evidence and policy write behavior, see the [M4 policy API contract](m4-policy-api-contract.md). The M2 behavior below is historical.
+
 Policy writes are disabled by default. Every action returns `403 policy_writes_disabled` unless the operator sets the server-only `PROOFUI_INTENT_POLICY_WRITES_ENABLED=1` after M4 authorization. The server checks this gate before authentication, request body validation, and storage access. A valid bearer token alone cannot enable the endpoint. While disabled, use the existing read endpoints for observed and advisory results and for explicit policy history and versions.
 
 When enabled, the endpoint records a new immutable policy version. The server assigns the actor:
