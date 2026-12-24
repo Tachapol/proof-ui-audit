@@ -244,10 +244,18 @@ describe('M3 intent dashboard state & hygiene', () => {
     expect(isSafeArtifactHref('/api/projects/prj_1/jobs/job_1')).toBe(false);
 
     const apiSource = readFileSync(path.join(process.cwd(), 'src/lib/intent-dashboard/api.ts'), 'utf8');
-    expect(apiSource).not.toContain('PROOFUI_INTENT_AUTH_TOKEN');
-    expect(apiSource).not.toContain('policy-decisions');
-    expect(apiSource).not.toContain("method: 'POST'");
-    expect(apiSource).not.toContain('Authorization');
+    const stateSource = readFileSync(path.join(process.cwd(), 'src/lib/intent-dashboard/state.ts'), 'utf8');
+    const sessionSource = readFileSync(
+      path.join(process.cwd(), 'src/components/intent/IntentDashboardSession.tsx'),
+      'utf8',
+    );
+    for (const src of [apiSource, stateSource, sessionSource]) {
+      expect(src).not.toContain('PROOFUI_INTENT_AUTH_TOKEN');
+      expect(src).not.toContain('PROOFUI_INTENT_OWNER_SECRET');
+      expect(src).not.toContain('Authorization');
+      expect(src).not.toContain('localStorage');
+      expect(src).not.toContain('sessionStorage');
+    }
   });
 
   it('repro 1: preserves explicitly pinned unavailable capture set instead of substituting another or clearing it', () => {
@@ -524,5 +532,91 @@ describe('M3 intent dashboard state & hygiene', () => {
     expect(listMismatch.captureSetsState).toBe('error');
     expect(listMismatch.captureSetsErrorCode).toBe('response_scope_mismatch');
     expect(listMismatch.selectedCaptureSetId).toBe(setB);
+  });
+
+  it('M4: keeps policyVersion explicit, never defaults to latestVersion, updates on approval, and rejects mismatched evaluation versions', () => {
+    const projectId = 'prj_11111111-1111-4111-8111-111111111111';
+    const rev = 'rev_aaaa1111';
+    const setA = 'set_11111111-1111-4111-8111-111111111111';
+    const obs = makeObs({ revisionId: rev, captureSetId: setA });
+
+    const v1 = {
+      contractVersion: 'proofui.cta-intent/1.0.0' as const,
+      decisionId: 'dec_11111111-1111-4111-8111-111111111111',
+      projectId,
+      policyVersion: 1,
+      priorPolicyVersion: 0,
+      action: 'standardize' as const,
+      status: 'approved' as const,
+      constraintsOptimization: false as const,
+      applicableRevisionIds: [rev],
+      rule: null,
+      exceptions: [],
+      evidenceRefs: [{ revisionId: rev, captureSetId: setA, observationIds: [obs.observationId] }],
+      rationale: 'Standardize primary CTA fill.',
+      decidedBy: 'local-designer',
+      decidedAt: '2026-12-24T12:00:00.000Z',
+      authMode: 'owner_session' as const,
+    };
+
+    let state = createInitialIntentDashboardState({ projectId, revisionId: rev, captureSetId: setA });
+    state = intentDashboardReducer(state, { type: 'policy_history_loading', seq: 1 });
+    state = intentDashboardReducer(state, {
+      type: 'policy_history_loaded',
+      seq: 1,
+      projectId,
+      latestVersion: 1,
+      versions: [v1],
+    });
+    expect(state.policyLatestVersion).toBe(1);
+    expect(state.selectedPolicyVersion).toBeNull();
+
+    // Selecting v1 explicitly resets detail to idle so evaluation refetches with policyVersion=1.
+    state = intentDashboardReducer(state, { type: 'select_policy_version', policyVersion: 1 });
+    expect(state.selectedPolicyVersion).toBe(1);
+    expect(state.detailStatus).toBe('idle');
+
+    // Mismatched evaluation policyVersion (2 instead of 1) must be rejected.
+    state = intentDashboardReducer(state, { type: 'detail_loading', seq: 2 });
+    const wrongVer = intentDashboardReducer(state, {
+      type: 'detail_loaded',
+      seq: 2,
+      projectId,
+      revisionId: rev,
+      captureSetId: setA,
+      policyVersion: 1,
+      captureSet: makeSet(setA, rev, [obs]),
+      evaluation: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        workflowMappingVersion: 'workflow-map/1.0.0',
+        projectId,
+        revisionId: rev,
+        captureSetId: setA,
+        bundleSha256: 'c'.repeat(64),
+        stateId: 'state_cart_default_v1',
+        renderMode: 'frozen_original_http',
+        producerVersions: ['cta-dom/1.0.2'],
+        policyVersion: 2,
+        policyStatus: 'approved',
+        isWcagResult: false,
+        constraintsOptimization: false,
+        integrityFailures: [],
+        excludedCount: 0,
+        excludedSlots: [],
+        viewports: [],
+        evaluatedAt: '2026-12-24T12:00:00.000Z',
+      },
+    });
+    expect(wrongVer.detailStatus).toBe('error');
+    expect(wrongVer.detailErrorCode).toBe('response_scope_mismatch');
+
+    // approval_succeeded appends v2, selects v2 explicitly, records notice, and triggers evaluation reload.
+    const v2 = { ...v1, policyVersion: 2, priorPolicyVersion: 1, decisionId: 'dec_22222222-2222-4222-8222-222222222222' };
+    const approved = intentDashboardReducer(state, { type: 'approval_succeeded', decision: v2 });
+    expect(approved.policyLatestVersion).toBe(2);
+    expect(approved.policyVersions.map((v) => v.policyVersion)).toEqual([1, 2]);
+    expect(approved.selectedPolicyVersion).toBe(2);
+    expect(approved.detailStatus).toBe('idle');
+    expect(approved.lastApprovalNotice?.policyVersion).toBe(2);
   });
 });

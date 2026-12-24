@@ -915,3 +915,368 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* M4 policy approval workflow (additive, preserving M3.1 layout) */
+.pillException {
+  background: #f4f1fa;
+  color: #5b3e96;
+  border: 1px solid #d9d1e8;
+}
+
+.pillAlert {
+  background: #fef3f2;
+  color: #b42318;
+  border: 1px solid #fecdca;
+}
+
+.noticeSuccess {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #abefc6;
+  background: #ecfdf3;
+  color: #065f46;
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.alertDetail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #7a271a;
+}
+
+.approvedLayer {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #e5dfef;
+  background: #faf9fc;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approvedLayerHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slotOutcomeList {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.slotOutcomeItem {
+  font-size: 12px;
+  color: #3f3a52;
+  overflow-wrap: anywhere;
+}
+
+.candidateSummaryCard {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #e5dfef;
+  background: #faf9fc;
+}
+
+.candidateTokenLead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.candidateTokenTitle {
+  font-size: 13px;
+  font-weight: 700;
+  color: #1f1b2e;
+}
+
+.candidateActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inlineLink {
+  font-size: 12px;
+  font-weight: 600;
+  color: #6d54b5;
+  text-decoration: none;
+}
+
+.inlineLink:hover {
+  text-decoration: underline;
+}
+
+.policyControlBar {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid #e5dfef;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.policyNoticeInline {
+  font-size: 12px;
+  color: #463f63;
+  line-height: 1.5;
+}
+
+.ownerSignInBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ownerSignInForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.ownerSignInField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.ownerSignedInRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.policyActionButtons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.policyEvalRow {
+  padding-top: 10px;
+  border-top: 1px solid #efeaf6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.approvalDialog {
+  width: min(680px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid #d9d1e8;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #1f1b2e;
+  box-shadow: 0 24px 64px rgba(15, 13, 24, 0.28);
+}
+
+.approvalDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.approvalDialog:modal {
+  overscroll-behavior: contain;
+}
+
+.approvalDialog::backdrop {
+  background: rgba(15, 13, 24, 0.62);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.nonMutationNotice {
+  padding: 8px 10px;
+  border-left: 3px solid #6d54b5;
+  background: #faf9fc;
+  font-size: 12px;
+  color: #463f63;
+}
+
+.modalForm {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.formField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.formLabel {
+  font-size: 12px;
+  font-weight: 700;
+  color: #1f1b2e;
+}
+
+.fieldHint {
+  font-size: 11px;
+  color: #5e5a78;
+}
+
+.fieldError {
+  font-size: 12px;
+  font-weight: 600;
+  color: #b42318;
+}
+
+.colorInputRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.formInput {
+  min-height: 36px;
+  max-width: 180px;
+}
+
+.fieldset {
+  border: 1px solid #e5dfef;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.checkboxList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.choiceRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: #1f1b2e;
+  cursor: pointer;
+}
+
+.choiceContent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.scopeSummary {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #faf9fc;
+  border: 1px solid #efeaf6;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.scopeMeta {
+  font-size: 11px;
+  color: #3f3a52;
+  overflow-wrap: anywhere;
+}
+
+.modalThumbGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.modalThumbItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.modalThumbCaption {
+  font-size: 11px;
+  color: #463f63;
+  overflow-wrap: anywhere;
+}
+
+.textarea {
+  width: 100%;
+  min-height: 76px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #d5cde3;
+  font: inherit;
+  font-size: max(1rem, 13px);
+  line-height: 1.45;
+  color: #1f1b2e;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.textarea:focus-visible,
+.formInput:focus-visible {
+  outline: 2px solid #6d54b5;
+  outline-offset: 2px;
+}
+
+.textarea:user-invalid,
+.formInput:user-invalid {
+  border-color: #b42318;
+  background: #fef3f2;
+}
+
+.dialogActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid #efeaf6;
+}
+
+@media (max-width: 639px) {
+  .ownerSignInForm,
+  .ownerSignedInRow,
+  .policyActionButtons,
+  .candidateTokenLead,
+  .candidateActions {
+    align-items: stretch;
+  }
+
+  .ownerSignInField,
+  .policyEvalRow .select {
+    width: 100%;
+    min-width: 0;
+  }
+}

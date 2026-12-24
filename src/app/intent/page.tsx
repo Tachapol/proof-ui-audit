@@ -4,7 +4,7 @@ import { IntentDashboardSession } from '@/components/intent/IntentDashboardSessi
 export const metadata: Metadata = {
   title: 'CTA Intent Dashboard — ProofUI',
   description:
-    'Read-only inspection of observed primary CTA tokens, cross-page comparisons, and screenshot evidence.',
+    'Inspection of observed primary CTA tokens, cross-page comparisons, screenshot evidence, and owner-approved CTA policy decisions.',
 };
 
 export default async function IntentDashboardPage({
@@ -14,6 +14,7 @@ export default async function IntentDashboardPage({
     project?: string;
     revision?: string;
     captureSet?: string;
+    policyVersion?: string;
     viewport?: string;
     page?: string;
   }>;
@@ -24,6 +25,7 @@ export default async function IntentDashboardPage({
       initialProjectId={params.project}
       initialRevisionId={params.revision}
       initialCaptureSetId={params.captureSet}
+      initialPolicyVersion={params.policyVersion}
       initialViewport={params.viewport}
       initialPage={params.page}
     />

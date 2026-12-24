@@ -440,9 +440,29 @@ async function routeDefaultApi(page: Page, fixtures: ReturnType<typeof makeFixtu
     const json = setId === SET_B ? fixtures.evalB : setId === SET_C ? fixtures.evalC : fixtures.evalA;
     return route.fulfill({ json });
   });
+  await page.route('**/api/intent/owner-session', (route) => {
+    if (route.request().method() !== 'GET') {
+      seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+      return route.abort();
+    }
+    return route.fulfill({
+      json: { writesEnabled: false, browserApprovalAvailable: false, session: null },
+    });
+  });
   await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) => {
-    seenMutations.push(`${route.request().method()} ${route.request().url()}`);
-    return route.abort();
+    if (route.request().method() !== 'GET') {
+      seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+      return route.abort();
+    }
+    return route.fulfill({
+      json: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        projectId: PROJECT_ID,
+        latestVersion: 0,
+        constraintsOptimization: false,
+        versions: [],
+      },
+    });
   });
 }
 
@@ -454,7 +474,7 @@ test('renders separated observed/inferred/M4-gated sections, tokens, states, and
   await page.goto('/intent');
   await expect(page.getByRole('heading', { name: 'Primary CTA Intent Evidence' })).toBeVisible();
   await expect(page.getByText(/Not a WCAG result/)).toBeVisible();
-  await expect(page.getByText('M4 Gated · Read-Only')).toHaveCount(1);
+  await expect(page.getByTestId('policy-writes-disabled-notice')).toBeVisible();
   await expect(page.getByRole('button', { name: 'View PNG' })).toHaveCount(0);
 
   // Comparison sections show Observed Match on desktop and Observed Difference — Review on mobile.
@@ -905,4 +925,513 @@ test('M3.2 scenario 7: reload preserves pinned non-default capture set, screensh
   const dialog = page.locator('dialog[open]');
   await expect(dialog).toContainText(CAP_B_CART_D);
   await expect(dialog).toContainText(ART_B_CART_D);
+});
+
+const RULE_1_ID = 'rule_11111111-1111-4111-8111-111111111111';
+const DEC_1_ID = 'dec_11111111-1111-4111-8111-111111111111';
+const DEC_2_ID = 'dec_22222222-2222-4222-8222-222222222222';
+const EXC_1_ID = 'exc_11111111-1111-4111-8111-111111111111';
+
+function makePolicyV1(fixtures: ReturnType<typeof makeFixtures>, targetColor = '#9E3F1C') {
+  const [cartD, checkD, cartM, checkM] = fixtures.setA.observations;
+  return {
+    contractVersion: 'proofui.cta-intent/1.0.0',
+    decisionId: DEC_1_ID,
+    projectId: PROJECT_ID,
+    policyVersion: 1,
+    priorPolicyVersion: 0,
+    action: 'standardize',
+    status: 'approved',
+    constraintsOptimization: false,
+    applicableRevisionIds: [REV_1],
+    rule: {
+      ruleId: RULE_1_ID,
+      cohort: 'checkout_progression',
+      property: 'background-color',
+      targetColor,
+      applicableRevisionIds: [REV_1],
+      scope: {
+        pageIds: [...new Set([cartD.pageId, checkD.pageId, cartM.pageId, checkM.pageId])].sort(),
+        elementKeys: [...new Set([cartD.element!.key, checkD.element!.key, cartM.element!.key, checkM.element!.key])].sort(),
+        browserRoles: ['button', 'link'],
+        stateIds: ['state_cart_default_v1'],
+        viewports: [
+          { width: 1280, height: 800, deviceScaleFactor: 1 },
+          { width: 320, height: 640, deviceScaleFactor: 1 },
+        ],
+      },
+      rationale: 'Standardize checkout progression CTA fill.',
+      approvedBy: 'local-designer',
+      approvedAt: '2026-12-24T12:00:00.000Z',
+    },
+    exceptions: [],
+    evidenceRefs: [
+      {
+        revisionId: REV_1,
+        captureSetId: SET_A,
+        observationIds: [cartD.observationId, checkD.observationId, cartM.observationId, checkM.observationId].sort(),
+      },
+    ],
+    rationale: 'Standardize checkout progression CTA fill.',
+    decidedBy: 'local-designer',
+    decidedAt: '2026-12-24T12:00:00.000Z',
+    authMode: 'owner_session',
+  };
+}
+
+function makeEvalWithPolicy(
+  fixtures: ReturnType<typeof makeFixtures>,
+  policyVersion: number,
+  opts: {
+    targetColor?: string;
+    mobileApprovedException?: boolean;
+    inapplicableReason?: 'revision_not_applicable' | 'scope_not_applicable';
+  } = {},
+) {
+  const targetColor = opts.targetColor ?? '#9E3F1C';
+  const [desktopVp, mobileVp] = fixtures.evalA.viewports;
+  const [cartD, checkD] = desktopVp.observed.slots;
+  const [cartM, checkM] = mobileVp.observed.slots;
+  const inapplicable = Boolean(opts.inapplicableReason);
+
+  return {
+    ...fixtures.evalA,
+    policyVersion,
+    policyStatus: 'approved',
+    viewports: [
+      {
+        ...desktopVp,
+        approved: {
+          sourceKind: 'designer_approved',
+          policyVersion,
+          ruleId: RULE_1_ID,
+          targetColor,
+          applicable: !inapplicable,
+          inapplicabilityReason: opts.inapplicableReason ?? null,
+          outcome: inapplicable ? null : 'conforms',
+          slotOutcomes: inapplicable
+            ? []
+            : [cartD, checkD].map((s) => ({
+                observationId: s.observationId,
+                pageId: s.pageId,
+                route: s.route,
+                elementKey: s.element?.key ?? null,
+                browserRole: s.classification?.browserRole ?? null,
+                workflowAction: s.classification?.workflowAction ?? null,
+                normalizedColor: s.color?.normalized ?? null,
+                outcome: 'conforms',
+                exceptionId: null,
+                reason: null,
+              })),
+        },
+        effectiveOutcome: inapplicable ? desktopVp.observed.outcome : 'conforms',
+      },
+      {
+        ...mobileVp,
+        approved: {
+          sourceKind: 'designer_approved',
+          policyVersion,
+          ruleId: RULE_1_ID,
+          targetColor,
+          applicable: !inapplicable,
+          inapplicabilityReason: opts.inapplicableReason ?? null,
+          outcome: inapplicable
+            ? null
+            : opts.mobileApprovedException
+              ? 'approved_exception'
+              : 'policy_violation',
+          slotOutcomes: inapplicable
+            ? []
+            : [
+                {
+                  observationId: cartM.observationId,
+                  pageId: cartM.pageId,
+                  route: cartM.route,
+                  elementKey: cartM.element?.key ?? null,
+                  browserRole: cartM.classification?.browserRole ?? null,
+                  workflowAction: cartM.classification?.workflowAction ?? null,
+                  normalizedColor: cartM.color?.normalized ?? null,
+                  outcome: 'conforms',
+                  exceptionId: null,
+                  reason: null,
+                },
+                {
+                  observationId: checkM.observationId,
+                  pageId: checkM.pageId,
+                  route: checkM.route,
+                  elementKey: checkM.element?.key ?? null,
+                  browserRole: checkM.classification?.browserRole ?? null,
+                  workflowAction: checkM.classification?.workflowAction ?? null,
+                  normalizedColor: checkM.color?.normalized ?? null,
+                  outcome: opts.mobileApprovedException ? 'approved_exception' : 'policy_violation',
+                  exceptionId: opts.mobileApprovedException ? EXC_1_ID : null,
+                  reason: null,
+                },
+              ],
+        },
+        effectiveOutcome: inapplicable
+          ? mobileVp.observed.outcome
+          : opts.mobileApprovedException
+            ? 'approved_exception'
+            : 'policy_violation',
+      },
+    ],
+  };
+}
+
+test('M4: disabled writes keep read-only history and explicit policy evaluation usable with zero POSTs', async ({ page }) => {
+  const fixtures = makeFixtures();
+  const seenMutations: string[] = [];
+  await routeDefaultApi(page, fixtures, seenMutations);
+  const v1 = makePolicyV1(fixtures);
+
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) => {
+    if (route.request().method() !== 'GET') {
+      seenMutations.push(`${route.request().method()} ${route.request().url()}`);
+      return route.abort();
+    }
+    return route.fulfill({
+      json: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        projectId: PROJECT_ID,
+        latestVersion: 1,
+        constraintsOptimization: false,
+        versions: [v1],
+      },
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    const pv = new URL(route.request().url()).searchParams.get('policyVersion');
+    return route.fulfill({
+      json: pv === '1' ? makeEvalWithPolicy(fixtures, 1) : fixtures.evalA,
+    });
+  });
+
+  await page.goto('/intent');
+  await expect(page.getByTestId('policy-writes-disabled-notice')).toBeVisible();
+  await expect(page.getByText('Latest: v1')).toBeVisible();
+  // Never implicitly evaluates latestVersion!
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Evaluate v1' }).click();
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toContainText('Conforms');
+  await expect(page.getByTestId('approved-layer-320x640@1')).toContainText('Policy Violation');
+  expect(seenMutations).toEqual([]);
+});
+
+test('M4: owner sign-in handles 401, clears credential immediately, never leaks secret, and supports sign-out', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  let signedIn = false;
+  let capturedAuthHeader: string | null = null;
+  const fakeSecret = 'a'.repeat(64);
+  await page.route('**/api/intent/owner-session', async (route) => {
+    const method = route.request().method();
+    capturedAuthHeader = route.request().headers()['authorization'] ?? null;
+    if (method === 'GET') {
+      return route.fulfill({
+        json: {
+          writesEnabled: true,
+          browserApprovalAvailable: true,
+          session: signedIn ? { reviewerId: 'local-designer', expiresAt: '2026-12-24T13:00:00.000Z' } : null,
+        },
+      });
+    }
+    if (method === 'POST') {
+      const body = route.request().postDataJSON() as { ownerSecret?: string };
+      if (body.ownerSecret !== fakeSecret) {
+        return route.fulfill({
+          status: 401,
+          json: { error: { code: 'unauthorized', message: 'Invalid owner credential.' } },
+        });
+      }
+      signedIn = true;
+      return route.fulfill({
+        json: {
+          writesEnabled: true,
+          browserApprovalAvailable: true,
+          session: { reviewerId: 'local-designer', expiresAt: '2026-12-24T13:00:00.000Z' },
+        },
+      });
+    }
+    if (method === 'DELETE') {
+      signedIn = false;
+      return route.fulfill({ status: 204, body: '' });
+    }
+    return route.abort();
+  });
+
+  await page.goto('/intent');
+  const input = page.getByLabel('Owner session credential');
+  await input.fill('wrong-secret');
+  await page.getByRole('button', { name: 'Sign in to approve' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'unauthorized' })).toBeVisible();
+  // Input cleared immediately upon submission.
+  await expect(input).toHaveValue('');
+
+  await input.fill(fakeSecret);
+  await page.getByRole('button', { name: 'Sign in to approve' }).click();
+  await expect(page.getByText('Signed in as')).toBeVisible();
+  await expect(page.getByText('local-designer').first()).toBeVisible();
+  expect(capturedAuthHeader).toBeNull();
+  expect(page.url()).not.toContain(fakeSecret);
+  const content = await page.content();
+  expect(content).not.toContain(fakeSecret);
+  const storageKeys = await page.evaluate(() => ({
+    local: Object.keys(localStorage),
+    session: Object.keys(sessionStorage),
+  }));
+  expect(storageKeys).toEqual({ local: [], session: [] });
+
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByLabel('Owner session credential')).toBeVisible();
+});
+
+test('M4: standardize workflow validates input, posts strict payload, selects v1, persists across reload, and supports scoped exception v2', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  const v1 = makePolicyV1(fixtures);
+  const mobileCheckout = fixtures.setA.observations[3];
+  const v2 = {
+    ...v1,
+    decisionId: DEC_2_ID,
+    policyVersion: 2,
+    priorPolicyVersion: 1,
+    action: 'approve_scoped_exception',
+    exceptions: [
+      {
+        exceptionId: EXC_1_ID,
+        ruleId: RULE_1_ID,
+        policyVersion: 2,
+        allowedColor: '#315C8F',
+        applicableRevisionIds: [REV_1],
+        scope: {
+          pageId: mobileCheckout.pageId,
+          elementKey: mobileCheckout.element!.key,
+          browserRole: 'button',
+          stateId: mobileCheckout.stateId,
+          viewport: mobileCheckout.viewport,
+        },
+        rationale: 'Intentional mobile contrast accent.',
+        approvedBy: 'local-designer',
+        approvedAt: '2026-12-24T12:05:00.000Z',
+      },
+    ],
+    evidenceRefs: [{ revisionId: REV_1, captureSetId: SET_A, observationIds: [mobileCheckout.observationId] }],
+    rationale: 'Intentional mobile contrast accent.',
+    decidedAt: '2026-12-24T12:05:00.000Z',
+  };
+
+  let versions: Array<typeof v1 | typeof v2> = [];
+  const submittedPayloads: Array<Record<string, unknown>> = [];
+  const authHeaders: Array<string | null> = [];
+
+  await page.route('**/api/intent/owner-session', (route) =>
+    route.fulfill({
+      json: {
+        writesEnabled: true,
+        browserApprovalAvailable: true,
+        session: { reviewerId: 'local-designer', expiresAt: '2026-12-24T13:00:00.000Z' },
+      },
+    }),
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, async (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        json: {
+          contractVersion: 'proofui.cta-intent/1.0.0',
+          projectId: PROJECT_ID,
+          latestVersion: versions.length,
+          constraintsOptimization: false,
+          versions,
+        },
+      });
+    }
+    authHeaders.push(route.request().headers()['authorization'] ?? null);
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    submittedPayloads.push(body);
+    if (body.action === 'standardize') {
+      versions = [v1];
+      return route.fulfill({
+        status: 201,
+        headers: { Location: `/api/projects/${PROJECT_ID}/intent/policy-decisions/1` },
+        json: v1,
+      });
+    }
+    versions = [v1, v2];
+    return route.fulfill({
+      status: 201,
+      headers: { Location: `/api/projects/${PROJECT_ID}/intent/policy-decisions/2` },
+      json: v2,
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    const pv = new URL(route.request().url()).searchParams.get('policyVersion');
+    if (pv === '1') return route.fulfill({ json: makeEvalWithPolicy(fixtures, 1) });
+    if (pv === '2') return route.fulfill({ json: makeEvalWithPolicy(fixtures, 2, { mobileApprovedException: true }) });
+    return route.fulfill({ json: fixtures.evalA });
+  });
+
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}`);
+  await page.getByRole('button', { name: 'Standardize Primary CTA' }).click();
+  const stdDialog = page.locator('dialog[open]');
+  await expect(stdDialog.getByRole('heading', { name: 'Standardize Primary CTA Color' })).toBeVisible();
+
+  // Client validation blocks invalid color and empty rationale.
+  await stdDialog.getByLabel(/Target background color/).fill('not-hex');
+  await stdDialog.getByRole('button', { name: 'Approve standard policy' }).click();
+  await expect(stdDialog.getByLabel(/Target background color/)).toHaveAttribute('aria-invalid', 'true');
+  await expect(stdDialog.getByText(/uppercase #RRGGBB/i).first()).toBeVisible();
+
+  // Fix color & submit valid rationale.
+  await stdDialog.getByLabel(/Target background color/).fill('#9e3f1c');
+  await stdDialog.getByLabel(/Approval rationale/).fill('Standardize checkout progression CTA fill.');
+  await stdDialog.getByRole('button', { name: 'Approve standard policy' }).click();
+
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: 'Approved policy v1' })).toContainText('Website code was not changed');
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toContainText('Conforms');
+  await expect(page.getByTestId('approved-layer-320x640@1')).toContainText('Policy Violation');
+  expect(new URL(page.url()).searchParams.get('policyVersion')).toBe('1');
+  expect(authHeaders).toEqual([null]);
+  expect(submittedPayloads[0]).toMatchObject({
+    action: 'standardize',
+    expectedPriorVersion: 0,
+    targetColor: '#9E3F1C',
+    applicableRevisionIds: [REV_1],
+    scope: {
+      browserRoles: ['button', 'link'],
+      stateIds: ['state_cart_default_v1'],
+    },
+  });
+
+  // Reload preserves explicit policyVersion=1 evaluation.
+  await page.reload();
+  expect(new URL(page.url()).searchParams.get('policyVersion')).toBe('1');
+  await expect(page.locator('#intent-policy-version-select')).toHaveValue('1');
+  await expect(page.getByTestId('approved-layer-320x640@1')).toContainText('Policy Violation');
+
+  // Approve scoped exception for mobile Checkout (#315C8F) -> v2.
+  await page.getByRole('button', { name: 'Approve Scoped Exception' }).click();
+  const excDialog = page.locator('dialog[open]');
+  await expect(excDialog.getByRole('heading', { name: 'Approve Scoped Exception' })).toBeVisible();
+  await expect(excDialog).toContainText('#315C8F');
+  await excDialog.getByLabel(/Exception rationale/).fill('Intentional mobile contrast accent.');
+  await excDialog.getByRole('button', { name: 'Approve scoped exception' }).click();
+
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect(page.getByTestId('approved-layer-320x640@1')).toContainText('Approved Exception');
+  expect(new URL(page.url()).searchParams.get('policyVersion')).toBe('2');
+  expect(submittedPayloads[1]).toMatchObject({
+    action: 'approve_scoped_exception',
+    expectedPriorVersion: 1,
+    ruleId: RULE_1_ID,
+    allowedColor: '#315C8F',
+  });
+
+  // Switching back to v1 restores historical v1 violation; clearing returns observed-only.
+  await page.getByRole('button', { name: 'Evaluate v1' }).click();
+  await expect(page.getByTestId('approved-layer-320x640@1')).toContainText('Policy Violation');
+  await page.locator('#intent-policy-version-select').selectOption('');
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toHaveCount(0);
+});
+
+test('M4: handles 409 stale conflict, 401 session expiry, 400 validation error, inapplicable policy, and 320px layout', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+  const v1 = makePolicyV1(fixtures);
+
+  let signedIn = true;
+  let postMode: '409' | '400' | '401' = '409';
+  let historyCalls = 0;
+
+  await page.route('**/api/intent/owner-session', (route) =>
+    route.fulfill({
+      json: {
+        writesEnabled: true,
+        browserApprovalAvailable: true,
+        session: signedIn ? { reviewerId: 'local-designer', expiresAt: '2026-12-24T13:00:00.000Z' } : null,
+      },
+    }),
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) => {
+    if (route.request().method() === 'GET') {
+      historyCalls++;
+      return route.fulfill({
+        json: {
+          contractVersion: 'proofui.cta-intent/1.0.0',
+          projectId: PROJECT_ID,
+          latestVersion: historyCalls > 1 ? 1 : 0,
+          constraintsOptimization: false,
+          versions: historyCalls > 1 ? [v1] : [],
+        },
+      });
+    }
+    if (postMode === '409') {
+      return route.fulfill({
+        status: 409,
+        json: {
+          error: {
+            code: 'conflict',
+            message: 'Policy version has changed.',
+            currentPolicyVersion: 1,
+            expectedPriorVersion: 0,
+          },
+        },
+      });
+    }
+    if (postMode === '400') {
+      return route.fulfill({
+        status: 400,
+        json: {
+          error: { code: 'invalid_request', message: 'Evidence scope does not match.' },
+        },
+      });
+    }
+    signedIn = false;
+    return route.fulfill({
+      status: 401,
+      json: { error: { code: 'unauthorized', message: 'Session expired.' } },
+    });
+  });
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    const pv = new URL(route.request().url()).searchParams.get('policyVersion');
+    return route.fulfill({
+      json: pv === '1'
+        ? makeEvalWithPolicy(fixtures, 1, { inapplicableReason: 'revision_not_applicable' })
+        : fixtures.evalA,
+    });
+  });
+
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}&policyVersion=1`);
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toContainText('Not Applicable');
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toContainText('does not cover the pinned revision');
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+
+  await page.getByRole('button', { name: 'Standardize Primary CTA' }).click();
+  const dialog = page.locator('dialog[open]');
+  await dialog.getByLabel(/Approval rationale/).fill('Trying approval on stale version.');
+  await dialog.getByRole('button', { name: 'Approve standard policy' }).click();
+
+  // 409 refreshes history, shows both versions, and keeps dialog open without auto-resubmitting.
+  await expect(dialog.getByRole('alert')).toContainText('Stale policy version conflict');
+  await expect(dialog.getByRole('alert')).toContainText('v0');
+  await expect(dialog.getByRole('alert')).toContainText('v1');
+  expect(historyCalls).toBeGreaterThanOrEqual(2);
+
+  // 400 validation error feedback.
+  postMode = '400';
+  await dialog.getByRole('button', { name: 'Approve standard policy' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('invalid_request');
+
+  // 401 session expiry clears session and prompts sign-in.
+  postMode = '401';
+  await dialog.getByRole('button', { name: 'Approve standard policy' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('Owner sign-in required');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByLabel('Owner session credential')).toBeVisible();
 });
