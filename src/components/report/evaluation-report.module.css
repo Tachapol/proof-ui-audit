@@ -752,3 +752,67 @@
     overflow: visible;
   }
 }
+
+.journeyControls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.journeyControls .filterField {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.journeyControls .select {
+  width: 100%;
+}
+
+.journeySection {
+  scroll-margin-top: 9rem;
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.journeyHeading {
+  font-weight: 650;
+  color: var(--report-text, #211b32);
+}
+
+.journeyFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.75rem 1rem;
+  font-size: 0.875rem;
+}
+
+.journeyFields dt {
+  font-weight: 600;
+}
+
+.journeyFields dd {
+  margin: 0.25rem 0 0;
+}
+
+.journeyStep {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid #e5dfef;
+  border-radius: 0.5rem;
+}
+
+.journeyStep summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.journeyStep ul,
+.journeyNotes {
+  padding-left: 1.25rem;
+  list-style: disc;
+}

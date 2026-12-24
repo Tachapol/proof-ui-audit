@@ -7,6 +7,7 @@ import {
   isObservationBoundToScope,
   isSafeArtifactHref,
 } from '@/lib/intent-dashboard/api';
+import { isSafeJourneyArtifactUrl } from '@/lib/project-map/journey-api';
 import type { ApiObservation } from '@/lib/intent-dashboard/types';
 import type { AuditSelection } from '@/lib/project-map/api';
 import type { DesignerEvaluationReport } from '@/lib/project/report/contract';
@@ -33,6 +34,8 @@ export interface EvaluationReportQuery {
   jobId?: string | null;
   captureSetId?: string | null;
   policyVersion?: number | null;
+  journeyRunId?: string | null;
+  journeyViewport?: string | null;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -77,6 +80,8 @@ function buildReportSearchParams(query: EvaluationReportQuery): URLSearchParams 
   if (query.policyVersion !== null && query.policyVersion !== undefined) {
     params.set('policyVersion', String(query.policyVersion));
   }
+  if (query.journeyRunId != null) params.set('journeyRunId', query.journeyRunId);
+  if (query.journeyViewport != null) params.set('viewport', query.journeyViewport);
   return params;
 }
 
@@ -254,6 +259,30 @@ export async function fetchEvaluationReport(
       response.status,
       'response_scope_mismatch',
     );
+  }
+
+  const rawJourney = report.userJourneys.interactive;
+  if (rawJourney !== undefined || query.journeyRunId != null || query.journeyViewport != null) {
+    if (!rawJourney?.provenance || !rawJourney.observed || !Array.isArray(rawJourney.observed.steps)) {
+      throw new IntentDashboardError('Interactive journey evidence is unavailable.', response.status, 'invalid_contract');
+    }
+    const journey = rawJourney;
+    const scope = journey.provenance;
+    if (scope.projectId !== query.projectId || scope.revisionId !== query.revisionId ||
+      scope.runId !== query.journeyRunId || scope.viewportKey !== query.journeyViewport ||
+      !scope.viewport || `${scope.viewport.width}x${scope.viewport.height}@${scope.viewport.deviceScaleFactor}` !== scope.viewportKey ||
+      journey.observed.steps.some((step) =>
+        [step.beforeScreenshot, step.afterScreenshot].some((shot) =>
+          shot.status === 'verified'
+            ? !shot.artifactId || !shot.href || !shot.sha256 ||
+              !isSafeJourneyArtifactUrl(shot.href, { ...scope, artifactId: shot.artifactId })
+            : shot.href !== null))) {
+      throw new IntentDashboardError(
+        'Interactive journey evidence does not match the requested scope.',
+        response.status,
+        'response_scope_mismatch',
+      );
+    }
   }
 
   // Sanitize artifact handles in both observations and evaluation viewport slots.

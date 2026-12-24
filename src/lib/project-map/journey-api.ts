@@ -3,6 +3,7 @@ import type {
   ApiJourneyEvaluationResponse,
   ApiJourneyManifestResponse,
   ApiJourneyRunResponse,
+  CreateJourneyRunRequest,
 } from '@/lib/project/journey/contract';
 
 // Browser-safe runtime validators mirroring src/lib/project/journey/contract.ts
@@ -658,9 +659,12 @@ async function fetchJourneyJson<T>(
   url: string,
   schema: z.ZodTypeAny,
   signal?: AbortSignal,
+  bodyToPost?: CreateJourneyRunRequest,
 ): Promise<T> {
   const response = await fetch(url, {
-    method: 'GET',
+    method: bodyToPost ? 'POST' : 'GET',
+    headers: bodyToPost ? { 'Content-Type': 'application/json' } : undefined,
+    body: bodyToPost ? JSON.stringify(bodyToPost) : undefined,
     cache: 'no-store',
     signal,
   }).catch((error: unknown) => {
@@ -764,4 +768,25 @@ export async function getJourneyEvaluation(
     JourneyEvaluationResponseSchema,
     signal,
   );
+}
+
+const JourneyAdmissionSchema = z.object({
+  projectId: ProjectIdSchema,
+  revisionId: RevisionIdSchema,
+  runId: RunIdSchema,
+  journeyId: z.literal('jrn_checkout_v1'),
+});
+
+export async function startCheckoutJourney(
+  projectId: string,
+  request: CreateJourneyRunRequest,
+  signal: AbortSignal,
+): Promise<string> {
+  const admission = await fetchJourneyJson<z.infer<typeof JourneyAdmissionSchema>>(
+    `${journeyBasePath(projectId)}/runs`, JourneyAdmissionSchema, signal, request,
+  );
+  if (admission.projectId !== projectId || admission.revisionId !== request.revisionId) {
+    throw new JourneyRequestError('Journey admission did not match the requested scope.', undefined, 'response_scope_mismatch');
+  }
+  return admission.runId;
 }

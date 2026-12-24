@@ -31,6 +31,8 @@ export interface EvaluationReportState {
   selectedJobId: string | null;
   selectedCaptureSetId: string | null;
   selectedPolicyVersion: number | null;
+  journeyRunId: string | null;
+  journeyViewport: string | null;
   jobPinnedFromUrl: boolean;
   captureSetPinnedFromUrl: boolean;
   policyVersionPinnedFromUrl: boolean;
@@ -48,6 +50,8 @@ export interface InitialEvaluationReportParams {
   jobId?: string;
   captureSetId?: string;
   policyVersion?: number | null;
+  journeyRunId?: string;
+  journeyViewport?: string;
 }
 
 export function createInitialEvaluationReportState(
@@ -80,6 +84,8 @@ export function createInitialEvaluationReportState(
     selectedCaptureSetId: initial.captureSetId ?? null,
     // Never auto-select latestVersion; only explicit URL pin or user selection sets this.
     selectedPolicyVersion: hasPolicyPin ? initial.policyVersion! : null,
+    journeyRunId: initial.journeyRunId ?? null,
+    journeyViewport: initial.journeyViewport ?? null,
     jobPinnedFromUrl: hasJobPin,
     captureSetPinnedFromUrl: hasCaptureSetPin,
     policyVersionPinnedFromUrl: hasPolicyPin,
@@ -99,6 +105,7 @@ export type EvaluationReportAction =
   | { type: 'select_project'; projectId: string; revisionId: string }
   | { type: 'set_revision_input'; value: string }
   | { type: 'apply_revision'; revisionId: string }
+  | { type: 'select_journey'; runId: string | null; viewport: string | null }
   | { type: 'select_job'; jobId: string | null }
   | { type: 'select_capture_set'; captureSetId: string | null }
   | { type: 'select_policy_version'; policyVersion: number | null }
@@ -131,6 +138,8 @@ export type EvaluationReportAction =
       jobId: string | null;
       captureSetId: string | null;
       policyVersion: number | null;
+      journeyRunId?: string | null;
+      journeyViewport?: string | null;
       report: DesignerEvaluationReport;
     }
   | {
@@ -141,6 +150,8 @@ export type EvaluationReportAction =
       jobId: string | null;
       captureSetId: string | null;
       policyVersion: number | null;
+      journeyRunId?: string | null;
+      journeyViewport?: string | null;
       error: string;
       code?: string;
     };
@@ -207,6 +218,8 @@ export function evaluationReportReducer(
         policyLatestVersion: 0,
         selectedJobId: null,
         selectedCaptureSetId: null,
+        journeyRunId: null,
+        journeyViewport: null,
         selectedPolicyVersion: null,
         jobPinnedFromUrl: false,
         captureSetPinnedFromUrl: false,
@@ -238,6 +251,8 @@ export function evaluationReportReducer(
         captureSets: [],
         selectedJobId: null,
         selectedCaptureSetId: null,
+        journeyRunId: null,
+        journeyViewport: null,
         jobPinnedFromUrl: false,
         captureSetPinnedFromUrl: false,
         reportStatus: 'idle',
@@ -246,6 +261,18 @@ export function evaluationReportReducer(
         report: null,
       };
     }
+
+    case 'select_journey':
+      if (state.journeyRunId === action.runId && state.journeyViewport === action.viewport) return state;
+      return {
+        ...state,
+        journeyRunId: action.runId,
+        journeyViewport: action.viewport,
+        reportStatus: 'idle',
+        reportError: null,
+        reportErrorCode: null,
+        report: null,
+      };
 
     case 'select_job':
       return {
@@ -359,7 +386,9 @@ export function evaluationReportReducer(
         action.revisionId !== state.selectedRevisionId ||
         action.jobId !== state.selectedJobId ||
         action.captureSetId !== state.selectedCaptureSetId ||
-        action.policyVersion !== state.selectedPolicyVersion
+        action.policyVersion !== state.selectedPolicyVersion ||
+        (action.journeyRunId ?? null) !== state.journeyRunId ||
+        (action.journeyViewport ?? null) !== state.journeyViewport
       ) {
         return state;
       }
@@ -378,7 +407,9 @@ export function evaluationReportReducer(
         action.revisionId !== state.selectedRevisionId ||
         action.jobId !== state.selectedJobId ||
         action.captureSetId !== state.selectedCaptureSetId ||
-        action.policyVersion !== state.selectedPolicyVersion
+        action.policyVersion !== state.selectedPolicyVersion ||
+        (action.journeyRunId ?? null) !== state.journeyRunId ||
+        (action.journeyViewport ?? null) !== state.journeyViewport
       ) {
         return state;
       }

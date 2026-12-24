@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import type { ProjectPageNode } from '@/lib/project';
 import type {
   ApiJourneyStepArtifact,
@@ -111,6 +112,14 @@ export function JourneyInspectorPanel({
   );
 
   const readyOverlay = overlay?.status === 'ready' ? overlay : null;
+  const reportParams = new URLSearchParams({ project: state.projectId, revision: state.revisionId });
+  if (readyOverlay) {
+    reportParams.set('journeyRun', readyOverlay.runId);
+    reportParams.set('viewport', readyOverlay.viewportKey);
+  } else if (state.runPinned && state.selectedRunId) {
+    reportParams.set('journeyRun', state.selectedRunId);
+    if (state.selectedViewportKey) reportParams.set('viewport', state.selectedViewportKey);
+  }
   const unavailableViewport =
     overlay?.status === 'viewport_unavailable' ? overlay : null;
 
@@ -238,6 +247,10 @@ export function JourneyInspectorPanel({
             Read-only
           </span>
         </div>
+
+        <Link href={`/report?${reportParams}`} className="inline-flex font-semibold text-[#4E3494] underline">
+          Open Journey Report
+        </Link>
 
         <div className="space-y-2 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] p-2.5">
           <div className="flex flex-wrap items-center gap-1.5">

@@ -21,6 +21,8 @@ interface EvaluationReportSessionProps {
   initialJobId?: string;
   initialCaptureSetId?: string;
   initialPolicyVersion?: string;
+  initialJourneyRunId?: string;
+  initialJourneyViewport?: string;
 }
 
 function parseInitialPolicyVersion(value?: string): number | null {
@@ -35,6 +37,8 @@ export function EvaluationReportSession({
   initialJobId,
   initialCaptureSetId,
   initialPolicyVersion,
+  initialJourneyRunId,
+  initialJourneyViewport,
 }: EvaluationReportSessionProps) {
   const [state, dispatch] = useReducer(
     evaluationReportReducer,
@@ -46,6 +50,8 @@ export function EvaluationReportSession({
         jobId: initialJobId,
         captureSetId: initialCaptureSetId,
         policyVersion: parseInitialPolicyVersion(initialPolicyVersion),
+        journeyRunId: initialJourneyRunId,
+        journeyViewport: initialJourneyViewport,
       }),
   );
 
@@ -64,6 +70,8 @@ export function EvaluationReportSession({
     if (state.selectedPolicyVersion !== null) {
       params.set('policyVersion', String(state.selectedPolicyVersion));
     }
+    if (state.journeyRunId !== null) params.set('journeyRun', state.journeyRunId);
+    if (state.journeyViewport !== null) params.set('viewport', state.journeyViewport);
     const query = params.toString();
     const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}`;
     window.history.replaceState(null, '', nextUrl);
@@ -73,6 +81,8 @@ export function EvaluationReportSession({
     state.selectedJobId,
     state.selectedCaptureSetId,
     state.selectedPolicyVersion,
+    state.journeyRunId,
+    state.journeyViewport,
   ]);
 
   // 1. Load project list.
@@ -155,6 +165,7 @@ export function EvaluationReportSession({
       return;
     }
 
+    if ((state.journeyRunId === null) !== (state.journeyViewport === null)) return;
     const controller = new AbortController();
     const seq = ++reportSeqRef.current;
     const projectId = state.selectedProjectId;
@@ -162,16 +173,13 @@ export function EvaluationReportSession({
     const jobId = state.selectedJobId;
     const captureSetId = state.selectedCaptureSetId;
     const policyVersion = state.selectedPolicyVersion;
+    const journeyRunId = state.journeyRunId;
+    const journeyViewport = state.journeyViewport;
+    const query = { projectId, revisionId, jobId, captureSetId, policyVersion, journeyRunId, journeyViewport };
 
     dispatch({ type: 'report_loading', seq });
     fetchEvaluationReport(
-      {
-        projectId,
-        revisionId,
-        jobId,
-        captureSetId,
-        policyVersion,
-      },
+      query,
       controller.signal,
     )
       .then((report) => {
@@ -179,11 +187,7 @@ export function EvaluationReportSession({
         dispatch({
           type: 'report_loaded',
           seq,
-          projectId,
-          revisionId,
-          jobId,
-          captureSetId,
-          policyVersion,
+          ...query,
           report,
         });
       })
@@ -192,11 +196,7 @@ export function EvaluationReportSession({
         dispatch({
           type: 'report_failed',
           seq,
-          projectId,
-          revisionId,
-          jobId,
-          captureSetId,
-          policyVersion,
+          ...query,
           error: error instanceof Error ? error.message : 'Unable to compile evaluation report.',
           code: error instanceof IntentDashboardError ? error.code : undefined,
         });
@@ -209,6 +209,8 @@ export function EvaluationReportSession({
     state.selectedJobId,
     state.selectedCaptureSetId,
     state.selectedPolicyVersion,
+    state.journeyRunId,
+    state.journeyViewport,
     state.detailStatus,
     refreshNonce,
   ]);
@@ -254,6 +256,7 @@ export function EvaluationReportSession({
       onSelectPolicyVersion={(policyVersion) =>
         dispatch({ type: 'select_policy_version', policyVersion })
       }
+      onSelectJourney={(runId, viewport) => dispatch({ type: 'select_journey', runId, viewport })}
       onRefresh={handleRefresh}
     />
   );

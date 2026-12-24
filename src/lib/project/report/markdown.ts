@@ -5,9 +5,20 @@ import {
   sanitizeMarkdownProse,
 } from '@/lib/report/markdown-export';
 import type { DesignerEvaluationReport } from './contract';
+import { journeyChoices, journeyStepFields, journeySummary, type ReportField } from './journey-presentation';
 
 function cell(value: string): string {
   return escapeHtml(sanitizeMarkdownProse(value)).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+function journeyText(value: string): string {
+  return escapeHtml(value).replace(/[\r\n]+/g, ' ').replace(/[\\`*_\[\]~]/g, '\\$&');
+}
+
+function journeyFields(fields: ReportField[]): string[] {
+  return fields.map(([label, value, href]) =>
+    `- **${label}** — ${journeyText(value)}${href ? ` · [Screenshot](${href})` : ''}`,
+  );
 }
 
 function formatCoverageLine(c: {
@@ -59,7 +70,11 @@ export function formatDesignerEvaluationMarkdown(report: DesignerEvaluationRepor
       s.approvedPolicyVersion !== null ? `Evaluating v${s.approvedPolicyVersion}` : 'Not selected'
     } · history: ${s.policyHistoryCount} version(s) (latest v${s.latestPolicyVersion}) |`,
   );
-  lines.push(`| User Journeys | ${safeInlineCode(s.journeyEvaluationStatus)} | ${report.userJourneys.evaluations.length} evaluation(s) recorded |`);
+  lines.push(`| Revision-level journeys | ${safeInlineCode(s.journeyEvaluationStatus)} | ${report.userJourneys.evaluations.length} evaluation(s) recorded |`);
+  const interactive = report.userJourneys.interactive;
+  if (interactive) {
+    lines.push(`| Interactive journey | ${safeInlineCode(interactive.observed.outcome)} | Pinned to ${safeInlineCode(interactive.provenance.viewportKey)} |`);
+  }
   lines.push(
     `| Recommendations | ${s.recommendationCounts.total} total | P0: ${s.recommendationCounts.P0}, P1: ${s.recommendationCounts.P1}, P2: ${s.recommendationCounts.P2}, P3: ${s.recommendationCounts.P3} |`,
   );
@@ -251,7 +266,9 @@ export function formatDesignerEvaluationMarkdown(report: DesignerEvaluationRepor
   lines.push('## 5. User Journey Evaluations');
   lines.push('');
   if (report.userJourneys.status === 'not_evaluated') {
-    lines.push(`*Not evaluated:* ${cell(report.userJourneys.notEvaluatedReason ?? 'No journey evaluations recorded.')}`);
+    if (!interactive) {
+      lines.push(`*Not evaluated:* ${cell(report.userJourneys.notEvaluatedReason ?? 'No journey evaluations recorded.')}`);
+    }
   } else {
     lines.push('| Journey ID | Status | Environment | Task Completed | Actions | Duration (ms, scripted) |');
     lines.push('| :--- | :--- | :--- | :--- | ---: | ---: |');
@@ -262,6 +279,22 @@ export function formatDesignerEvaluationMarkdown(report: DesignerEvaluationRepor
     }
   }
   lines.push('');
+
+  if (interactive) {
+    lines.push('### Interactive Checkout Journey', '', '#### Recorded observations', '');
+    lines.push(...journeyFields(journeySummary(interactive)), '');
+    lines.push(`Decision complexity uses ${interactive.observed.decisionComplexity.formula}.`, '');
+    for (const step of interactive.observed.steps) {
+      lines.push(`#### Step ${step.stepNumber} — ${journeyText(step.actionLabel)}`, '');
+      lines.push(...journeyFields(journeyStepFields(step)), '');
+      for (const { label, candidates } of journeyChoices(step)) {
+        lines.push(`**${label} (${candidates.length})**`, '');
+        lines.push(...candidates.map((candidate) => `- ${journeyText(candidate.text)}`), '');
+      }
+    }
+    lines.push('#### Designer interpretation', '');
+    lines.push(...interactive.interpretation.notes.map((note) => `- ${journeyText(note)}`), '');
+  }
 
   // 6. Prioritized Recommendations
   lines.push('## 6. Prioritized Recommendations');

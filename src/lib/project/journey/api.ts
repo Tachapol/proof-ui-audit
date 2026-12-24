@@ -65,11 +65,11 @@ function mapJourneyError(error: unknown): never {
   throw error;
 }
 
-function artifactUrl(projectId: string, revisionId: string, runId: string, artifactId: string) {
+export function journeyArtifactUrl(projectId: string, revisionId: string, runId: string, artifactId: string) {
   return `/api/projects/${encodeURIComponent(projectId)}/journeys/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}?revisionId=${encodeURIComponent(revisionId)}`;
 }
 
-function resolveViewportDecisionComplexity(
+export function resolveViewportDecisionComplexity(
   receipt: InspectedJourneyRun['receipt'],
   vpRun: InspectedJourneyRun['receipt']['viewportRuns'][number],
 ) {
@@ -120,7 +120,7 @@ function formatPublishedRun(
         .filter((a) => !failedArtifactIds.has(a.artifactId))
         .map((a) => ({
           ...a,
-          artifactUrl: artifactUrl(receipt.projectId, receipt.revisionId, receipt.runId, a.artifactId),
+          artifactUrl: journeyArtifactUrl(receipt.projectId, receipt.revisionId, receipt.runId, a.artifactId),
         })),
     })),
     integrityFailures,

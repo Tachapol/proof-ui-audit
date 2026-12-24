@@ -27,6 +27,8 @@ import {
   type ReportRecommendation,
 } from './contract';
 
+import type { InteractiveJourneyReport } from './journey-contract';
+
 export interface BuildDesignerEvaluationReportInput {
   snapshot: ProjectSnapshot;
   job: ProjectJobRecord | null;
@@ -35,6 +37,7 @@ export interface BuildDesignerEvaluationReportInput {
   selectedPolicy: CtaPolicyVersion | null;
   policyHistory: CtaPolicyVersion[];
   generatedAt?: string;
+  interactiveJourney?: InteractiveJourneyReport;
 }
 
 const PRIORITY_RANK: Record<Priority, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
@@ -730,9 +733,10 @@ export function buildDesignerEvaluationReport(
       notEvaluatedReason:
         journeyEvaluations.length > 0
           ? null
-          : 'No scripted user journey evaluations are recorded on this project revision (Phase 3 P0 audit-only scope; interactive journeys are P1).',
+          : 'No revision-level journey evaluations are recorded.',
       manifestsCount: project.journeyManifests.length,
       evaluations: journeyEvaluations,
+      interactive: input.interactiveJourney,
     },
     prioritizedRecommendations: recommendations,
     disclaimers: [
@@ -743,7 +747,7 @@ export function buildDesignerEvaluationReport(
     ],
     limitations: [
       'CTA intent capture covers supported, stable, opaque resting-state primary CTA fills on the locked checkout_progression cohort (Cart link vs Checkout button).',
-      'Interactive user journey evaluation and coordinated project optimization are outside Phase 3 P0 audit-only scope unless explicitly recorded on the revision.',
+      'Interactive journey evidence requires an explicit run and viewport. The report does not perform coordinated project optimization.',
       'Automated page-level checks capture DOM and rendered properties across configured viewports; they do not prove human usability or legal accessibility compliance.',
       'Report generation is deterministic and invokes no LLM/VLM services.',
     ],

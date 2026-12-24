@@ -16,6 +16,8 @@ export default async function EvaluationReportPage({
     job?: string;
     captureSet?: string;
     policyVersion?: string;
+    journeyRun?: string;
+    viewport?: string;
   }>;
 }) {
   const params = await searchParams;
@@ -26,6 +28,8 @@ export default async function EvaluationReportPage({
       initialJobId={params.job}
       initialCaptureSetId={params.captureSet}
       initialPolicyVersion={params.policyVersion}
+      initialJourneyRunId={params.journeyRun}
+      initialJourneyViewport={params.viewport}
     />
   );
 }

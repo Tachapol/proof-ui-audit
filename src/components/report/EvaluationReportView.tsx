@@ -15,6 +15,10 @@ import {
   formatPolicyActionLabel,
 } from '@/lib/intent-dashboard/policy';
 import type { ApiObservation } from '@/lib/intent-dashboard/types';
+import { formatDesignerEvaluationMarkdown } from '@/lib/project/report/markdown';
+import { triggerDownload } from '@/lib/report/download';
+import { InteractiveJourneySection } from './InteractiveJourneySection';
+import { JourneyReportControls } from './JourneyReportControls';
 import styles from './evaluation-report.module.css';
 
 interface EvaluationReportViewProps {
@@ -25,6 +29,7 @@ interface EvaluationReportViewProps {
   onSelectJob: (jobId: string | null) => void;
   onSelectCaptureSet: (captureSetId: string | null) => void;
   onSelectPolicyVersion: (policyVersion: number | null) => void;
+  onSelectJourney: (runId: string | null, viewport: string | null) => void;
   onRefresh: () => void;
 }
 
@@ -144,12 +149,25 @@ export function EvaluationReportView({
   onSelectJob,
   onSelectCaptureSet,
   onSelectPolicyVersion,
+  onSelectJourney,
   onRefresh,
 }: EvaluationReportViewProps) {
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [inspectedObservationId, setInspectedObservationId] = useState<string | null>(null);
 
   const report = state.report;
+  const interactiveJourney = report?.userJourneys.interactive;
+  const hasJourneySelection = state.journeyRunId !== null || state.journeyViewport !== null;
+
+  function downloadJourneySnapshot(format: 'json' | 'md') {
+    if (!report || !interactiveJourney) return;
+    const { runId, viewportKey } = interactiveJourney.provenance;
+    triggerDownload(
+      format === 'json' ? JSON.stringify(report, null, 2) : formatDesignerEvaluationMarkdown(report),
+      format === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8',
+      `proofui-evaluation-report-${runId}-${viewportKey}.${format}`,
+    );
+  }
   const isBusy =
     state.projectsStatus === 'loading' ||
     state.detailStatus === 'loading' ||
@@ -248,6 +266,16 @@ export function EvaluationReportView({
             >
               Refresh
             </button>
+            {hasJourneySelection ? (
+              <>
+                <button type="button" className={styles.button} disabled={!interactiveJourney || isBusy}
+                  onClick={() => downloadJourneySnapshot('json')}>Export JSON</button>
+                <button type="button" className={`${styles.button} ${styles.buttonPrimary}`}
+                  disabled={!interactiveJourney || isBusy}
+                  onClick={() => downloadJourneySnapshot('md')}>Export Markdown</button>
+              </>
+            ) : (
+              <>
             <a
               href={jsonExportHref}
               className={styles.button}
@@ -268,6 +296,8 @@ export function EvaluationReportView({
             >
               Export Markdown
             </a>
+              </>
+            )}
             <button
               type="button"
               className={`${styles.button} ${styles.desktopOnly}`}
@@ -447,6 +477,23 @@ export function EvaluationReportView({
           </div>
         </div>
 
+        {state.selectedProjectId && state.selectedRevisionId && (
+          <JourneyReportControls
+            key={`${state.selectedProjectId}:${state.selectedRevisionId}`}
+            projectId={state.selectedProjectId}
+            revisionId={state.selectedRevisionId}
+            pinnedRunId={state.journeyRunId}
+            pinnedViewport={state.journeyViewport}
+            onSelect={onSelectJourney}
+          />
+        )}
+
+        {interactiveJourney && (
+          <a className={`${styles.navLink} ${styles.noPrint}`} href="#interactive-journey-report">
+            View pinned journey evidence
+          </a>
+        )}
+
         {isBusy && (
           <div className={styles.progressWrap} role="status">
             <span className={styles.mutedText}>Compiling Designer Evaluation Report…</span>
@@ -597,14 +644,15 @@ export function EvaluationReportView({
                   <div className={styles.kpiLabel}>User Journeys</div>
                   <div className={styles.kpiValue}>
                     <span
-                      className={`${styles.statusPill} ${statusPillClass(report.executiveSummary.journeyEvaluationStatus)}`}
+                      className={`${styles.statusPill} ${statusPillClass(interactiveJourney ? 'pinned' : report.executiveSummary.journeyEvaluationStatus)}`}
                     >
-                      {report.executiveSummary.journeyEvaluationStatus}
+                      {interactiveJourney ? 'Pinned' : report.executiveSummary.journeyEvaluationStatus}
                     </span>
                   </div>
                   <div className={styles.kpiDetail}>
-                    {report.userJourneys.evaluations.length} evaluation(s) ·{' '}
-                    {report.userJourneys.manifestsCount} manifest(s)
+                    {interactiveJourney
+                      ? `Pinned Checkout run · ${interactiveJourney.provenance.viewportKey}`
+                      : `${report.userJourneys.evaluations.length} evaluation(s) · ${report.userJourneys.manifestsCount} manifest(s)`}
                   </div>
                 </div>
 
@@ -1193,13 +1241,15 @@ export function EvaluationReportView({
                   5. User Journey Evaluations
                 </h2>
                 <span className={styles.sectionMeta}>
-                  {report.userJourneys.status === 'evaluated'
-                    ? `${report.userJourneys.evaluations.length} evaluation(s)`
-                    : 'Not evaluated'}
+                  {interactiveJourney ? 'Pinned interactive run' :
+                    report.userJourneys.status === 'evaluated'
+                      ? `${report.userJourneys.evaluations.length} evaluation(s)`
+                      : 'Not evaluated'}
                 </span>
               </div>
               {report.userJourneys.status === 'not_evaluated' ? (
-                <p className={styles.mutedText}>{report.userJourneys.notEvaluatedReason}</p>
+                interactiveJourney ? null :
+                  <p className={styles.mutedText}>{report.userJourneys.notEvaluatedReason}</p>
               ) : (
                 <div
                   tabIndex={0}
@@ -1242,6 +1292,7 @@ export function EvaluationReportView({
                   </table>
                 </div>
               )}
+              {interactiveJourney && <InteractiveJourneySection journey={interactiveJourney} />}
             </section>
 
             {/* 6. Prioritized Recommendations */}

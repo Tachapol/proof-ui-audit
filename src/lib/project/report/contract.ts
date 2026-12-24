@@ -18,6 +18,8 @@ import { SetIdSchema } from '../intent/contract';
 import { PageCoverageSummarySchema, SourceModeSchema } from '../schema';
 import { PrioritySchema } from '@/lib/schema/ux-issue';
 
+import { InteractiveJourneyReportSchema } from './journey-contract';
+
 export const EVALUATION_REPORT_CONTRACT_VERSION = 'proofui.evaluation-report/1.0.0' as const;
 
 export const ReportPageAuditStatusSchema = z.enum([
@@ -432,6 +434,7 @@ export const DesignerEvaluationReportSchema = z.object({
     notEvaluatedReason: z.string().nullable(),
     manifestsCount: z.number().int().nonnegative(),
     evaluations: z.array(ReportJourneyEvaluationEntrySchema),
+    interactive: InteractiveJourneyReportSchema.optional(),
   }),
   prioritizedRecommendations: z.array(ReportRecommendationSchema),
   disclaimers: z.array(z.string().min(1)),

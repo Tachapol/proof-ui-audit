@@ -6,6 +6,9 @@ import { IntentCaptureManager } from '../intent/capture-jobs';
 import { SetIdSchema } from '../intent/contract';
 import { IntentPolicyError, IntentPolicyStore } from '../intent/policy-store';
 import { IntentCaptureStore, IntentStoreError, type InspectedCaptureSet } from '../intent/store';
+import { JourneyRunIdSchema, journeyViewportKey, prescribedJourneyViewports } from '../journey/contract';
+import { JourneyRunStore, JourneyStoreError } from '../journey/store';
+import { buildInteractiveJourneyReport } from './journey';
 import { buildDesignerEvaluationReport } from './builder';
 import { DesignerEvaluationReportSchema } from './contract';
 import { formatDesignerEvaluationMarkdown } from './markdown';
@@ -15,6 +18,7 @@ export type ReportApiDependencies = {
   captureStore: IntentCaptureStore;
   policyStore: IntentPolicyStore;
   captureManager: IntentCaptureManager;
+  journeyStore?: JourneyRunStore;
 };
 
 function defaultDeps(): ReportApiDependencies {
@@ -27,7 +31,7 @@ function defaultDeps(): ReportApiDependencies {
 
 function mapReportError(error: unknown): never {
   if (error instanceof ProjectApiError) throw error;
-  if (error instanceof IntentStoreError) {
+  if (error instanceof IntentStoreError || error instanceof JourneyStoreError) {
     throw new ProjectApiError(
       error.code,
       error.message,
@@ -83,6 +87,16 @@ export async function handleProjectReportGet(
     const requestedCaptureSetId = rawCaptureSetId ? parse(SetIdSchema, rawCaptureSetId) : null;
     const requestedPolicyVersion = parseOptionalPositiveInt(rawPolicyVersion, 'policyVersion');
 
+    const rawRunId = url.searchParams.get('journeyRunId');
+    const viewport = url.searchParams.get('viewport');
+    const runId = rawRunId === null ? null : parse(JourneyRunIdSchema, rawRunId);
+    if ((runId === null) !== (viewport === null) || (runId && !requestedRevisionId)) {
+      throw new ProjectApiError('invalid_request', 'Pin a revision, journey run and viewport together.');
+    }
+    if (viewport !== null && !prescribedJourneyViewports.some((vp) => journeyViewportKey(vp) === viewport)) {
+      throw new ProjectApiError('invalid_request', 'Unsupported journey viewport.');
+    }
+
     const snapshot = await deps.projects.read(projectId);
     const currentRevisionId = snapshot.project.revision.revisionId;
     if (requestedRevisionId !== null && requestedRevisionId !== currentRevisionId) {
@@ -135,6 +149,14 @@ export async function handleProjectReportGet(
         ? null
         : await deps.policyStore.readVersion(projectId, requestedPolicyVersion);
 
+    const interactiveJourney = runId && viewport
+      ? buildInteractiveJourneyReport(
+          snapshot,
+          await (deps.journeyStore ?? new JourneyRunStore(deps.projects)).inspect({ projectId, revisionId }, runId),
+          viewport,
+        )
+      : undefined;
+
     const report = DesignerEvaluationReportSchema.parse(
       buildDesignerEvaluationReport({
         snapshot,
@@ -143,6 +165,7 @@ export async function handleProjectReportGet(
         captureRecord,
         selectedPolicy,
         policyHistory,
+        interactiveJourney,
       }),
     );
 
