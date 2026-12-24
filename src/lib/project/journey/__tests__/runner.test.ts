@@ -213,6 +213,7 @@ describe('Phase 4 M1 Checkout Journey runner (real Playwright)', () => {
           expectedDestinationFilename: 'product-detail.html',
           expectedTransition: 'Stays on PDP before Add to Cart.',
           postCheck: 'pdp_added_to_cart',
+          decisionScope: CHECKOUT_JOURNEY_DEFINITION.steps[0].decisionScope,
         },
         ...CHECKOUT_JOURNEY_DEFINITION.steps.map((s) => ({ ...s, stepNumber: s.stepNumber + 1 })),
       ],

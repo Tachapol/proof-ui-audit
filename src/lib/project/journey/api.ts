@@ -3,16 +3,27 @@ import { ProjectApiError } from '../backend/contracts';
 import { json, parse, parseBody } from '../backend/http';
 import { ProjectStore } from '../backend/store';
 import {
+  ApiJourneyEvaluationResponseSchema,
   ApiJourneyRunResponseSchema,
   CreateJourneyRunRequestSchema,
+  DECISION_COMPLEXITY_METRIC_ID,
+  DECISION_COMPLEXITY_METRIC_VERSION,
   DEFERRED_JOURNEY_METRICS,
+  HICK_1952_CITATION,
+  HICK_1952_DOI,
   JOURNEY_CONTRACT_VERSION,
+  JOURNEY_CONTRACT_VERSION_M1,
   JOURNEY_RUNNER_VERSION,
   JourneyArtifactIdSchema,
   JourneyRunIdSchema,
   journeyViewportKey,
+  type ApiJourneyEvaluationResponse,
   type ApiJourneyRunResponse,
 } from './contract';
+import {
+  buildHistoricalM1DecisionComplexity,
+  evaluateViewportDecisionComplexity,
+} from './decision-point';
 import {
   APPROVED_JOURNEY_DEFINITIONS,
   resolveJourneyManifestForRevision,
@@ -58,6 +69,19 @@ function artifactUrl(projectId: string, revisionId: string, runId: string, artif
   return `/api/projects/${encodeURIComponent(projectId)}/journeys/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}?revisionId=${encodeURIComponent(revisionId)}`;
 }
 
+function resolveViewportDecisionComplexity(
+  receipt: InspectedJourneyRun['receipt'],
+  vpRun: InspectedJourneyRun['receipt']['viewportRuns'][number],
+) {
+  if (vpRun.decisionComplexity) {
+    return vpRun.decisionComplexity;
+  }
+  if (receipt.contractVersion === JOURNEY_CONTRACT_VERSION_M1) {
+    return buildHistoricalM1DecisionComplexity(vpRun.stepTraces);
+  }
+  return evaluateViewportDecisionComplexity(vpRun.stepTraces, vpRun.stepTraces.length);
+}
+
 function formatPublishedRun(
   inspected: InspectedJourneyRun,
   record: JourneyRequestRecord | null,
@@ -91,6 +115,7 @@ function formatPublishedRun(
     viewportRuns: receipt.viewportRuns.map((vpRun) => ({
       ...vpRun,
       viewportKey: journeyViewportKey(vpRun.viewport),
+      decisionComplexity: resolveViewportDecisionComplexity(receipt, vpRun),
       artifacts: vpRun.artifacts
         .filter((a) => !failedArtifactIds.has(a.artifactId))
         .map((a) => ({
@@ -104,6 +129,86 @@ function formatPublishedRun(
     createdAt: record?.createdAt ?? receipt.createdAt,
     updatedAt: record?.updatedAt ?? receipt.completedAt,
     completedAt: record?.completedAt ?? receipt.completedAt,
+  });
+}
+
+function formatJourneyEvaluation(
+  inspected: InspectedJourneyRun,
+  record: JourneyRequestRecord | null,
+): ApiJourneyEvaluationResponse {
+  const { receipt, integrityFailures } = inspected;
+  const historicalM1Receipt = receipt.contractVersion === JOURNEY_CONTRACT_VERSION_M1;
+  let status = deriveReceiptLifecycleStatus(receipt);
+  if (integrityFailures.length > 0 && status === 'completed') {
+    status = 'partial';
+  }
+
+  const viewports = receipt.viewportRuns.map((vpRun) => ({
+    viewportRunId: vpRun.viewportRunId,
+    viewport: vpRun.viewport,
+    viewportKey: journeyViewportKey(vpRun.viewport),
+    overallStatus: vpRun.overallStatus,
+    taskCompleted: vpRun.taskCompleted,
+    intentionalClickCount: vpRun.intentionalClickCount,
+    clickBudget: vpRun.clickBudget,
+    totalDurationMs: vpRun.totalDurationMs,
+    isScriptedAutomationTiming: true as const,
+    attemptedActions: vpRun.attemptedActions,
+    completedActions: vpRun.completedActions,
+    unsuccessfulAttempts: vpRun.unsuccessfulAttempts,
+    decisionComplexity: resolveViewportDecisionComplexity(receipt, vpRun),
+    decisionPoints: vpRun.stepTraces.flatMap((s) => (s.decisionPoint ? [s.decisionPoint] : [])),
+  }));
+
+  const summary = historicalM1Receipt
+    ? 'Historical M1 receipt preserved unchanged without decision-point evidence; screenshots are not used to reconstruct choice counts.'
+    : viewports
+        .map((v) => `${v.viewportKey}: ${v.decisionComplexity.interpretation.summary}`)
+        .join(' | ');
+
+  return ApiJourneyEvaluationResponseSchema.parse({
+    provenance: {
+      contractVersion: receipt.contractVersion,
+      runnerVersion: receipt.runnerVersion,
+      decisionComplexityMetricId: DECISION_COMPLEXITY_METRIC_ID,
+      decisionComplexityMetricVersion: DECISION_COMPLEXITY_METRIC_VERSION,
+      projectId: receipt.projectId,
+      revisionId: receipt.revisionId,
+      runId: receipt.runId,
+      journeyId: receipt.journeyId,
+      manifestVersion: receipt.manifestVersion,
+      bundleSha256: receipt.bundleSha256,
+      renderMode: receipt.renderMode,
+      historicalM1Receipt,
+      isWcagResult: false,
+      constraintsOptimization: false,
+      isScriptedAutomationTiming: true,
+      claimsGlobalOptimalPath: false,
+      includedInLegacy36MetricPassRate: false,
+      createdAt: record?.createdAt ?? receipt.createdAt,
+      completedAt: record?.completedAt ?? receipt.completedAt,
+    },
+    observed: {
+      status,
+      configuredClickBudget: receipt.configuredClickBudget,
+      viewports,
+    },
+    interpretation: {
+      isMeasuredFact: false,
+      hasPolicyOrPassFailForce: false,
+      reference: {
+        citation: HICK_1952_CITATION,
+        doi: HICK_1952_DOI,
+      },
+      summary,
+      notes: [
+        'D = log2(n + 1) is a Hick-inspired operational proxy derived solely from eligible DOM/accessibility choices in a declared decision scope.',
+        'It is not measured human reaction time, cognitive load, or a validated universal usability score.',
+        'No pass/fail threshold, reaction-time coefficient, or response probability is applied.',
+        'Decision complexity results are excluded from the legacy 36-metric pass rate.',
+      ],
+    },
+    integrityFailures,
   });
 }
 
@@ -221,7 +326,18 @@ export async function handleJourneyGet(
       }
     }
 
-    // 4. GET /journeys/runs/{runId}/artifacts/{artifactId}?revisionId=...
+    // 4. GET /journeys/runs/{runId}/evaluation?revisionId=...
+    if (section === 'runs' && runParam && subResource === 'evaluation' && !artifactParam) {
+      const runId = parse(JourneyRunIdSchema, runParam);
+      const revisionId = parse(RevisionIdSchema, url.searchParams.get('revisionId'));
+      await deps.projects.read(projectId);
+      const scope = { projectId, revisionId };
+      const record = await deps.journeyManager.getRequestRecord(scope, runId);
+      const inspected = await deps.journeyStore.inspect(scope, runId);
+      return json(formatJourneyEvaluation(inspected, record));
+    }
+
+    // 5. GET /journeys/runs/{runId}/artifacts/{artifactId}?revisionId=...
     if (section === 'runs' && runParam && subResource === 'artifacts' && artifactParam) {
       const runId = parse(JourneyRunIdSchema, runParam);
       const artifactId = parse(JourneyArtifactIdSchema, artifactParam);

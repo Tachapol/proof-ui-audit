@@ -9,6 +9,7 @@ import {
   prescribedJourneyViewports,
   type ApiJourneyManifestResponse,
   type BenchCartState,
+  type DecisionScopeDescriptor,
   type JourneyActionType,
   type JourneySemanticRole,
 } from './contract';
@@ -26,6 +27,7 @@ export interface ApprovedJourneyStepDefinition {
   expectedDestinationFilename: string;
   expectedTransition: string;
   postCheck: 'pdp_added_to_cart' | 'cart_loaded_with_item' | 'checkout_arrived_with_item';
+  decisionScope: DecisionScopeDescriptor;
 }
 
 export interface ApprovedJourneyDefinition {
@@ -93,6 +95,13 @@ export const CHECKOUT_JOURNEY_DEFINITION: ApprovedJourneyDefinition = {
       expectedTransition:
         'Adds 1 Kiln-Glazed Stoneware Mug (Ochre Ash) to local state, updates #nav-cart-count to "1", and reveals #pdp-cart-feedback with #pdp-proceed-cart.',
       postCheck: 'pdp_added_to_cart',
+      decisionScope: {
+        scopeId: 'scope_pdp_action_cluster_v1',
+        label: 'Product Detail action cluster',
+        containerSelector: '#pdp-action-cluster',
+        rationale:
+          'Product-level purchase and secondary actions presented together when deciding whether to add the item to cart. Excludes header navigation, breadcrumbs, form inputs, hidden post-add banner, and specification links.',
+      },
     },
     {
       stepNumber: 2,
@@ -108,6 +117,13 @@ export const CHECKOUT_JOURNEY_DEFINITION: ApprovedJourneyDefinition = {
       expectedTransition:
         'Navigates to cart.html with 1 × Kiln-Glazed Stoneware Mug rendered in #cart-items-container and #cart-proceed-checkout visible.',
       postCheck: 'cart_loaded_with_item',
+      decisionScope: {
+        scopeId: 'scope_pdp_cart_feedback_v1',
+        label: 'Product Detail post-add confirmation banner',
+        containerSelector: '#pdp-cart-feedback',
+        rationale:
+          'Post-add confirmation region presenting follow-up navigation choices immediately after adding to cart. Excludes header navigation, prior product action cluster, and specification links.',
+      },
     },
     {
       stepNumber: 3,
@@ -123,6 +139,13 @@ export const CHECKOUT_JOURNEY_DEFINITION: ApprovedJourneyDefinition = {
       expectedTransition:
         'Navigates to checkout.html displaying Reservation Summary for Kiln-Glazed Stoneware Mug and #checkout-test-mode-notice without submitting reservation.',
       postCheck: 'checkout_arrived_with_item',
+      decisionScope: {
+        scopeId: 'scope_cart_order_summary_v1',
+        label: 'Cart Order Summary action region',
+        containerSelector: 'aside[aria-labelledby="cart-summary-heading"]',
+        rationale:
+          'Order summary region where the shopper applies a promo action or proceeds to checkout. Excludes header navigation, line-item quantity/remove controls in Selected Pieces, and non-choice text input #cart-promo-input.',
+      },
     },
   ],
   goalCriteria: {
@@ -194,6 +217,7 @@ export function resolveJourneyManifestForRevision(
       expectedDestinationFilename: step.expectedDestinationFilename,
       expectsNavigation: step.expectsNavigation,
       expectedTransition: step.expectedTransition,
+      decisionScope: { ...step.decisionScope },
     })),
     goalCriteria: {
       destinationPageId,

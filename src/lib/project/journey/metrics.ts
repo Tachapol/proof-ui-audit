@@ -9,8 +9,12 @@ import {
   type UserJourneyManifest,
 } from '../schema';
 import {
+  DECISION_COMPLEXITY_METRIC_ID,
+  DECISION_COMPLEXITY_METRIC_VERSION,
+  HICK_1952_DOI,
   journeyViewportKey,
   type ClickBudgetEvaluation,
+  type DecisionComplexityEvaluation,
   type GoalVerification,
   type JourneyInteractionMetric,
   type JourneyRunReceipt,
@@ -35,6 +39,7 @@ export interface EvaluateMetricsInput {
   totalDurationMs: number | null;
   blockedRequests: number;
   blockedMutationAttempts: number;
+  decisionComplexity?: DecisionComplexityEvaluation;
 }
 
 export function evaluateViewportJourneyMetrics(
@@ -52,6 +57,7 @@ export function evaluateViewportJourneyMetrics(
     totalDurationMs,
     blockedRequests,
     blockedMutationAttempts,
+    decisionComplexity,
   } = input;
 
   const isNotEvaluated = overallStatus === 'not_evaluated';
@@ -185,7 +191,7 @@ export function evaluateViewportJourneyMetrics(
     note: 'Tracks failed action attempts, unexpected navigation destinations, and blocked external/mutation requests.',
   };
 
-  return [
+  const metrics: JourneyInteractionMetric[] = [
     taskCompletionMetric,
     clickCountMetric,
     budgetMetric,
@@ -193,6 +199,40 @@ export function evaluateViewportJourneyMetrics(
     totalDurationMetric,
     integrityMetric,
   ];
+
+  if (decisionComplexity) {
+    const evaluatedCount = decisionComplexity.observed.coverage.evaluatedDecisionPoints;
+    const isEvaluated =
+      decisionComplexity.availability === 'collected' && evaluatedCount > 0;
+    metrics.push({
+      metricId: DECISION_COMPLEXITY_METRIC_ID,
+      metricVersion: DECISION_COMPLEXITY_METRIC_VERSION,
+      status: isEvaluated ? 'observed' : 'not_evaluated',
+      applicability: isEvaluated ? 'applicable' : 'unknown',
+      measured: {
+        availability: decisionComplexity.availability,
+        formula: decisionComplexity.formula,
+        coverage: decisionComplexity.observed.coverage,
+        peakDecisionComplexity: decisionComplexity.observed.peakDecisionComplexity,
+        perStep: decisionComplexity.observed.perStep,
+        isOperationalProxy: true,
+        hasPassFailThreshold: false,
+        includedInLegacy36MetricPassRate: false,
+      },
+      unit: 'bits_proxy',
+      ...(!isEvaluated
+        ? {
+            notEvaluatedReason:
+              decisionComplexity.availability === 'historical_m1_not_collected'
+                ? 'Historical M1 receipt predates M2 decision-point evidence collection.'
+                : 'No decision points met scope resolution and non-zero choice requirements.',
+          }
+        : {}),
+      note: `Hick-inspired operational proxy (DOI: ${HICK_1952_DOI}); not measured human reaction time, cognitive load, or a pass/fail score.`,
+    });
+  }
+
+  return metrics;
 }
 
 export function toSchemaUserJourneyManifest(
@@ -285,12 +325,15 @@ export function toSchemaUserJourneyEvaluations(
       isScriptedAutomationTiming: true,
       interactionMetrics: vpRun.interactionMetrics.map((m) => ({
         metricId: m.metricId,
-        status: m.status,
+        status: m.status === 'observed' ? 'needs_review' : m.status,
         applicability: m.applicability,
         measured: { ...m.measured, viewportKey: vpKey },
         ...(m.threshold ? { threshold: m.threshold } : {}),
         ...(m.notEvaluatedReason ? { notEvaluatedReason: m.notEvaluatedReason } : {}),
-        ...(m.note ? { note: m.note } : {}),
+        note:
+          m.status === 'observed'
+            ? `Observed operational proxy only; no pass/fail threshold. ${m.note ?? ''}`.trim()
+            : m.note,
       })),
       stepTraces: vpRun.stepTraces.map((step) => ({
         stepNumber: step.stepNumber,

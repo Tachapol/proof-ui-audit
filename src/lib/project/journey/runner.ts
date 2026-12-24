@@ -34,6 +34,10 @@ import {
   type ViewportJourneyRun,
 } from './contract';
 import {
+  collectDecisionPointEvidence,
+  evaluateViewportDecisionComplexity,
+} from './decision-point';
+import {
   CHECKOUT_JOURNEY_DEFINITION,
   resolvePageIdForFilename,
   type ApprovedJourneyDefinition,
@@ -380,6 +384,10 @@ function makeUnreachedStepResult(
     blockedMutationAttempts === 0,
     reason,
   );
+  const decisionComplexity = evaluateViewportDecisionComplexity(
+    partialTraces,
+    definition.steps.length,
+  );
   const interactionMetrics = evaluateViewportJourneyMetrics({
     overallStatus: 'not_evaluated',
     notEvaluatedReason: `${reason.code}: ${reason.detail}`,
@@ -392,6 +400,7 @@ function makeUnreachedStepResult(
     totalDurationMs,
     blockedRequests,
     blockedMutationAttempts,
+    decisionComplexity,
   });
 
   return {
@@ -420,6 +429,7 @@ function makeUnreachedStepResult(
     stepTraces: partialTraces,
     artifacts: partialArtifacts,
     interactionMetrics,
+    decisionComplexity,
     blockers: [`${reason.code}: ${reason.detail}`],
     startedAt,
     completedAt,
@@ -929,6 +939,18 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
         const stateBefore = await readBenchState(page);
         const stateBeforeFingerprint = stateBefore ? canonicalStateFingerprint(stateBefore) : null;
 
+        // Collect fresh pre-action decision-point evidence immediately BEFORE executing the step.
+        const decisionPoint = await collectDecisionPointEvidence({
+          page,
+          stepNumber: step.stepNumber,
+          stepId: step.stepId,
+          pageId: expectedPageId,
+          targetSelector: step.selector,
+          scope: step.decisionScope,
+          viewport: vp,
+          stateFingerprint: stateBeforeFingerprint,
+        });
+
         // Safety gate: never click forbidden reservation/payment submit selectors
         if (definition.forbiddenSubmitSelectors.includes(step.selector)) {
           const reason: JourneyReason = {
@@ -966,6 +988,7 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
             completedAt: stepCompletedAt,
             durationMs: Number((performance.now() - stepStartPerf).toFixed(2)),
             artifactId: null,
+            decisionPoint,
           });
           unsuccessfulAttempts.push({
             stepNumber: step.stepNumber,
@@ -1050,6 +1073,7 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
             completedAt: stepCompletedAt,
             durationMs: Number((performance.now() - stepStartPerf).toFixed(2)),
             artifactId,
+            decisionPoint,
           });
           unsuccessfulAttempts.push({
             stepNumber: step.stepNumber,
@@ -1270,6 +1294,7 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
           completedAt: stepCompletedAt,
           durationMs: Number((performance.now() - stepStartPerf).toFixed(2)),
           artifactId,
+          decisionPoint,
         });
       }
 
@@ -1344,6 +1369,10 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
       }
 
       const totalDurationMs = Number((performance.now() - vpStartPerf).toFixed(2));
+      const decisionComplexity = evaluateViewportDecisionComplexity(
+        stepTraces,
+        definition.steps.length,
+      );
       const interactionMetrics = evaluateViewportJourneyMetrics({
         overallStatus,
         notEvaluatedReason: null,
@@ -1356,6 +1385,7 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
         totalDurationMs,
         blockedRequests,
         blockedMutationAttempts,
+        decisionComplexity,
       });
 
       return {
@@ -1384,6 +1414,7 @@ async function executeSingleViewport(ctx: SingleViewportContext): Promise<Viewpo
         stepTraces,
         artifacts,
         interactionMetrics,
+        decisionComplexity,
         blockers,
         startedAt: vpStartedAt,
         completedAt: new Date().toISOString(),
