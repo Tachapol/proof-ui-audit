@@ -2,8 +2,12 @@ import type {
   ApiCaptureSetResponse,
   ApiObservation,
   CaptureSetListResponse,
-  IntentEvaluationResponse,
   IntentProjectSummary,
+  M4IntentEvaluationResponse,
+  M4PolicyVersion,
+  OwnerSessionStatus,
+  PolicyDecisionPayload,
+  PolicyHistoryResponse,
 } from './types';
 
 export class IntentDashboardError extends Error {
@@ -11,6 +15,7 @@ export class IntentDashboardError extends Error {
     message: string,
     readonly status?: number,
     readonly code?: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -138,6 +143,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function extractErrorDetails(errorObj: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!errorObj) return undefined;
+  const details: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(errorObj)) {
+    if (key === 'code' || key === 'message') continue;
+    details[key] = value;
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
 function sanitizeObservation(
   obs: ApiObservation,
   expectedScope: ObservationScope,
@@ -211,8 +226,8 @@ function sanitizeCaptureSet(
 function sanitizeEvaluation(
   raw: unknown,
   status: number,
-  expected: { projectId: string; revisionId: string; captureSetId: string },
-): IntentEvaluationResponse {
+  expected: { projectId: string; revisionId: string; captureSetId: string; policyVersion: number | null },
+): M4IntentEvaluationResponse {
   if (
     !isPlainRecord(raw) ||
     typeof raw.contractVersion !== 'string' ||
@@ -225,17 +240,38 @@ function sanitizeEvaluation(
   ) {
     throw new IntentDashboardError('The server returned a malformed intent evaluation response.', status);
   }
-  const evaluation = raw as unknown as IntentEvaluationResponse;
+  const evaluation = raw as unknown as M4IntentEvaluationResponse;
   if (
     evaluation.projectId !== expected.projectId ||
     evaluation.revisionId !== expected.revisionId ||
-    evaluation.captureSetId !== expected.captureSetId ||
-    evaluation.policyVersion !== null ||
-    evaluation.policyStatus !== null ||
-    evaluation.viewports.some((vp) => vp.approved !== null)
+    evaluation.captureSetId !== expected.captureSetId
   ) {
     throw new IntentDashboardError(
-      'Intent evaluation response does not match the requested capture set or read-only policy mode.',
+      'Intent evaluation response does not match the requested capture set.',
+      status,
+      'response_scope_mismatch',
+    );
+  }
+  if (expected.policyVersion === null) {
+    if (
+      evaluation.policyVersion !== null ||
+      evaluation.policyStatus !== null ||
+      evaluation.viewports.some((vp) => vp.approved !== null)
+    ) {
+      throw new IntentDashboardError(
+        'Intent evaluation response unexpectedly included policy data in observed-only mode.',
+        status,
+        'response_scope_mismatch',
+      );
+    }
+  } else if (
+    evaluation.policyVersion !== expected.policyVersion ||
+    evaluation.viewports.some(
+      (vp) => vp.approved !== null && vp.approved.policyVersion !== expected.policyVersion,
+    )
+  ) {
+    throw new IntentDashboardError(
+      'Intent evaluation response did not match the selected policy version.',
       status,
       'response_scope_mismatch',
     );
@@ -252,12 +288,97 @@ function sanitizeEvaluation(
   };
 }
 
-async function readJson(url: string, signal?: AbortSignal): Promise<{ status: number; body: unknown }> {
+function validatePolicyVersion(
+  raw: unknown,
+  status: number,
+  expectedProjectId: string,
+): M4PolicyVersion {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.contractVersion !== 'string' ||
+    typeof raw.decisionId !== 'string' ||
+    typeof raw.projectId !== 'string' ||
+    typeof raw.policyVersion !== 'number' ||
+    !Number.isInteger(raw.policyVersion) ||
+    raw.policyVersion < 1 ||
+    typeof raw.priorPolicyVersion !== 'number' ||
+    typeof raw.action !== 'string' ||
+    typeof raw.status !== 'string' ||
+    raw.constraintsOptimization !== false ||
+    !Array.isArray(raw.applicableRevisionIds) ||
+    !Array.isArray(raw.exceptions) ||
+    !Array.isArray(raw.evidenceRefs) ||
+    typeof raw.rationale !== 'string' ||
+    typeof raw.decidedBy !== 'string' ||
+    typeof raw.decidedAt !== 'string' ||
+    typeof raw.authMode !== 'string'
+  ) {
+    throw new IntentDashboardError('The server returned a malformed policy version record.', status);
+  }
+  if (raw.projectId !== expectedProjectId) {
+    throw new IntentDashboardError(
+      'Policy version record does not match the selected project.',
+      status,
+      'response_scope_mismatch',
+    );
+  }
+  return raw as unknown as M4PolicyVersion;
+}
+
+function validateOwnerSession(raw: unknown, status: number): OwnerSessionStatus {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.writesEnabled !== 'boolean' ||
+    typeof raw.browserApprovalAvailable !== 'boolean'
+  ) {
+    throw new IntentDashboardError('The server returned a malformed owner session status.', status);
+  }
+  let session: OwnerSessionStatus['session'] = null;
+  if (raw.session !== null && raw.session !== undefined) {
+    if (
+      !isPlainRecord(raw.session) ||
+      typeof raw.session.reviewerId !== 'string' ||
+      typeof raw.session.expiresAt !== 'string'
+    ) {
+      throw new IntentDashboardError('The server returned malformed session details.', status);
+    }
+    session = {
+      reviewerId: raw.session.reviewerId,
+      expiresAt: raw.session.expiresAt,
+    };
+  }
+  return {
+    writesEnabled: raw.writesEnabled,
+    browserApprovalAvailable: raw.browserApprovalAvailable,
+    session,
+  };
+}
+
+async function requestJson(
+  url: string,
+  init: {
+    method: 'GET' | 'POST' | 'DELETE';
+    body?: string;
+    signal?: AbortSignal;
+    allowEmpty?: boolean;
+  },
+): Promise<{ status: number; body: unknown }> {
+  const headers: Record<string, string> = {};
+  if (init.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
   const response = await fetch(url, {
-    method: 'GET',
+    method: init.method,
     cache: 'no-store',
-    signal,
+    credentials: 'same-origin',
+    headers,
+    body: init.body,
+    signal: init.signal,
   });
+
+  if (init.allowEmpty && (response.status === 204 || response.headers.get('content-length') === '0')) {
+    return { status: response.status, body: null };
+  }
 
   let body: unknown = null;
   try {
@@ -273,14 +394,14 @@ async function readJson(url: string, signal?: AbortSignal): Promise<{ status: nu
       typeof errorObj?.message === 'string'
         ? errorObj.message
         : `Request failed with status ${response.status}.`;
-    throw new IntentDashboardError(message, response.status, code);
+    throw new IntentDashboardError(message, response.status, code, extractErrorDetails(errorObj));
   }
 
   return { status: response.status, body };
 }
 
 export async function fetchProjects(signal?: AbortSignal): Promise<IntentProjectSummary[]> {
-  const { status, body } = await readJson('/api/projects', signal);
+  const { status, body } = await requestJson('/api/projects', { method: 'GET', signal });
   if (!isPlainRecord(body) || !Array.isArray(body.projects)) {
     throw new IntentDashboardError('The server returned a malformed project list.', status);
   }
@@ -312,7 +433,7 @@ export async function fetchCaptureSets(
 ): Promise<CaptureSetListResponse> {
   const params = new URLSearchParams({ revisionId });
   const url = `/api/projects/${encodeURIComponent(projectId)}/intent/capture-sets?${params.toString()}`;
-  const { status, body } = await readJson(url, signal);
+  const { status, body } = await requestJson(url, { method: 'GET', signal });
   if (
     !isPlainRecord(body) ||
     typeof body.contractVersion !== 'string' ||
@@ -351,7 +472,7 @@ export async function fetchCaptureSetDetail(
 ): Promise<ApiCaptureSetResponse> {
   const params = new URLSearchParams({ revisionId });
   const url = `/api/projects/${encodeURIComponent(projectId)}/intent/capture-sets/${encodeURIComponent(captureSetId)}?${params.toString()}`;
-  const { status, body } = await readJson(url, signal);
+  const { status, body } = await requestJson(url, { method: 'GET', signal });
   return sanitizeCaptureSet(body, status, { projectId, revisionId, captureSetId });
 }
 
@@ -359,11 +480,96 @@ export async function fetchIntentEvaluation(
   projectId: string,
   revisionId: string,
   captureSetId: string,
+  policyVersion: number | null = null,
   signal?: AbortSignal,
-): Promise<IntentEvaluationResponse> {
-  // Intentionally omits policyVersion: M3 is read-only observed and candidate intent only.
+): Promise<M4IntentEvaluationResponse> {
   const params = new URLSearchParams({ revisionId, captureSetId });
+  if (policyVersion !== null) {
+    params.set('policyVersion', String(policyVersion));
+  }
   const url = `/api/projects/${encodeURIComponent(projectId)}/intent/evaluations?${params.toString()}`;
-  const { status, body } = await readJson(url, signal);
-  return sanitizeEvaluation(body, status, { projectId, revisionId, captureSetId });
+  const { status, body } = await requestJson(url, { method: 'GET', signal });
+  return sanitizeEvaluation(body, status, { projectId, revisionId, captureSetId, policyVersion });
+}
+
+export async function fetchOwnerSession(signal?: AbortSignal): Promise<OwnerSessionStatus> {
+  try {
+    const { status, body } = await requestJson('/api/intent/owner-session', {
+      method: 'GET',
+      signal,
+    });
+    return validateOwnerSession(body, status);
+  } catch (error) {
+    // Gracefully stay in read-only mode when speaking to a pre-M4 backend without owner-session.
+    if (error instanceof IntentDashboardError && error.status === 404) {
+      return {
+        writesEnabled: false,
+        browserApprovalAvailable: false,
+        session: null,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function signInOwnerSession(ownerSecret: string): Promise<OwnerSessionStatus> {
+  const { status, body } = await requestJson('/api/intent/owner-session', {
+    method: 'POST',
+    body: JSON.stringify({ ownerSecret }),
+  });
+  return validateOwnerSession(body, status);
+}
+
+export async function signOutOwnerSession(): Promise<void> {
+  await requestJson('/api/intent/owner-session', {
+    method: 'DELETE',
+    allowEmpty: true,
+  });
+}
+
+export async function fetchPolicyHistory(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<PolicyHistoryResponse> {
+  const url = `/api/projects/${encodeURIComponent(projectId)}/intent/policy-decisions`;
+  const { status, body } = await requestJson(url, { method: 'GET', signal });
+  if (
+    !isPlainRecord(body) ||
+    typeof body.contractVersion !== 'string' ||
+    typeof body.projectId !== 'string' ||
+    typeof body.latestVersion !== 'number' ||
+    !Number.isInteger(body.latestVersion) ||
+    body.latestVersion < 0 ||
+    body.constraintsOptimization !== false ||
+    !Array.isArray(body.versions)
+  ) {
+    throw new IntentDashboardError('The server returned a malformed policy history response.', status);
+  }
+  if (body.projectId !== projectId) {
+    throw new IntentDashboardError(
+      'Policy history response does not match the selected project.',
+      status,
+      'response_scope_mismatch',
+    );
+  }
+  const versions = body.versions.map((item) => validatePolicyVersion(item, status, projectId));
+  return {
+    contractVersion: body.contractVersion,
+    projectId: body.projectId,
+    latestVersion: body.latestVersion,
+    constraintsOptimization: false,
+    versions,
+  };
+}
+
+export async function submitPolicyDecision(
+  projectId: string,
+  payload: PolicyDecisionPayload,
+): Promise<M4PolicyVersion> {
+  const url = `/api/projects/${encodeURIComponent(projectId)}/intent/policy-decisions`;
+  const { status, body } = await requestJson(url, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return validatePolicyVersion(body, status, projectId);
 }

@@ -2,13 +2,22 @@ import { isArtifactBoundToObservation, isObservationBoundToScope } from './api';
 import type {
   ApiCaptureSetResponse,
   ApiObservation,
-  IntentEvaluationResponse,
   IntentProjectSummary,
+  M4IntentEvaluationResponse,
+  M4PolicyVersion,
+  M4ViewportEvaluation,
   ObservedColorToken,
+  OwnerSessionStatus,
   StatusFilter,
-  ViewportEvaluation,
   ViewportFilter,
 } from './types';
+
+export interface ApprovalNotice {
+  policyVersion: number;
+  action: M4PolicyVersion['action'];
+  decidedBy: string;
+  decidedAt: string;
+}
 
 export interface IntentDashboardState {
   projects: IntentProjectSummary[];
@@ -33,7 +42,21 @@ export interface IntentDashboardState {
   detailErrorCode: string | null;
   detailSeq: number;
   captureSet: ApiCaptureSetResponse | null;
-  evaluation: IntentEvaluationResponse | null;
+  evaluation: M4IntentEvaluationResponse | null;
+
+  ownerSessionStatus: 'idle' | 'loading' | 'ready' | 'error';
+  ownerSession: OwnerSessionStatus | null;
+  ownerSessionError: string | null;
+  ownerSessionErrorCode: string | null;
+
+  policyHistoryStatus: 'idle' | 'loading' | 'ready' | 'error';
+  policyHistoryError: string | null;
+  policyHistoryErrorCode: string | null;
+  policyHistorySeq: number;
+  policyLatestVersion: number;
+  policyVersions: M4PolicyVersion[];
+  selectedPolicyVersion: number | null;
+  lastApprovalNotice: ApprovalNotice | null;
 
   viewportFilter: ViewportFilter;
   pageFilter: string;
@@ -71,8 +94,9 @@ export type IntentDashboardAction =
       projectId: string;
       revisionId: string;
       captureSetId: string;
+      policyVersion?: number | null;
       captureSet: ApiCaptureSetResponse;
-      evaluation: IntentEvaluationResponse | null;
+      evaluation: M4IntentEvaluationResponse | null;
     }
   | {
       type: 'detail_failed';
@@ -83,6 +107,28 @@ export type IntentDashboardAction =
       error: string;
       code?: string;
     }
+  | { type: 'owner_session_loading' }
+  | { type: 'owner_session_loaded'; status: OwnerSessionStatus }
+  | { type: 'owner_session_failed'; error: string; code?: string }
+  | { type: 'owner_session_signed_out' }
+  | { type: 'policy_history_loading'; seq: number }
+  | {
+      type: 'policy_history_loaded';
+      seq: number;
+      projectId: string;
+      latestVersion: number;
+      versions: M4PolicyVersion[];
+    }
+  | {
+      type: 'policy_history_failed';
+      seq: number;
+      projectId: string;
+      error: string;
+      code?: string;
+    }
+  | { type: 'select_policy_version'; policyVersion: number | null }
+  | { type: 'approval_succeeded'; decision: M4PolicyVersion }
+  | { type: 'dismiss_approval_notice' }
   | { type: 'set_viewport_filter'; filter: ViewportFilter }
   | { type: 'set_page_filter'; route: string }
   | { type: 'set_status_filter'; filter: StatusFilter };
@@ -91,12 +137,20 @@ export function createInitialIntentDashboardState(initial?: {
   projectId?: string;
   revisionId?: string;
   captureSetId?: string;
+  policyVersion?: number | null;
   viewportFilter?: ViewportFilter;
   pageFilter?: string;
 }): IntentDashboardState {
   const projectId = initial?.projectId?.trim() ?? '';
   const revision = initial?.revisionId?.trim() ?? '';
   const captureSetId = initial?.captureSetId?.trim() ?? '';
+  const policyVersion =
+    typeof initial?.policyVersion === 'number' &&
+    Number.isSafeInteger(initial.policyVersion) &&
+    initial.policyVersion >= 1
+      ? initial.policyVersion
+      : null;
+
   return {
     projects: [],
     projectsStatus: 'idle',
@@ -117,10 +171,32 @@ export function createInitialIntentDashboardState(initial?: {
     detailSeq: 0,
     captureSet: null,
     evaluation: null,
+    ownerSessionStatus: 'idle',
+    ownerSession: null,
+    ownerSessionError: null,
+    ownerSessionErrorCode: null,
+    policyHistoryStatus: 'idle',
+    policyHistoryError: null,
+    policyHistoryErrorCode: null,
+    policyHistorySeq: 0,
+    policyLatestVersion: 0,
+    policyVersions: [],
+    selectedPolicyVersion: policyVersion,
+    lastApprovalNotice: null,
     viewportFilter: initial?.viewportFilter ?? 'all',
     pageFilter: initial?.pageFilter ?? 'all',
     statusFilter: 'all',
   };
+}
+
+function mergePolicyVersions(
+  existing: M4PolicyVersion[],
+  incoming: M4PolicyVersion,
+): M4PolicyVersion[] {
+  const byVersion = new Map<number, M4PolicyVersion>();
+  for (const item of existing) byVersion.set(item.policyVersion, item);
+  byVersion.set(incoming.policyVersion, incoming);
+  return [...byVersion.values()].sort((a, b) => a.policyVersion - b.policyVersion);
 }
 
 export function intentDashboardReducer(
@@ -179,6 +255,13 @@ export function intentDashboardReducer(
         detailErrorCode: null,
         captureSet: null,
         evaluation: null,
+        policyHistoryStatus: 'idle',
+        policyHistoryError: null,
+        policyHistoryErrorCode: null,
+        policyLatestVersion: 0,
+        policyVersions: [],
+        selectedPolicyVersion: null,
+        lastApprovalNotice: null,
         pageFilter: 'all',
       };
 
@@ -361,11 +444,14 @@ export function intentDashboardReducer(
       };
 
     case 'detail_loaded': {
+      const requestedPolicyVersion =
+        action.policyVersion === undefined ? state.selectedPolicyVersion : action.policyVersion;
       if (
         action.seq !== state.detailSeq ||
         action.projectId !== state.selectedProjectId ||
         action.revisionId !== state.selectedRevisionId ||
-        action.captureSetId !== state.selectedCaptureSetId
+        action.captureSetId !== state.selectedCaptureSetId ||
+        requestedPolicyVersion !== state.selectedPolicyVersion
       ) {
         return state;
       }
@@ -381,20 +467,27 @@ export function intentDashboardReducer(
         action.captureSet.observations.every(
           (obs) => isObservationBoundToScope(obs, expectedScope) && isArtifactBoundToObservation(obs),
         );
+      const evaluationPolicyMatches =
+        action.evaluation === null ||
+        (requestedPolicyVersion === null
+          ? action.evaluation.policyVersion === null &&
+            action.evaluation.policyStatus === null &&
+            action.evaluation.viewports.every((vp) => vp.approved === null)
+          : action.evaluation.policyVersion === requestedPolicyVersion &&
+            action.evaluation.viewports.every(
+              (vp) => vp.approved === null || vp.approved.policyVersion === requestedPolicyVersion,
+            ));
       const evaluationMatchesScope =
         action.evaluation === null ||
         (action.evaluation.projectId === expectedScope.projectId &&
           action.evaluation.revisionId === expectedScope.revisionId &&
           action.evaluation.captureSetId === expectedScope.captureSetId &&
-          action.evaluation.policyVersion === null &&
-          action.evaluation.policyStatus === null &&
-          action.evaluation.viewports.every(
-            (vp) =>
-              vp.approved === null &&
-              vp.observed.slots.every(
-                (slot) =>
-                  isObservationBoundToScope(slot, expectedScope) && isArtifactBoundToObservation(slot),
-              ),
+          evaluationPolicyMatches &&
+          action.evaluation.viewports.every((vp) =>
+            vp.observed.slots.every(
+              (slot) =>
+                isObservationBoundToScope(slot, expectedScope) && isArtifactBoundToObservation(slot),
+            ),
           ));
       if (!detailMatchesScope || !evaluationMatchesScope) {
         return {
@@ -435,6 +528,117 @@ export function intentDashboardReducer(
       };
     }
 
+    case 'owner_session_loading':
+      return {
+        ...state,
+        ownerSessionStatus: 'loading',
+        ownerSessionError: null,
+        ownerSessionErrorCode: null,
+      };
+
+    case 'owner_session_loaded':
+      return {
+        ...state,
+        ownerSessionStatus: 'ready',
+        ownerSession: action.status,
+        ownerSessionError: null,
+        ownerSessionErrorCode: null,
+      };
+
+    case 'owner_session_failed':
+      return {
+        ...state,
+        ownerSessionStatus: 'error',
+        ownerSessionError: action.error,
+        ownerSessionErrorCode: action.code ?? null,
+      };
+
+    case 'owner_session_signed_out':
+      return {
+        ...state,
+        ownerSession: state.ownerSession ? { ...state.ownerSession, session: null } : null,
+      };
+
+    case 'policy_history_loading':
+      return {
+        ...state,
+        policyHistorySeq: action.seq,
+        policyHistoryStatus: 'loading',
+        policyHistoryError: null,
+        policyHistoryErrorCode: null,
+      };
+
+    case 'policy_history_loaded': {
+      if (
+        action.seq !== state.policyHistorySeq ||
+        action.projectId !== state.selectedProjectId
+      ) {
+        return state;
+      }
+      const versions = [...action.versions].sort((a, b) => a.policyVersion - b.policyVersion);
+      return {
+        ...state,
+        policyHistoryStatus: 'ready',
+        policyHistoryError: null,
+        policyHistoryErrorCode: null,
+        policyLatestVersion: action.latestVersion,
+        policyVersions: versions,
+      };
+    }
+
+    case 'policy_history_failed': {
+      if (
+        action.seq !== state.policyHistorySeq ||
+        action.projectId !== state.selectedProjectId
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        policyHistoryStatus: 'error',
+        policyHistoryError: action.error,
+        policyHistoryErrorCode: action.code ?? null,
+      };
+    }
+
+    case 'select_policy_version':
+      if (action.policyVersion === state.selectedPolicyVersion) return state;
+      return {
+        ...state,
+        selectedPolicyVersion: action.policyVersion,
+        detailStatus: state.selectedCaptureSetId ? 'idle' : state.detailStatus,
+        detailError: null,
+        detailErrorCode: null,
+        evaluation: null,
+      };
+
+    case 'approval_succeeded': {
+      const merged = mergePolicyVersions(state.policyVersions, action.decision);
+      const latest = Math.max(state.policyLatestVersion, action.decision.policyVersion);
+      return {
+        ...state,
+        policyHistoryStatus: 'ready',
+        policyHistoryError: null,
+        policyHistoryErrorCode: null,
+        policyLatestVersion: latest,
+        policyVersions: merged,
+        selectedPolicyVersion: action.decision.policyVersion,
+        lastApprovalNotice: {
+          policyVersion: action.decision.policyVersion,
+          action: action.decision.action,
+          decidedBy: action.decision.decidedBy,
+          decidedAt: action.decision.decidedAt,
+        },
+        detailStatus: state.selectedCaptureSetId ? 'idle' : state.detailStatus,
+        detailError: null,
+        detailErrorCode: null,
+        evaluation: null,
+      };
+    }
+
+    case 'dismiss_approval_notice':
+      return { ...state, lastApprovalNotice: null };
+
     case 'set_viewport_filter':
       return { ...state, viewportFilter: action.filter };
 
@@ -456,7 +660,7 @@ export function viewportKeyOf(vp: {
 
 export function availableRoutes(
   captureSet: ApiCaptureSetResponse | null,
-  evaluation: IntentEvaluationResponse | null,
+  evaluation: M4IntentEvaluationResponse | null,
 ): string[] {
   const routes = new Set<string>();
   for (const obs of captureSet?.observations ?? []) routes.add(obs.route);
@@ -490,9 +694,9 @@ export function filterObservations(
 }
 
 export function filterViewportEvaluations(
-  viewports: ViewportEvaluation[],
+  viewports: M4ViewportEvaluation[],
   viewportFilter: ViewportFilter,
-): ViewportEvaluation[] {
+): M4ViewportEvaluation[] {
   if (viewportFilter === 'all') return viewports;
   return viewports.filter((vp) => vp.viewportKey === viewportFilter);
 }

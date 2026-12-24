@@ -4,6 +4,14 @@ import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { isSafeArtifactHref } from '@/lib/intent-dashboard/api';
 import {
+  deriveCandidateTokenSummary,
+  findEligibleExceptionSlots,
+  findEligibleStandardizeViewports,
+  formatApprovedOutcome,
+  formatInapplicabilityReason,
+  formatPolicyActionLabel,
+} from '@/lib/intent-dashboard/policy';
+import {
   availableRoutes,
   extractObservedTokens,
   filterObservations,
@@ -13,11 +21,16 @@ import {
 } from '@/lib/intent-dashboard/state';
 import type {
   ApiObservation,
+  ApprovedPolicyOutcome,
+  PolicyDecisionPayload,
   StatusFilter,
   ViewportFilter,
 } from '@/lib/intent-dashboard/types';
 import { AnnotatedScreenshot } from './AnnotatedScreenshot';
+import type { OwnerSignInResult, PolicySubmitResult } from './IntentDashboardSession';
+import { ScopedExceptionDialog } from './ScopedExceptionDialog';
 import { ScreenshotInspectorDialog } from './ScreenshotInspectorDialog';
+import { StandardizePolicyDialog } from './StandardizePolicyDialog';
 import styles from './intent-dashboard.module.css';
 
 interface IntentDashboardViewProps {
@@ -26,10 +39,34 @@ interface IntentDashboardViewProps {
   onRevisionInputChange: (value: string) => void;
   onApplyRevision: (revisionId: string) => void;
   onSelectCaptureSet: (captureSetId: string) => void;
+  onSelectPolicyVersion: (policyVersion: number | null) => void;
   onRefresh: () => void;
   onViewportFilterChange: (filter: ViewportFilter) => void;
   onPageFilterChange: (route: string) => void;
   onStatusFilterChange: (filter: StatusFilter) => void;
+  onOwnerSignIn: (ownerSecret: string) => Promise<OwnerSignInResult>;
+  onOwnerSignOut: () => Promise<void>;
+  onSubmitPolicyDecision: (payload: PolicyDecisionPayload) => Promise<PolicySubmitResult>;
+  onDismissApprovalNotice: () => void;
+}
+
+function approvedOutcomePillClass(outcome: ApprovedPolicyOutcome | null) {
+  switch (outcome) {
+    case 'conforms':
+      return styles.pillVerified;
+    case 'approved_exception':
+      return styles.pillException;
+    case 'policy_violation':
+      return styles.pillAlert;
+    default:
+      return styles.pillUnavailable;
+  }
+}
+
+function formatUtcTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
 function outcomeStatus(outcome: string) {
@@ -121,10 +158,15 @@ export function IntentDashboardView({
   onRevisionInputChange,
   onApplyRevision,
   onSelectCaptureSet,
+  onSelectPolicyVersion,
   onRefresh,
   onViewportFilterChange,
   onPageFilterChange,
   onStatusFilterChange,
+  onOwnerSignIn,
+  onOwnerSignOut,
+  onSubmitPolicyDecision,
+  onDismissApprovalNotice,
 }: IntentDashboardViewProps) {
   const [inspectedSelection, setInspectedSelection] = useState<{
     projectId: string;
@@ -133,6 +175,12 @@ export function IntentDashboardView({
     observationId: string;
   } | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [standardizeOpen, setStandardizeOpen] = useState(false);
+  const [exceptionOpen, setExceptionOpen] = useState(false);
+  const [ownerSecretInput, setOwnerSecretInput] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signInFeedback, setSignInFeedback] = useState<OwnerSignInResult | null>(null);
 
   const activeSet = useMemo(() => {
     const candidate = state.captureSet;
@@ -153,10 +201,13 @@ export function IntentDashboardView({
     if (
       candidate.projectId !== state.selectedProjectId ||
       candidate.revisionId !== state.selectedRevisionId ||
-      candidate.captureSetId !== state.selectedCaptureSetId ||
-      candidate.policyVersion !== null ||
-      candidate.policyStatus !== null
+      candidate.captureSetId !== state.selectedCaptureSetId
     ) {
+      return null;
+    }
+    if (state.selectedPolicyVersion === null) {
+      if (candidate.policyVersion !== null || candidate.policyStatus !== null) return null;
+    } else if (candidate.policyVersion !== state.selectedPolicyVersion) {
       return null;
     }
     return candidate;
@@ -166,7 +217,90 @@ export function IntentDashboardView({
     state.selectedProjectId,
     state.selectedRevisionId,
     state.selectedCaptureSetId,
+    state.selectedPolicyVersion,
   ]);
+
+  const latestPolicy = useMemo(() => {
+    if (state.policyLatestVersion <= 0) return null;
+    return (
+      state.policyVersions.find((v) => v.policyVersion === state.policyLatestVersion) ??
+      state.policyVersions[state.policyVersions.length - 1] ??
+      null
+    );
+  }, [state.policyLatestVersion, state.policyVersions]);
+
+  const eligibleStandardizeViewports = useMemo(
+    () => findEligibleStandardizeViewports(activeSet),
+    [activeSet],
+  );
+
+  const candidateSummary = useMemo(
+    () => deriveCandidateTokenSummary(activeSet, activeEvaluation),
+    [activeSet, activeEvaluation],
+  );
+
+  const eligibleExceptionSlots = useMemo(
+    () => findEligibleExceptionSlots(activeSet, state.selectedRevisionId, latestPolicy),
+    [activeSet, state.selectedRevisionId, latestPolicy],
+  );
+
+  const ownerWritesEnabled = Boolean(state.ownerSession?.writesEnabled);
+  const browserApprovalAvailable = Boolean(state.ownerSession?.browserApprovalAvailable);
+  const activeOwnerSession = state.ownerSession?.session ?? null;
+  const canApproveFromBrowser =
+    ownerWritesEnabled && browserApprovalAvailable && activeOwnerSession !== null;
+  const canStandardize =
+    canApproveFromBrowser &&
+    Boolean(activeSet) &&
+    eligibleStandardizeViewports.length > 0 &&
+    state.policyHistoryStatus !== 'error';
+  const canApproveException =
+    canApproveFromBrowser &&
+    Boolean(activeSet) &&
+    eligibleExceptionSlots.length > 0 &&
+    state.policyHistoryStatus !== 'error';
+
+  const pinnedPolicyMissingFromHistory =
+    state.selectedPolicyVersion !== null &&
+    state.policyHistoryStatus === 'ready' &&
+    !state.policyVersions.some((v) => v.policyVersion === state.selectedPolicyVersion);
+
+  const handleSignInSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (signingIn) return;
+    const submittedSecret = ownerSecretInput;
+    // Clear owner credential from UI state immediately upon submission.
+    setOwnerSecretInput('');
+    setSignInFeedback(null);
+    if (!submittedSecret.trim()) {
+      setSignInFeedback({
+        ok: false,
+        code: 'invalid_request',
+        error: 'Enter the operator-provided owner credential to sign in.',
+      });
+      return;
+    }
+    setSigningIn(true);
+    try {
+      const result = await onOwnerSignIn(submittedSecret);
+      if (!result.ok) {
+        setSignInFeedback(result);
+      }
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOutClick = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    setSignInFeedback(null);
+    try {
+      await onOwnerSignOut();
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   const inspectedObservation = useMemo(() => {
     if (!inspectedSelection || !activeSet) return null;
@@ -754,6 +888,74 @@ export function IntentDashboardView({
                         </div>
                       ))}
                     </div>
+
+                    {vpEval.approved && (
+                      <div
+                        className={styles.approvedLayer}
+                        data-testid={`approved-layer-${vpEval.viewportKey}`}
+                      >
+                        <div className={styles.approvedLayerHeader}>
+                          <span className={styles.kvKey}>
+                            Approved Policy (v{vpEval.approved.policyVersion})
+                          </span>
+                          {vpEval.approved.applicable ? (
+                            <span
+                              className={`${styles.statusPill} ${approvedOutcomePillClass(vpEval.approved.outcome)}`}
+                            >
+                              {formatApprovedOutcome(vpEval.approved.outcome)}
+                            </span>
+                          ) : (
+                            <span className={`${styles.statusPill} ${styles.pillUnavailable}`}>
+                              Not Applicable
+                            </span>
+                          )}
+                        </div>
+                        {vpEval.approved.applicable ? (
+                          <>
+                            {vpEval.approved.targetColor && (
+                              <div className={styles.swatchRow} style={{ gap: 6 }}>
+                                <span className={styles.mutedText}>Target:</span>
+                                <span
+                                  className={styles.swatch}
+                                  style={{
+                                    width: 14,
+                                    height: 14,
+                                    borderRadius: 4,
+                                    backgroundColor: vpEval.approved.targetColor,
+                                  }}
+                                  aria-hidden="true"
+                                />
+                                <span className={`${styles.mono} ${styles.slotMeta}`} style={{ color: '#1f1b2e', fontWeight: 700 }}>
+                                  {vpEval.approved.targetColor}
+                                </span>
+                              </div>
+                            )}
+                            {vpEval.approved.slotOutcomes.length > 0 && (
+                              <ul className={styles.slotOutcomeList}>
+                                {vpEval.approved.slotOutcomes.map((slotOutcome) => (
+                                  <li key={slotOutcome.observationId} className={styles.slotOutcomeItem}>
+                                    <span className={styles.mono}>{slotOutcome.route}</span>{' '}
+                                    <span className={styles.mutedText}>
+                                      ({slotOutcome.normalizedColor ?? 'unverified'})
+                                    </span>{' '}
+                                    — <strong>{slotOutcome.outcome}</strong>
+                                    {slotOutcome.exceptionId && (
+                                      <span className={`${styles.mutedText} ${styles.mono}`}>
+                                        {' '}· {slotOutcome.exceptionId.slice(0, 12)}…
+                                      </span>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </>
+                        ) : (
+                          <p className={styles.mutedText}>
+                            {formatInapplicabilityReason(vpEval.approved.inapplicabilityReason)} Effective outcome remains the observed layer.
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -772,6 +974,63 @@ export function IntentDashboardView({
                 Inferred advisory summary · No policy force
               </span>
             </div>
+
+            {candidateSummary.observedColors.length > 0 && (
+              <div className={styles.candidateSummaryCard} data-testid="candidate-token-card">
+                <div className={styles.candidateTokenLead}>
+                  <div className={styles.swatchRow}>
+                    <span
+                      className={`${styles.swatch} ${styles.swatchLarge}`}
+                      style={{ backgroundColor: candidateSummary.suggestedColor ?? '#e5dfef' }}
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <div className={styles.candidateTokenTitle}>
+                        Candidate Primary CTA Color:{' '}
+                        <span className={styles.mono}>
+                          {candidateSummary.suggestedColor ?? 'Multiple observed'}
+                        </span>
+                      </div>
+                      <p className={styles.mutedText}>
+                        {candidateSummary.kind === 'matching'
+                          ? `Matching across ${candidateSummary.viewportKeys.length} viewport${candidateSummary.viewportKeys.length === 1 ? '' : 's'} · Advisory only — approval does not modify site code.`
+                          : candidateSummary.kind === 'divergent'
+                            ? `Divergent fills observed (${candidateSummary.observedColors.join(', ')}) · Advisory only — approval does not modify site code.`
+                            : `Incomplete verified cohort pairs (${candidateSummary.observedColors.join(', ')}) · Advisory only.`}
+                      </p>
+                    </div>
+                  </div>
+                  <div className={styles.candidateActions}>
+                    <a href="#evidence-heading" className={styles.inlineLink}>
+                      View supporting evidence →
+                    </a>
+                    {canApproveFromBrowser && (
+                      <>
+                        <button
+                          type="button"
+                          className={`${styles.button} ${styles.buttonPrimary}`}
+                          disabled={!canStandardize}
+                          onClick={() => setStandardizeOpen(true)}
+                        >
+                          Standardize
+                        </button>
+                        {eligibleExceptionSlots.length > 0 && (
+                          <button
+                            type="button"
+                            className={styles.button}
+                            disabled={!canApproveException}
+                            onClick={() => setExceptionOpen(true)}
+                          >
+                            Approve Exception
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className={styles.inferredList}>
               {filteredViewports.map((vpEval) => (
                 <div key={vpEval.viewportKey} className={styles.inferredItem}>
@@ -993,24 +1252,307 @@ export function IntentDashboardView({
           </section>
         )}
 
-        {/* Single concise read-only Approved Policy section (M4 gated) */}
+        {/* 5. Approved Policy & M4 Owner Approval Workflow */}
         <section className={styles.section} aria-labelledby="policy-heading">
           <div className={styles.sectionHeader}>
             <h2 id="policy-heading" className={styles.sectionTitle}>
               Approved Policy
             </h2>
-            <span className={styles.sectionMeta}>M4 Gated · Read-Only</span>
+            <span className={styles.sectionMeta}>
+              {state.policyLatestVersion > 0 ? `Latest: v${state.policyLatestVersion}` : 'No approved policy yet'} ·{' '}
+              {state.selectedPolicyVersion !== null
+                ? `Evaluating v${state.selectedPolicyVersion}`
+                : 'Observed & advisory only'}
+            </span>
           </div>
+
           <p className={styles.policyFooter}>
-            Policy standardization, approval, and scoped exception controls are deferred to M4.
-            Observed differences on this dashboard are descriptive only and do not constitute policy violations or WCAG failures.
+            Approving a policy records a versioned designer decision only. It never modifies website HTML, CSS, capture receipts, or WCAG outcomes.
           </p>
+
+          {/* Approval success feedback */}
+          {state.lastApprovalNotice && (
+            <div className={styles.noticeSuccess} role="status">
+              <div>
+                <strong>
+                  Approved policy v{state.lastApprovalNotice.policyVersion} ({formatPolicyActionLabel(state.lastApprovalNotice.action)}).
+                </strong>{' '}
+                Recorded by <span className={styles.mono}>{state.lastApprovalNotice.decidedBy}</span> at{' '}
+                <span className={styles.mono}>{formatUtcTimestamp(state.lastApprovalNotice.decidedAt)}</span>.
+                Website code was not changed.
+              </div>
+              <button
+                type="button"
+                className={styles.button}
+                onClick={onDismissApprovalNotice}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Owner session error */}
+          {state.ownerSessionStatus === 'error' && (
+            <div className={styles.noticeAlert} role="alert">
+              <strong>
+                Owner session unavailable
+                {state.ownerSessionErrorCode ? ` (${state.ownerSessionErrorCode})` : ''}:
+              </strong>{' '}
+              {state.ownerSessionError} Read-only evidence inspection remains available.
+            </div>
+          )}
+
+          {/* Policy history error */}
+          {state.policyHistoryStatus === 'error' && (
+            <div className={styles.noticeAlert} role="alert">
+              <strong>
+                Failed to load policy history
+                {state.policyHistoryErrorCode ? ` (${state.policyHistoryErrorCode})` : ''}:
+              </strong>{' '}
+              {state.policyHistoryError}{' '}
+              <button type="button" className={styles.button} onClick={onRefresh} style={{ marginLeft: 8 }}>
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Policy write availability & owner session controls */}
+          <div className={styles.policyControlBar}>
+            {!ownerWritesEnabled ? (
+              <div className={styles.policyNoticeInline} data-testid="policy-writes-disabled-notice">
+                <strong>Policy writes disabled.</strong> This server is running in read-only mode. Observed evidence, policy history, and explicit policy evaluations remain available.
+              </div>
+            ) : !browserApprovalAvailable ? (
+              <div className={styles.policyNoticeInline} data-testid="browser-approval-unavailable-notice">
+                <strong>Browser approval unavailable.</strong> Operator owner-session authentication is not configured on this server. Read-only inspection remains available.
+              </div>
+            ) : !activeOwnerSession ? (
+              <div className={styles.ownerSignInBox}>
+                <form onSubmit={handleSignInSubmit} noValidate className={styles.ownerSignInForm}>
+                  <div className={styles.ownerSignInField}>
+                    <label htmlFor="owner-secret-input" className={styles.fieldLabel}>
+                      Owner session credential
+                    </label>
+                    <input
+                      id="owner-secret-input"
+                      name="ownerSecret"
+                      type="password"
+                      autoComplete="current-password"
+                      className={`${styles.input} ${styles.inputMono}`}
+                      style={{ minWidth: 220 }}
+                      value={ownerSecretInput}
+                      aria-invalid={signInFeedback && !signInFeedback.ok ? 'true' : 'false'}
+                      aria-describedby={signInFeedback && !signInFeedback.ok ? 'owner-signin-error' : undefined}
+                      onChange={(e) => {
+                        setOwnerSecretInput(e.target.value);
+                        if (signInFeedback) setSignInFeedback(null);
+                      }}
+                      placeholder="Enter operator credential"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className={`${styles.button} ${styles.buttonPrimary}`}
+                    style={{ height: 32, alignSelf: 'flex-end' }}
+                    disabled={signingIn}
+                  >
+                    {signingIn ? 'Signing in…' : 'Sign in to approve'}
+                  </button>
+                </form>
+                <p className={styles.mutedText}>
+                  Credential is submitted once to mint a local HttpOnly session cookie and cleared immediately from browser state.
+                </p>
+                {signInFeedback && !signInFeedback.ok && (
+                  <p id="owner-signin-error" className={styles.fieldError} role="alert">
+                    <strong>
+                      Sign-in failed
+                      {signInFeedback.code ? ` (${signInFeedback.code})` : ''}:
+                    </strong>{' '}
+                    {signInFeedback.error}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className={styles.ownerSignedInRow}>
+                <div>
+                  <span className={styles.kvKey}>Signed in as</span>
+                  <div className={styles.kvVal}>
+                    <strong className={styles.mono}>{activeOwnerSession.reviewerId}</strong>{' '}
+                    <span className={styles.mutedText}>
+                      · expires <span className={styles.mono}>{formatUtcTimestamp(activeOwnerSession.expiresAt)}</span>
+                    </span>
+                  </div>
+                </div>
+                <div className={styles.policyActionButtons}>
+                  <button
+                    type="button"
+                    className={`${styles.button} ${styles.buttonPrimary}`}
+                    disabled={!canStandardize}
+                    onClick={() => setStandardizeOpen(true)}
+                  >
+                    Standardize Primary CTA
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.button}
+                    disabled={!canApproveException}
+                    onClick={() => setExceptionOpen(true)}
+                  >
+                    Approve Scoped Exception
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.button}
+                    disabled={signingOut}
+                    onClick={handleSignOutClick}
+                  >
+                    {signingOut ? 'Signing out…' : 'Sign out'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className={styles.policyEvalRow}>
+              <label htmlFor="intent-policy-version-select" className={styles.fieldLabel}>
+                Evaluate against explicit policy version
+              </label>
+              <select
+                id="intent-policy-version-select"
+                className={`${styles.select} ${styles.inputMono}`}
+                value={state.selectedPolicyVersion !== null ? String(state.selectedPolicyVersion) : ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onSelectPolicyVersion(val ? Number(val) : null);
+                }}
+              >
+                <option value="">None (Observed &amp; advisory only)</option>
+                {pinnedPolicyMissingFromHistory && (
+                  <option value={String(state.selectedPolicyVersion)}>
+                    v{state.selectedPolicyVersion} (pinned · unavailable)
+                  </option>
+                )}
+                {state.policyVersions.map((ver) => (
+                  <option key={ver.policyVersion} value={String(ver.policyVersion)}>
+                    v{ver.policyVersion} — {formatPolicyActionLabel(ver.action)}
+                    {ver.rule ? ` (${ver.rule.targetColor})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Policy version history table */}
+          {state.policyVersions.length > 0 && (
+            <div className={styles.tableWrap} style={{ marginTop: 12 }}>
+              <table className={styles.table}>
+                <caption className={styles.tableCaption}>
+                  Immutable policy version history for project {state.selectedProjectId}
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Version</th>
+                    <th scope="col">Decision</th>
+                    <th scope="col">Target &amp; Exceptions</th>
+                    <th scope="col">Approved By &amp; Time</th>
+                    <th scope="col">Rationale</th>
+                    <th scope="col">Evaluation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...state.policyVersions].reverse().map((ver) => {
+                    const isSelected = state.selectedPolicyVersion === ver.policyVersion;
+                    return (
+                      <tr key={ver.policyVersion}>
+                        <td className={styles.mono} style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                          v{ver.policyVersion}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <span
+                            className={`${styles.statusPill} ${
+                              ver.action === 'approve_scoped_exception'
+                                ? styles.pillException
+                                : ver.status === 'approved'
+                                  ? styles.pillVerified
+                                  : styles.pillUnavailable
+                            }`}
+                          >
+                            {formatPolicyActionLabel(ver.action)}
+                          </span>
+                        </td>
+                        <td className={styles.mono}>
+                          {ver.rule ? (
+                            <span className={styles.swatchRow} style={{ gap: 6 }}>
+                              <span
+                                className={styles.swatch}
+                                style={{
+                                  width: 14,
+                                  height: 14,
+                                  borderRadius: 4,
+                                  backgroundColor: ver.rule.targetColor,
+                                }}
+                                aria-hidden="true"
+                              />
+                              <span>{ver.rule.targetColor}</span>
+                              {ver.exceptions.length > 0 && (
+                                <span className={styles.mutedText}>
+                                  ({ver.exceptions.length} exc: {ver.exceptions.map((e) => e.allowedColor).join(', ')})
+                                </span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className={styles.mutedText}>No active rule</span>
+                          )}
+                        </td>
+                        <td className={styles.tableLocations}>
+                          <div className={styles.mono}>{ver.decidedBy}</div>
+                          <div className={styles.mutedText}>
+                            {formatUtcTimestamp(ver.decidedAt)} · {ver.authMode}
+                          </div>
+                        </td>
+                        <td className={styles.tableLocations}>{ver.rationale}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <button
+                            type="button"
+                            className={`${styles.button} ${isSelected ? styles.buttonPrimary : ''}`}
+                            onClick={() => onSelectPolicyVersion(isSelected ? null : ver.policyVersion)}
+                          >
+                            {isSelected ? 'Clear' : `Evaluate v${ver.policyVersion}`}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       </main>
 
       <ScreenshotInspectorDialog
         observation={inspectedObservation}
         onClose={() => setInspectedSelection(null)}
+      />
+
+      <StandardizePolicyDialog
+        open={standardizeOpen}
+        revisionId={state.selectedRevisionId}
+        captureSetId={state.selectedCaptureSetId}
+        latestPolicyVersion={state.policyLatestVersion}
+        eligibleViewports={eligibleStandardizeViewports}
+        initialTargetColor={candidateSummary.suggestedColor}
+        onSubmit={onSubmitPolicyDecision}
+        onClose={() => setStandardizeOpen(false)}
+      />
+
+      <ScopedExceptionDialog
+        open={exceptionOpen}
+        revisionId={state.selectedRevisionId}
+        captureSetId={state.selectedCaptureSetId}
+        latestPolicy={latestPolicy}
+        eligibleSlots={eligibleExceptionSlots}
+        onSubmit={onSubmitPolicyDecision}
+        onClose={() => setExceptionOpen(false)}
       />
     </div>
   );
