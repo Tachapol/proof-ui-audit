@@ -1435,3 +1435,144 @@ test('M4: handles 409 stale conflict, 401 session expiry, 400 validation error, 
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByLabel('Owner session credential')).toBeVisible();
 });
+
+test('M5: Generate Report supports observed-only preview, historic v1 vs v2 violation, scoped exception, and MD/JSON downloads', async ({ page }) => {
+  const fixtures = makeFixtures();
+  await routeDefaultApi(page, fixtures, []);
+
+  const v1 = makePolicyV1(fixtures);
+  const v2 = {
+    ...v1,
+    decisionId: 'dec_22222222-2222-4222-8222-222222222222',
+    policyVersion: 2,
+    priorPolicyVersion: 1,
+    action: 'standardize' as const,
+    rule: { ...v1.rule!, targetColor: '#7B3F00', rationale: 'Espresso target' },
+    exceptions: [],
+    rationale: 'Espresso target',
+  };
+  const v3 = {
+    ...v1,
+    decisionId: 'dec_33333333-3333-4333-8333-333333333333',
+    policyVersion: 3,
+    priorPolicyVersion: 2,
+    action: 'approve_scoped_exception' as const,
+    exceptions: [
+      {
+        exceptionId: EXC_1_ID,
+        ruleId: v1.rule!.ruleId,
+        policyVersion: 3,
+        allowedColor: '#315C8F',
+        applicableRevisionIds: [REV_1],
+        scope: {
+          pageId: 'page_checkout',
+          elementKey: 'page_checkout:#checkout-submit-btn',
+          browserRole: 'button' as const,
+          stateId: 'state_cart_default_v1',
+          viewport: { width: 320, height: 640, deviceScaleFactor: 1 },
+        },
+        rationale: 'Allow blue CTA on mobile checkout.',
+        approvedBy: 'local-designer',
+        approvedAt: '2026-12-24T12:15:00.000Z',
+      },
+    ],
+    rationale: 'Allow blue CTA on mobile checkout.',
+  };
+
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/policy-decisions*`, (route) =>
+    route.fulfill({
+      json: {
+        contractVersion: 'proofui.cta-intent/1.0.0',
+        projectId: PROJECT_ID,
+        latestVersion: 3,
+        constraintsOptimization: false,
+        versions: [v1, v2, v3],
+      },
+    }),
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/intent/evaluations?*`, (route) => {
+    const pv = new URL(route.request().url()).searchParams.get('policyVersion');
+    if (pv === '1') return route.fulfill({ json: makeEvalWithPolicy(fixtures, 1) });
+    if (pv === '2') {
+      const e = makeEvalWithPolicy(fixtures, 2);
+      return route.fulfill({
+        json: {
+          ...e,
+          viewports: e.viewports.map((vp) => ({
+            ...vp,
+            approved: vp.approved
+              ? {
+                  ...vp.approved,
+                  targetColor: '#7B3F00',
+                  outcome: 'policy_violation',
+                  slotOutcomes: vp.approved.slotOutcomes.map((s) => ({
+                    ...s,
+                    outcome: 'policy_violation',
+                  })),
+                }
+              : null,
+          })),
+        },
+      });
+    }
+    if (pv === '3') return route.fulfill({ json: makeEvalWithPolicy(fixtures, 3, { mobileApprovedException: true }) });
+    return route.fulfill({ json: fixtures.evalA });
+  });
+
+  // 1. Observed-only report + Markdown & JSON preview + real downloads
+  await page.goto(`/intent?project=${PROJECT_ID}&revision=${REV_1}&captureSet=${SET_A}`);
+  await page.getByTestId('generate-report-btn').click();
+  let dialog = page.getByTestId('evaluation-report-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Observations Only (No Policy Selected)');
+  await expect(dialog.getByTestId('report-policy-coverage')).toContainText('zero policy-violation claims');
+
+  await dialog.getByRole('button', { name: 'Markdown', exact: true }).click();
+  await expect(dialog.getByTestId('report-markdown-preview')).toContainText('observations-only');
+
+  const mdDownloadPromise = page.waitForEvent('download');
+  await dialog.getByTestId('export-report-markdown-btn').click();
+  const mdDownload = await mdDownloadPromise;
+  expect(mdDownload.suggestedFilename()).toContain('observed-only.md');
+
+  await dialog.getByRole('button', { name: 'JSON', exact: true }).click();
+  await expect(dialog.getByTestId('report-json-preview')).toContainText('"reportMode": "observations_only"');
+
+  const jsonDownloadPromise = page.waitForEvent('download');
+  await dialog.getByTestId('export-report-json-btn').click();
+  const jsonDownload = await jsonDownloadPromise;
+  expect(jsonDownload.suggestedFilename()).toContain('observed-only.json');
+
+  await dialog.getByRole('button', { name: 'Close' }).click();
+
+  // 2. Historic v1 selection (even though latest is v3)
+  await page.getByRole('button', { name: 'Evaluate v1' }).click();
+  await expect(page.getByTestId('approved-layer-1280x800@1')).toContainText('Conforms');
+  await page.getByTestId('generate-report-btn').click();
+  dialog = page.getByTestId('evaluation-report-dialog');
+  await expect(dialog).toContainText('Policy v1 Evaluated');
+  await expect(dialog.getByTestId('report-policy-coverage')).toContainText('v1 active');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+
+  // 3. v2 Color Violation
+  await page.getByRole('button', { name: 'Evaluate v2' }).click();
+  await page.getByTestId('generate-report-btn').click();
+  await expect(dialog.getByTestId('report-violations-list')).toBeVisible();
+  await expect(dialog.getByTestId('report-violations-list')).toContainText('#7B3F00');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+
+  // 4. v3 Scoped Exception
+  await page.getByRole('button', { name: 'Evaluate v3' }).click();
+  await page.getByTestId('generate-report-btn').click();
+  await expect(dialog.getByTestId('report-exceptions-list')).toContainText('Allow blue CTA on mobile checkout.');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+
+  // 5. Mobile 320px zero horizontal overflow with Generate Report + open dialog
+  await page.setViewportSize({ width: 320, height: 640 });
+  const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(pageOverflow).toBeLessThanOrEqual(1);
+  await page.getByTestId('generate-report-btn').click();
+  await expect(dialog).toBeVisible();
+  const dialogOverflow = await dialog.evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(dialogOverflow).toBeLessThanOrEqual(1);
+});

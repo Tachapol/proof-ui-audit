@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { isSafeArtifactHref } from '@/lib/intent-dashboard/api';
 import {
@@ -26,7 +26,14 @@ import type {
   StatusFilter,
   ViewportFilter,
 } from '@/lib/intent-dashboard/types';
+import {
+  buildIntentEvaluationReport,
+  IntentReportError,
+  serializeIntentEvaluationReportJson,
+  serializeIntentEvaluationReportMarkdown,
+} from '@/lib/intent-dashboard/report';
 import { AnnotatedScreenshot } from './AnnotatedScreenshot';
+import { EvaluationReportDialog, type IntentReportSnapshot } from './EvaluationReportDialog';
 import type { OwnerSignInResult, PolicySubmitResult } from './IntentDashboardSession';
 import { ScopedExceptionDialog } from './ScopedExceptionDialog';
 import { ScreenshotInspectorDialog } from './ScreenshotInspectorDialog';
@@ -177,6 +184,7 @@ export function IntentDashboardView({
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [standardizeOpen, setStandardizeOpen] = useState(false);
   const [exceptionOpen, setExceptionOpen] = useState(false);
+  const [reportSnapshot, setReportSnapshot] = useState<IntentReportSnapshot | null>(null);
   const [ownerSecretInput, setOwnerSecretInput] = useState('');
   const [signingIn, setSigningIn] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
@@ -369,22 +377,54 @@ export function IntentDashboardView({
     state.captureSetsState === 'loading' ||
     state.detailStatus === 'loading';
 
-  const reportHref = useMemo(() => {
-    const params = new URLSearchParams();
-    if (state.selectedProjectId) params.set('project', state.selectedProjectId);
-    if (state.selectedRevisionId) params.set('revision', state.selectedRevisionId);
-    if (state.selectedCaptureSetId) params.set('captureSet', state.selectedCaptureSetId);
-    if (state.selectedPolicyVersion !== null) {
-      params.set('policyVersion', String(state.selectedPolicyVersion));
-    }
-    const qs = params.toString();
-    return `/report${qs ? `?${qs}` : ''}`;
+  // Close any open report snapshot whenever the pinned scope changes.
+  useEffect(() => {
+    setReportSnapshot(null);
   }, [
     state.selectedProjectId,
     state.selectedRevisionId,
     state.selectedCaptureSetId,
     state.selectedPolicyVersion,
   ]);
+
+  const canGenerateReport = Boolean(activeSet && activeEvaluation) && !isBusy;
+
+  const handleGenerateReport = () => {
+    if (!activeSet || !activeEvaluation) return;
+    const projectMeta = state.projects.find((p) => p.projectId === state.selectedProjectId) ?? {
+      projectId: state.selectedProjectId,
+      projectName: state.selectedProjectId,
+    };
+    try {
+      const report = buildIntentEvaluationReport({
+        project: {
+          projectId: projectMeta.projectId,
+          projectName: projectMeta.projectName,
+        },
+        revisionId: state.selectedRevisionId,
+        captureSet: activeSet,
+        evaluation: activeEvaluation,
+        selectedPolicyVersion: state.selectedPolicyVersion,
+        policyVersions: state.policyVersions,
+      });
+      setReportSnapshot({
+        ok: true,
+        report,
+        markdown: serializeIntentEvaluationReportMarkdown(report),
+        json: serializeIntentEvaluationReportJson(report),
+      });
+    } catch (error: unknown) {
+      if (error instanceof IntentReportError) {
+        setReportSnapshot({ ok: false, code: error.code, error: error.message });
+      } else {
+        setReportSnapshot({
+          ok: false,
+          code: 'report_error',
+          error: error instanceof Error ? error.message : 'Unable to generate evaluation report.',
+        });
+      }
+    }
+  };
 
   return (
     <div className={styles.pageRoot}>
@@ -401,9 +441,6 @@ export function IntentDashboardView({
             </Link>
             <Link href="/project-map" className={styles.navLink}>
               Project Map
-            </Link>
-            <Link href={reportHref} className={styles.navLink}>
-              Report
             </Link>
             <div className={`${styles.divider} ${styles.desktopOnly}`} aria-hidden="true" />
             <div className={styles.desktopOnly} style={{ alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -477,6 +514,16 @@ export function IntentDashboardView({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              className={`${styles.button} ${styles.buttonPrimary}`}
+              data-testid="generate-report-btn"
+              disabled={!canGenerateReport}
+              onClick={handleGenerateReport}
+            >
+              Generate Report
+            </button>
 
             <button
               type="button"
@@ -1573,6 +1620,11 @@ export function IntentDashboardView({
         eligibleSlots={eligibleExceptionSlots}
         onSubmit={onSubmitPolicyDecision}
         onClose={() => setExceptionOpen(false)}
+      />
+
+      <EvaluationReportDialog
+        snapshot={reportSnapshot}
+        onClose={() => setReportSnapshot(null)}
       />
     </div>
   );

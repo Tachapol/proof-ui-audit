@@ -1,10 +1,13 @@
 # Phase 3 M5 Designer Evaluation Report Contract
 
-**Contract version:** `proofui.evaluation-report/1.0.0`  
+**Contract version:** `proofui.evaluation-report/1.0.0` (project API) · `proofui.intent-evaluation-report/1.0.0` (in-dashboard report)  
 **Base integration commit:** `e8be752` (`semester2/integration`, accepted Phase 3 M4)  
-**Scope:** Read-only, deterministic project-level Designer Evaluation Report MVP.
+**Branch / Worktree:** `phase3/m5-designer-report` at `/private/tmp/proofui-phase3-m5`  
+**Scope:** Read-only, deterministic Designer Evaluation Report MVP.
 
-The Designer Evaluation Report compiles existing accepted M1–M4 evidence — project graph structure, committed 36-metric page audits, immutable CTA intent captures, and immutable designer-approved policy versions — into a single inspectable web view (`/report`) and exportable JSON/Markdown deliverable.
+The Designer Evaluation Report compiles existing accepted M1–M4 evidence — project graph structure, committed 36-metric page audits, immutable CTA intent captures, and immutable designer-approved policy versions — into:
+1. An in-dashboard **Generate Report** action on `/intent` opening a pinned preview dialog (`Preview`, `Markdown`, `JSON`) with downloadable `.md` and `.json` exports (`src/lib/intent-dashboard/report.ts` + `src/components/intent/EvaluationReportDialog.tsx`).
+2. A unified read-only project report endpoint (`GET /api/projects/{projectId}/report`) and `/report` web view that share the same separated `coverage.observedCapture` vs `coverage.policyEvaluation` and `policyFindings` (`violations` / `scopedExceptions`) engine.
 
 No existing `ProjectSchema` (`2.0.0`), M1 extraction, M2 capture contract, M3 dashboard behavior, or M4 policy write gate is modified.
 

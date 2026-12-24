@@ -364,6 +364,68 @@ export const DesignerEvaluationReportSchema = z.object({
       totalVersions: z.number().int().nonnegative(),
       versions: z.array(CtaPolicyVersionSchema),
     }),
+    coverage: z
+      .object({
+        observedCapture: z.object({
+          planned: z.number().int().nonnegative(),
+          attempted: z.number().int().nonnegative(),
+          verified: z.number().int().nonnegative(),
+          ambiguous: z.number().int().nonnegative(),
+          unavailable: z.number().int().nonnegative(),
+          integrityFailures: z.number().int().nonnegative(),
+          cohortSlots: z.number().int().nonnegative(),
+          excludedNonCohortSlots: z.number().int().nonnegative(),
+        }),
+        policyEvaluation: z.object({
+          mode: z.enum(['observations_only', 'policy_evaluated']),
+          policyVersion: z.number().int().positive().nullable(),
+          applicableViewports: z.number().int().nonnegative(),
+          inapplicableViewports: z.number().int().nonnegative(),
+          evaluatedSlots: z.number().int().nonnegative(),
+          conforms: z.number().int().nonnegative(),
+          approvedExceptions: z.number().int().nonnegative(),
+          policyViolations: z.number().int().nonnegative(),
+          notEvaluated: z.number().int().nonnegative(),
+          notApplicable: z.number().int().nonnegative(),
+        }),
+      })
+      .nullable()
+      .optional(),
+    policyFindings: z
+      .object({
+        violations: z.array(
+          z.object({
+            observationId: z.string().min(1),
+            pageId: z.string().min(1),
+            route: z.string().min(1),
+            viewportKey: z.string().min(1),
+            policyVersion: z.number().int().positive(),
+            ruleId: z.string().nullable(),
+            targetColor: z.string().nullable(),
+            observedColor: z.string().nullable(),
+          }),
+        ),
+        scopedExceptions: z.array(
+          z.object({
+            exceptionId: z.string().min(1),
+            ruleId: z.string().min(1),
+            introducedInPolicyVersion: z.number().int().positive().nullable(),
+            activePolicyVersion: z.number().int().positive(),
+            observationId: z.string().min(1),
+            pageId: z.string().min(1),
+            route: z.string().min(1),
+            viewportKey: z.string().min(1),
+            targetColor: z.string().nullable(),
+            allowedColor: z.string().nullable(),
+            observedColor: z.string().nullable(),
+            rationale: z.string().nullable(),
+            approvedBy: z.string().nullable(),
+            approvedAt: z.string().nullable(),
+          }),
+        ),
+      })
+      .nullable()
+      .optional(),
   }),
   userJourneys: z.object({
     status: z.enum(['evaluated', 'not_evaluated']),

@@ -269,15 +269,6 @@ export function ProjectMapWorkspace({
       ? Math.round((outcomes.completed / outcomes.total) * 100)
       : 0;
 
-  const reportHref = useMemo(() => {
-    const params = new URLSearchParams();
-    params.set('project', initialDocument.projectId);
-    params.set('revision', initialDocument.revision.revisionId);
-    const jobId = job?.job.jobId ?? auditSelection?.defaultJobId ?? null;
-    if (jobId) params.set('job', jobId);
-    return `/report?${params.toString()}`;
-  }, [initialDocument.projectId, initialDocument.revision.revisionId, job?.job.jobId, auditSelection?.defaultJobId]);
-
   return (
     <div className={`studio-workspace ${styles.workspaceRoot} [color-scheme:light]`}>
       <a href="#project-map-main" className={styles.skipLink}>
@@ -287,7 +278,7 @@ export function ProjectMapWorkspace({
       {/* Slim Single-Row Desktop Inspection Toolbar */}
       <header className="relative min-h-12 lg:h-12 shrink-0 border-b border-[#E5DFEF] bg-white px-3.5 py-1.5 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 overflow-hidden">
         {/* Left: Studio back + Project picker + Import */}
-        <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Link
             href="/"
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-2 text-[11px] font-medium text-[#5E5A78] hover:border-[#CFC4EC] hover:text-[#1F1B2E]"
@@ -295,14 +286,6 @@ export function ProjectMapWorkspace({
           >
             <ArrowLeft className="h-3 w-3" aria-hidden="true" />
             <span>Studio</span>
-          </Link>
-
-          <Link
-            href={reportHref}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-2 text-[11px] font-medium text-[#5E5A78] hover:border-[#CFC4EC] hover:text-[#1F1B2E]"
-            title="Open Designer Evaluation Report"
-          >
-            <span>Report</span>
           </Link>
 
           <div className="h-4 w-px bg-[#E5DFEF]" aria-hidden="true" />

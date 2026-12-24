@@ -14,6 +14,7 @@ import {
   type IntentEvaluationResponse,
 } from '../intent/policy-contract';
 import type { InspectedCaptureSet } from '../intent/store';
+import { buildIntentEvaluationReport } from '@/lib/intent-dashboard/report';
 import { WORKFLOW_MAPPING_VERSION } from '../intent/workflow-action';
 import type { PageCoverageSummary, ProjectJobRecord } from '../schema';
 import {
@@ -475,6 +476,9 @@ export function buildDesignerEvaluationReport(
   let ctaSlotSummary: ApiCaptureSetSummary | null = null;
   const ctaIntegrityFailures = inspectedCaptureSet ? inspectedCaptureSet.integrityFailures : [];
 
+  let ctaIntentCoverage: DesignerEvaluationReport['ctaIntent']['coverage'] = null;
+  let ctaPolicyFindings: DesignerEvaluationReport['ctaIntent']['policyFindings'] = null;
+
   if (inspectedCaptureSet) {
     apiObservations = inspectedCaptureSet.observations.map((obs) =>
       toApiObservation(obs, {
@@ -501,6 +505,66 @@ export function buildDesignerEvaluationReport(
       completedAt: captureRecord?.completedAt ?? null,
     };
     ctaEvaluation = evaluateCaptureSet(inspectedCaptureSet, selectedPolicy);
+    const sharedIntentReport = buildIntentEvaluationReport({
+      project: { projectId: project.projectId, projectName: project.projectName },
+      revisionId,
+      captureSet: {
+        contractVersion: inspectedCaptureSet.set.contractVersion,
+        projectId: inspectedCaptureSet.set.projectId,
+        revisionId: inspectedCaptureSet.set.revisionId,
+        captureSetId: inspectedCaptureSet.set.captureSetId,
+        status: derived.status,
+        bundleSha256: inspectedCaptureSet.set.bundleSha256,
+        stateId: inspectedCaptureSet.set.stateId,
+        renderMode: inspectedCaptureSet.set.renderMode,
+        screenshotLimitBytes: inspectedCaptureSet.set.screenshotLimitBytes,
+        producerVersions: ctaCaptureSetMeta.producerVersions,
+        workflowMappingVersion: WORKFLOW_MAPPING_VERSION,
+        isWcagResult: false,
+        constraintsOptimization: false,
+        summary: derived.summary,
+        observations: apiObservations,
+        integrityFailures: ctaIntegrityFailures,
+        timings: inspectedCaptureSet.set.timings,
+        error: captureRecord?.error ?? null,
+        createdAt: captureRecord?.createdAt ?? null,
+        updatedAt: captureRecord?.updatedAt ?? null,
+        completedAt: captureRecord?.completedAt ?? null,
+      },
+      evaluation: ctaEvaluation,
+      selectedPolicyVersion: selectedPolicy ? selectedPolicy.policyVersion : null,
+      policyVersions: policyHistory,
+      generatedAt,
+    });
+    ctaIntentCoverage = sharedIntentReport.coverage;
+    ctaPolicyFindings = {
+      violations: sharedIntentReport.policyFindings.violations.map((v) => ({
+        observationId: v.observationId,
+        pageId: v.pageId,
+        route: v.route,
+        viewportKey: v.viewportKey,
+        policyVersion: v.policyVersion,
+        ruleId: v.ruleId,
+        targetColor: v.targetColor,
+        observedColor: v.observedColor,
+      })),
+      scopedExceptions: sharedIntentReport.policyFindings.scopedExceptions.map((ex) => ({
+        exceptionId: ex.exceptionId,
+        ruleId: ex.ruleId,
+        introducedInPolicyVersion: ex.introducedInPolicyVersion,
+        activePolicyVersion: ex.activePolicyVersion,
+        observationId: ex.observationId,
+        pageId: ex.pageId,
+        route: ex.route,
+        viewportKey: ex.viewportKey,
+        targetColor: ex.targetColor,
+        allowedColor: ex.allowedColor,
+        observedColor: ex.observedColor,
+        rationale: ex.rationale,
+        approvedBy: ex.approvedBy,
+        approvedAt: ex.approvedAt,
+      })),
+    };
   }
 
   const observedTokens = groupObservedTokens(apiObservations);
@@ -658,6 +722,8 @@ export function buildDesignerEvaluationReport(
         totalVersions: policyHistory.length,
         versions: policyHistory,
       },
+      coverage: ctaIntentCoverage,
+      policyFindings: ctaPolicyFindings,
     },
     userJourneys: {
       status: journeyEvaluations.length > 0 ? 'evaluated' : 'not_evaluated',
