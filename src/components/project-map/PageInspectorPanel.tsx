@@ -16,6 +16,8 @@ import type { Measurement } from '@/lib/project/backend/measurements';
 import { CHECKLIST_METRICS, type ChecklistItemResult } from '@/lib/checklist/types';
 import { getPageResult, type JobResponse, type PageResult } from '@/lib/project-map/api';
 import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
+import type { JourneyOverlayModel } from '@/lib/project-map/journey-state';
+import type { JourneySessionController } from '@/lib/project-map/use-journey-session';
 import {
   bindEvidenceRecordsToCheckpoint,
   matchesAuditCheckpoint,
@@ -36,6 +38,7 @@ import {
   ChevronUp,
   Clock,
 } from 'lucide-react';
+import { JourneyInspectorPanel } from './JourneyInspectorPanel';
 import {
   CoverageBar,
   PriorityTag,
@@ -65,6 +68,8 @@ interface PageInspectorPanelProps {
   journeyEvaluations: UserJourneyEvaluation[];
   journeyMode: JourneyOverlayMode;
   onJourneyModeChange: (mode: JourneyOverlayMode) => void;
+  journeySession?: JourneySessionController;
+  journeyOverlay?: JourneyOverlayModel | null;
   graph: ProjectGraph;
   pages: ProjectPageNode[];
   selectedJob?: JobResponse;
@@ -154,6 +159,8 @@ export function PageInspectorPanel({
   journeyEvaluations,
   journeyMode,
   onJourneyModeChange,
+  journeySession,
+  journeyOverlay,
   graph,
   pages,
   selectedJob,
@@ -591,6 +598,14 @@ export function PageInspectorPanel({
                   {actionableCount > 0 ? actionableCount : pageFindings.length}
                 </span>
               )}
+              {tab.id === 'journey' && journeySession && journeySession.state.runs.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    journeySession.state.overlayEnabled ? 'bg-[#0E6B47]' : 'bg-[#7052B8]'
+                  }`}
+                />
+              )}
             </button>
           );
         })}
@@ -1008,89 +1023,110 @@ export function PageInspectorPanel({
           </div>
         </div>
 
-        {/* Tab 3: Checkout Journey Evaluation */}
+        {/* Tab 3: Interactive Journey Inspection (Phase 4 M3) */}
         <div
           role="tabpanel"
           id="panel-journey"
           aria-labelledby="tab-journey"
           hidden={activeTab !== 'journey'}
         >
-          <div className="space-y-3.5 p-4 text-xs">
-            {journeyManifest && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-[#1F1B2E]">{journeyManifest.name}</h3>
-                  <span className="text-[10.5px] font-medium text-[#0E6B47]">Non-payment stub</span>
-                </div>
-                <p className="text-[11.5px] leading-relaxed text-[#5E5A78]">
-                  {journeyManifest.goal}
-                </p>
-              </div>
-            )}
-
-            {journeyEvaluations.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {journeyEvaluations.map(({ executionEnvironment }) => (
-                  <button
-                    key={executionEnvironment}
-                    type="button"
-                    aria-pressed={selectedEnv === executionEnvironment}
-                    onClick={() => onJourneyModeChange(executionEnvironment)}
-                    className="rounded-md border border-[#E5DFEF] px-2 py-1 text-[11px]"
-                  >
-                    {executionEnvironment.replaceAll('_', ' ')}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {!activeJourneyEval && (
-              <p className="text-[#5E5A78]">Journey checks have not been evaluated for this project.</p>
-            )}
-            {activeJourneyEval && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-3 py-2">
-                  <StatusTextBadge status={activeJourneyEval.overallStatus} />
-                  <span className="text-[11px] text-[#5E5A78] tabular-nums">
-                    {activeJourneyEval.intentionalActionCounts.clicks} clicks ·{' '}
-                    {activeJourneyEval.scriptedDurationMs !== null
-                      ? `${activeJourneyEval.scriptedDurationMs} ms (scripted automation)`
-                      : 'N/A'}
-                  </span>
-                </div>
-
-                {activeJourneyEval.notEvaluatedReason ? (
-                  <div className="rounded-lg border border-[#EED28C] bg-[#FFFBEB] p-3 text-[11.5px] text-[#784700]">
-                    <strong>Explicit Not-Evaluated Reason:</strong>{' '}
-                    {activeJourneyEval.notEvaluatedReason}
+          {activeTab === 'journey' &&
+            (journeySession &&
+            (journeySession.state.runs.length > 0 ||
+              journeySession.state.runPinned ||
+              journeySession.state.runsStatus === 'error' ||
+              journeySession.state.detailStatus === 'error' ||
+              journeyEvaluations.length === 0) ? (
+              <JourneyInspectorPanel
+                journey={journeySession}
+                overlay={journeyOverlay ?? null}
+                pages={pages}
+                onSelectPage={onSelectPage}
+              />
+            ) : (
+              <div className="space-y-3.5 p-4 text-xs">
+                {journeyManifest && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[#1F1B2E]">
+                        {journeyManifest.name}
+                      </h3>
+                      <span className="text-[10.5px] font-medium text-[#0E6B47]">
+                        Non-payment stub
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed text-[#5E5A78]">
+                      {journeyManifest.goal}
+                    </p>
                   </div>
-                ) : (
-                  <ol className="divide-y divide-[#F1EDF8] rounded-lg border border-[#E5DFEF] bg-white">
-                    {activeJourneyEval.stepTraces.map((trace) => (
-                      <li key={trace.stepNumber} className="px-3 py-2 space-y-0.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-[#1F1B2E]">
-                            Step {trace.stepNumber} · {titleFor(trace.pageId)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => onSelectPage(trace.pageId)}
-                            className="text-[11px] font-medium text-[#7052B8] hover:underline"
-                          >
-                            Focus page
-                          </button>
-                        </div>
-                        <div className="font-mono text-[10.5px] text-[#7C7694]">
-                          {trace.selector} · {trace.durationMs} ms
-                        </div>
-                        <p className="text-[11px] text-[#5E5A78]">{trace.note}</p>
-                      </li>
+                )}
+
+                {journeyEvaluations.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {journeyEvaluations.map(({ executionEnvironment }) => (
+                      <button
+                        key={executionEnvironment}
+                        type="button"
+                        aria-pressed={selectedEnv === executionEnvironment}
+                        onClick={() => onJourneyModeChange(executionEnvironment)}
+                        className="rounded-md border border-[#E5DFEF] px-2 py-1 text-[11px]"
+                      >
+                        {executionEnvironment.replaceAll('_', ' ')}
+                      </button>
                     ))}
-                  </ol>
+                  </div>
+                )}
+
+                {!activeJourneyEval && (
+                  <p className="text-[#5E5A78]">
+                    Journey checks have not been evaluated for this project.
+                  </p>
+                )}
+                {activeJourneyEval && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between rounded-lg border border-[#E5DFEF] bg-[#FAF9FC] px-3 py-2">
+                      <StatusTextBadge status={activeJourneyEval.overallStatus} />
+                      <span className="text-[11px] text-[#5E5A78] tabular-nums">
+                        {activeJourneyEval.intentionalActionCounts.clicks} clicks ·{' '}
+                        {activeJourneyEval.scriptedDurationMs !== null
+                          ? `${activeJourneyEval.scriptedDurationMs} ms (scripted automation)`
+                          : 'N/A'}
+                      </span>
+                    </div>
+
+                    {activeJourneyEval.notEvaluatedReason ? (
+                      <div className="rounded-lg border border-[#EED28C] bg-[#FFFBEB] p-3 text-[11.5px] text-[#784700]">
+                        <strong>Explicit Not-Evaluated Reason:</strong>{' '}
+                        {activeJourneyEval.notEvaluatedReason}
+                      </div>
+                    ) : (
+                      <ol className="divide-y divide-[#F1EDF8] rounded-lg border border-[#E5DFEF] bg-white">
+                        {activeJourneyEval.stepTraces.map((trace) => (
+                          <li key={trace.stepNumber} className="px-3 py-2 space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[#1F1B2E]">
+                                Step {trace.stepNumber} · {titleFor(trace.pageId)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onSelectPage(trace.pageId)}
+                                className="text-[11px] font-medium text-[#7052B8] hover:underline"
+                              >
+                                Focus page
+                              </button>
+                            </div>
+                            <div className="font-mono text-[10.5px] text-[#7C7694]">
+                              {trace.selector} · {trace.durationMs} ms
+                            </div>
+                            <p className="text-[11px] text-[#5E5A78]">{trace.note}</p>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
+            ))}
         </div>
       </div>
     </aside>

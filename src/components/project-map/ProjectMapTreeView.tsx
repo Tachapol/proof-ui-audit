@@ -7,6 +7,7 @@ import type {
   SharedComponentCluster,
 } from '@/lib/project';
 import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
+import type { JourneyOverlayModel } from '@/lib/project-map/journey-state';
 import type { FindingScopeFilter } from '@/lib/project-map/view-types';
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
 import { CoverageBar, StatusDot } from './StatusBadges';
@@ -19,6 +20,8 @@ interface ProjectMapTreeViewProps {
   selectedPageId: string;
   onSelectPage: (pageId: string) => void;
   scopeFilter: FindingScopeFilter;
+  journeyOverlay?: JourneyOverlayModel | null;
+  onSelectJourneyStep?: (stepNumber: number, pageId?: string) => void;
 }
 
 const PAGE_SIZE = 20;
@@ -31,7 +34,10 @@ export function ProjectMapTreeView({
   selectedPageId,
   onSelectPage,
   scopeFilter,
+  journeyOverlay,
+  onSelectJourneyStep,
 }: ProjectMapTreeViewProps) {
+  const activeJourney = journeyOverlay?.status === 'ready' ? journeyOverlay : null;
   const [query, setQuery] = useState('');
   const [pageOffset, setPageOffset] = useState(0);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
@@ -226,6 +232,43 @@ export function ProjectMapTreeView({
                     </td>
 
                     <td className="min-w-[200px] px-4 py-3 align-top">
+                      {activeJourney &&
+                        (activeJourney.stepsByPageId.get(page.pageId)?.length ?? 0) > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-1">
+                            {activeJourney.stepsByPageId.get(page.pageId)!.map((step) => {
+                              const targetTitle = step.destinationPageId
+                                ? (graphIndex.pageById.get(step.destinationPageId)?.title ??
+                                  step.destinationPageId)
+                                : 'Unresolved';
+                              const badgeNum = step.intentionalActionNumber ?? step.stepNumber;
+                              return (
+                                <button
+                                  key={`tree-jstep-${step.stepNumber}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onSelectJourneyStep?.(step.stepNumber, step.sourcePageId)
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                    step.status === 'failed'
+                                      ? 'border-[#F0B4A4] bg-[#FEF3F2] text-[#B42318]'
+                                      : step.status === 'not_evaluated'
+                                        ? 'border-[#D4CAE8] bg-[#F5F3F9] text-[#5E5A78]'
+                                        : step.transitionKind === 'same_page_state'
+                                          ? 'border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]'
+                                          : 'border-[#B7E1CD] bg-[#ECFDF3] text-[#0E6B47]'
+                                  }`}
+                                >
+                                  <span className="font-mono">#{badgeNum}</span>
+                                  <span>
+                                    {step.transitionKind === 'same_page_state'
+                                      ? `Same-page state · ${step.actionLabel}`
+                                      : `Route → ${targetTitle}`}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       {shownItems.length === 0 ? (
                         <span className="text-[11px] text-[#7C7694]">No outgoing links</span>
                       ) : (

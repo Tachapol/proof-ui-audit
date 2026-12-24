@@ -34,12 +34,16 @@ import styles from './project-map.module.css';
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : 'The project operation failed.';
 
-function syncUrlParams(projectId: string, jobId?: string) {
+function syncUrlParams(projectId: string, jobId?: string, clearJourney = false) {
   try {
     const url = new URL(window.location.href);
     url.searchParams.set('project', projectId);
     if (jobId) url.searchParams.set('job', jobId);
     else url.searchParams.delete('job');
+    if (clearJourney) {
+      url.searchParams.delete('journeyRun');
+      url.searchParams.delete('viewport');
+    }
     window.history.replaceState(null, '', url);
   } catch {
     // Ignore history restrictions
@@ -77,9 +81,13 @@ function parsePendingEntry(raw: string | undefined): PendingSubmissionEntry | un
 export function ProjectMapSession({
   initialProjectId,
   initialJobId,
+  initialJourneyRunId,
+  initialJourneyViewport,
 }: {
   initialProjectId?: string;
   initialJobId?: string;
+  initialJourneyRunId?: string;
+  initialJourneyViewport?: string;
 }) {
   const [projects, setProjects] = useState<ProjectListItem[]>();
   const [selectedId, setSelectedId] = useState(initialProjectId);
@@ -91,7 +99,7 @@ export function ProjectMapSession({
   const [importError, setImportError] = useState<string>();
 
   function selectProject(id: string) {
-    syncUrlParams(id, undefined);
+    syncUrlParams(id, undefined, true);
     setPreferredJobId(undefined);
     setSelectedId(id);
     setImportOpen(false);
@@ -151,6 +159,8 @@ export function ProjectMapSession({
       key={selectedId}
       id={selectedId}
       initialJobId={selectedId === initialProjectId ? preferredJobId : undefined}
+      initialJourneyRunId={selectedId === initialProjectId ? initialJourneyRunId : undefined}
+      initialJourneyViewport={selectedId === initialProjectId ? initialJourneyViewport : undefined}
       projects={projects}
       onSelect={selectProject}
       onImport={() => setImportOpen(true)}
@@ -188,12 +198,16 @@ export function ProjectMapSession({
 function ActiveProject({
   id,
   initialJobId,
+  initialJourneyRunId,
+  initialJourneyViewport,
   projects,
   onSelect,
   onImport,
 }: {
   id: string;
   initialJobId?: string;
+  initialJourneyRunId?: string;
+  initialJourneyViewport?: string;
   projects: ProjectListItem[];
   onSelect: (id: string) => void;
   onImport: () => void;
@@ -851,6 +865,8 @@ function ActiveProject({
       onCancel={() => void mutate(true)}
       onSelectJob={(jobId) => void handleSelectJob(jobId)}
       onImport={onImport}
+      initialJourneyRunId={initialJourneyRunId}
+      initialJourneyViewport={initialJourneyViewport}
       projectPicker={<ProjectPicker projects={projects} id={id} onSelect={onSelect} />}
     />
   );

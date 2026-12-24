@@ -210,3 +210,155 @@
     border-block-end-color: Highlight;
   }
 }
+
+/* Phase 4 M3 — Native modal screenshot inspector dialog */
+.journeyDialog {
+  margin: auto;
+  padding: 0;
+  width: min(960px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  border: 1px solid var(--pm-border-strong);
+  border-radius: 14px;
+  background: var(--pm-surface);
+  color: var(--pm-ink);
+  box-shadow: 0 24px 64px -20px rgba(31, 27, 46, 0.45);
+  overflow: hidden;
+}
+
+.journeyDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.journeyDialog:modal {
+  overscroll-behavior: contain;
+}
+
+.journeyDialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(31, 27, 46, 0.45);
+}
+
+/* Phase 4 M3 — Responsive container-query table for decision complexity */
+.decisionTableWrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  border: 1px solid var(--pm-border);
+  border-radius: 8px;
+  background: #ffffff;
+  container-type: inline-size;
+}
+
+.decisionTable {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 11px;
+  text-align: left;
+}
+
+.decisionTable thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: #faf9fc;
+}
+
+.decisionTable th,
+.decisionTable td {
+  padding: 6px 8px;
+  border-block-end: 1px solid #f1edf8;
+  vertical-align: top;
+}
+
+.decisionTable thead th {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--pm-ink-secondary);
+  border-block-end: 1px solid var(--pm-border);
+  white-space: nowrap;
+}
+
+.decisionTable tbody tr:last-child th,
+.decisionTable tbody tr:last-child td {
+  border-block-end: 0;
+}
+
+.decisionTable tbody th {
+  font-weight: 500;
+  color: var(--pm-ink);
+}
+
+@container (width < 340px) {
+  .decisionTable,
+  .decisionTable thead,
+  .decisionTable tbody,
+  .decisionTable tr,
+  .decisionTable th,
+  .decisionTable td {
+    display: block;
+  }
+
+  .decisionTable thead {
+    display: none;
+  }
+
+  .decisionTable tbody tr {
+    padding: 8px;
+    border-block-end: 1px solid var(--pm-border);
+  }
+
+  .decisionTable tbody tr:last-child {
+    border-block-end: 0;
+  }
+
+  .decisionTable tbody th,
+  .decisionTable tbody td {
+    padding: 2px 0;
+    border-block-end: 0;
+  }
+
+  .decisionTable tbody td:nth-child(2)::before {
+    content: "Status: ";
+    color: var(--pm-ink-muted);
+    font-weight: 500;
+  }
+
+  .decisionTable tbody td:nth-child(3)::before {
+    content: "Eligible n: ";
+    color: var(--pm-ink-muted);
+    font-weight: 500;
+  }
+
+  .decisionTable tbody td:nth-child(4)::before {
+    content: "Index D: ";
+    color: var(--pm-ink-muted);
+    font-weight: 500;
+  }
+
+  .decisionTable tbody td:nth-child(5)::before {
+    content: "Excl / OOS: ";
+    color: var(--pm-ink-muted);
+    font-weight: 500;
+  }
+}
+
+.journeyStepLoop {
+  stroke-dasharray: 5 3;
+}
+
+.journeyPillButton {
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.journeyPillButton:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 10px -4px rgba(31, 27, 46, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .journeyPillButton {
+    transition: none;
+  }
+}

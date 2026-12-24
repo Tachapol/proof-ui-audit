@@ -6,6 +6,8 @@ import type { ProjectWorkspaceDocument } from '@/lib/project';
 import type { WorkerHealth } from '@/lib/project/backend/worker-health';
 import { getWorkerHealth, isActiveJob, type AuditSelection, type JobResponse } from '@/lib/project-map/api';
 import { countAuditOutcomes, type ConflictNotice } from '@/lib/project-map/session-state';
+import { deriveJourneyOverlayModel } from '@/lib/project-map/journey-state';
+import { useJourneySession } from '@/lib/project-map/use-journey-session';
 import type {
   DevPanelTabId,
   FindingScopeFilter,
@@ -45,6 +47,8 @@ interface ProjectMapWorkspaceProps {
   onCancel: () => void;
   onSelectJob: (jobId: string) => void;
   onImport: () => void;
+  initialJourneyRunId?: string;
+  initialJourneyViewport?: string;
   projectPicker: ReactNode;
 }
 
@@ -121,6 +125,8 @@ export function ProjectMapWorkspace({
   onCancel,
   onSelectJob,
   onImport,
+  initialJourneyRunId,
+  initialJourneyViewport,
   projectPicker,
 }: ProjectMapWorkspaceProps) {
   const [viewMode, setViewMode] = useState<MapViewMode>('graph');
@@ -135,6 +141,53 @@ export function ProjectMapWorkspace({
   );
   const [journeyMode, setJourneyMode] = useState<JourneyOverlayMode>('off');
   const [announcement, setAnnouncement] = useState<string>('');
+
+  const journey = useJourneySession({
+    projectId: initialDocument.projectId,
+    revisionId: initialDocument.revision.revisionId,
+    initialRunId: initialJourneyRunId,
+    initialViewportKey: initialJourneyViewport,
+  });
+
+  const activeManifest = useMemo(
+    () =>
+      journey.state.manifests.find(
+        (m) => m.journeyId === journey.state.runDetail?.journeyId,
+      ) ?? journey.state.manifests[0],
+    [journey.state.manifests, journey.state.runDetail?.journeyId],
+  );
+
+  const journeyOverlay = useMemo(() => {
+    if (!journey.state.runDetail || journey.state.runDetail.viewportRuns.length === 0) {
+      return null;
+    }
+    return deriveJourneyOverlayModel({
+      graph: initialDocument.graph,
+      manifest: activeManifest,
+      runDetail: journey.state.runDetail,
+      evaluation: journey.state.evaluation,
+      viewportKey: journey.state.selectedViewportKey,
+    });
+  }, [
+    initialDocument.graph,
+    activeManifest,
+    journey.state.runDetail,
+    journey.state.evaluation,
+    journey.state.selectedViewportKey,
+  ]);
+
+  const canvasJourneyOverlay = journey.state.overlayEnabled ? journeyOverlay : null;
+
+  const handleSelectJourneyStep = (stepNumber: number, pageId?: string) => {
+    journey.selectStep(stepNumber);
+    if (pageId) {
+      setSelectedPageId(pageId);
+      setSelectedFindingId(null);
+    }
+    setInspectorTab('journey');
+    if (!inspectorOpen) setInspectorOpen(true);
+    setAnnouncement(`Selected journey step ${stepNumber}.`);
+  };
 
   // Studio Zoom / Fit state (null = responsive Fit to container)
   const [zoom, setZoom] = useState<number | null>(null);
@@ -227,6 +280,19 @@ export function ProjectMapWorkspace({
       ),
     [initialDocument.graph.states, selectedPage.pageId]
   );
+
+  // If a journey run is explicitly pinned via URL, open the Journey tab on initial mount.
+  const initialPinAppliedRef = useRef(false);
+  useEffect(() => {
+    if (initialJourneyRunId && !initialPinAppliedRef.current) {
+      initialPinAppliedRef.current = true;
+      setInspectorTab('journey');
+      setInspectorOpen(true);
+    }
+  }, [initialJourneyRunId]);
+
+  const showRealJourneyToolbar =
+    journey.state.runs.length > 0 || journey.state.runPinned;
 
   const effectiveZoomDisplay = Math.round((zoom ?? computedFitZoom) * 100);
   const isRunning = isActiveJob(job?.job);
@@ -336,25 +402,83 @@ export function ProjectMapWorkspace({
             </button>
           </div>
 
-          {initialDocument.journeyEvaluations.length > 0 && (
+          {showRealJourneyToolbar ? (
             <>
-              <label className="sr-only" htmlFor="pm-journey-select">
-                Journey Overlay
+              <label className="sr-only" htmlFor="pm-journey-run-select">
+                Journey run overlay
               </label>
               <select
-                id="pm-journey-select"
-                value={journeyMode}
-                onChange={(e) => setJourneyMode(e.target.value as JourneyOverlayMode)}
-                className="h-7 max-w-[190px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
+                id="pm-journey-run-select"
+                value={journey.state.overlayEnabled ? journey.state.selectedRunId : ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) {
+                    journey.setOverlayEnabled(false);
+                  } else {
+                    journey.selectRun(val);
+                    setInspectorTab('journey');
+                    if (!inspectorOpen) setInspectorOpen(true);
+                  }
+                }}
+                className="h-7 max-w-[180px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
               >
-                <option value="off">Journey: Off</option>
-                {initialDocument.journeyEvaluations.map(({ executionEnvironment }) => (
-                  <option key={executionEnvironment} value={executionEnvironment}>
-                    Journey: {executionEnvironment.replaceAll('_', ' ')}
+                <option value="">Journey: Off</option>
+                {journey.state.runPinned &&
+                  journey.state.selectedRunId &&
+                  !journey.state.runs.some((r) => r.runId === journey.state.selectedRunId) && (
+                    <option value={journey.state.selectedRunId}>
+                      Journey: {journey.state.selectedRunId.slice(0, 12)}…
+                    </option>
+                  )}
+                {journey.state.runs.map((run) => (
+                  <option key={run.runId} value={run.runId}>
+                    Journey: {run.runId.slice(0, 12)}…
                   </option>
                 ))}
               </select>
+              {journey.state.overlayEnabled &&
+                journey.state.runDetail &&
+                journey.state.runDetail.viewportRuns.length > 0 && (
+                  <>
+                    <label className="sr-only" htmlFor="pm-journey-viewport-select">
+                      Journey viewport
+                    </label>
+                    <select
+                      id="pm-journey-viewport-select"
+                      value={journey.state.selectedViewportKey}
+                      onChange={(e) => journey.selectViewport(e.target.value)}
+                      className="h-7 rounded-lg border border-[#E5DFEF] bg-white px-1.5 font-mono text-[10.5px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
+                    >
+                      {journey.state.runDetail.viewportRuns.map((vp) => (
+                        <option key={vp.viewportRunId} value={vp.viewportKey}>
+                          {vp.viewport.width}×{vp.viewport.height}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
             </>
+          ) : (
+            initialDocument.journeyEvaluations.length > 0 && (
+              <>
+                <label className="sr-only" htmlFor="pm-journey-select">
+                  Journey Overlay
+                </label>
+                <select
+                  id="pm-journey-select"
+                  value={journeyMode}
+                  onChange={(e) => setJourneyMode(e.target.value as JourneyOverlayMode)}
+                  className="h-7 max-w-[190px] rounded-lg border border-[#E5DFEF] bg-white px-2 text-[11px] font-medium text-[#1F1B2E] hover:border-[#CFC4EC]"
+                >
+                  <option value="off">Journey: Off</option>
+                  {initialDocument.journeyEvaluations.map(({ executionEnvironment }) => (
+                    <option key={executionEnvironment} value={executionEnvironment}>
+                      Journey: {executionEnvironment.replaceAll('_', ' ')}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )
           )}
 
           {initialDocument.sharedComponents.length > 0 && (
@@ -632,6 +756,9 @@ export function ProjectMapWorkspace({
                   setDevPanelTab(tab);
                   setDevPanelOpen(true);
                 }}
+                journeyOverlay={canvasJourneyOverlay}
+                selectedJourneyStepNumber={journey.state.selectedStepNumber}
+                onSelectJourneyStep={handleSelectJourneyStep}
               />
             ) : (
               <ProjectMapTreeView
@@ -641,6 +768,8 @@ export function ProjectMapWorkspace({
                 selectedPageId={selectedPage.pageId}
                 onSelectPage={handleSelectPage}
                 scopeFilter={scopeFilter}
+                journeyOverlay={canvasJourneyOverlay}
+                onSelectJourneyStep={handleSelectJourneyStep}
               />
             )}
           </div>
@@ -698,6 +827,8 @@ export function ProjectMapWorkspace({
               journeyEvaluations={initialDocument.journeyEvaluations}
               journeyMode={journeyMode}
               onJourneyModeChange={setJourneyMode}
+              journeySession={journey}
+              journeyOverlay={journeyOverlay}
               graph={initialDocument.graph}
               pages={initialDocument.graph.pages}
               selectedJob={job}

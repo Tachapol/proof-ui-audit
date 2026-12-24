@@ -8,8 +8,12 @@ import type {
 } from '@/lib/project';
 import type { JobResponse } from '@/lib/project-map/api';
 import { buildProjectGraphIndex } from '@/lib/project-map/graph-index';
+import type {
+  JourneyOverlayModel,
+  JourneyOverlayStep,
+} from '@/lib/project-map/journey-state';
 import type { FindingScopeFilter } from '@/lib/project-map/view-types';
-import { FileText, Info } from 'lucide-react';
+import { FileText, Info, RefreshCw } from 'lucide-react';
 import { CoverageBar } from './StatusBadges';
 import styles from './project-map.module.css';
 
@@ -26,6 +30,9 @@ interface ProjectMapCanvasProps {
   fitNonce: number;
   job?: JobResponse;
   onOpenDevTab: (tab: 'states' | 'dag' | 'telemetry') => void;
+  journeyOverlay?: JourneyOverlayModel | null;
+  selectedJourneyStepNumber?: number | null;
+  onSelectJourneyStep?: (stepNumber: number, pageId?: string) => void;
 }
 
 interface ComputedSvgEdge {
@@ -129,6 +136,9 @@ export function ProjectMapCanvas({
   fitNonce,
   job,
   onOpenDevTab,
+  journeyOverlay,
+  selectedJourneyStepNumber,
+  onSelectJourneyStep,
 }: ProjectMapCanvasProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [fitScale, setFitScale] = useState<number>(0.82);
@@ -142,6 +152,129 @@ export function ProjectMapCanvas({
   } | null>(null);
 
   const { positions, width, height, edges, index } = useMemo(() => buildLayout(graph), [graph]);
+  const activeJourney = journeyOverlay?.status === 'ready' ? journeyOverlay : null;
+
+  const journeyTouchedPageIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!activeJourney) return ids;
+    if (activeJourney.startPageId) ids.add(activeJourney.startPageId);
+    if (activeJourney.goalPageId) ids.add(activeJourney.goalPageId);
+    for (const step of activeJourney.steps) {
+      ids.add(step.sourcePageId);
+      if (step.destinationPageId) ids.add(step.destinationPageId);
+    }
+    return ids;
+  }, [activeJourney]);
+
+  const journeyRouteGeometry = useMemo(() => {
+    if (!activeJourney) return [];
+    const items: {
+      step: JourneyOverlayStep;
+      d: string;
+      midX: number;
+      midY: number;
+      stroke: string;
+      markerEnd: string;
+      dashArray?: string;
+    }[] = [];
+
+    for (const step of activeJourney.routeEdges) {
+      if (!step.destinationPageId) continue;
+      const from = positions.get(step.sourcePageId);
+      const to = positions.get(step.destinationPageId);
+      if (!from || !to) continue;
+
+      const reverse = from.x > to.x;
+      const isVertical = from.x === to.x;
+      const sx = isVertical ? from.x + 146 : from.x + (reverse ? 0 : from.width);
+      const ex = isVertical ? to.x + 146 : to.x + (reverse ? to.width : 0);
+      const sy = isVertical
+        ? from.y + (from.y < to.y ? from.height : 0)
+        : from.y + (reverse ? 62 : 70);
+      const ey = isVertical
+        ? to.y + (from.y < to.y ? 0 : to.height)
+        : to.y + (reverse ? 62 : 70);
+      const bend = reverse ? -44 : 44;
+
+      const d = isVertical
+        ? `M ${sx} ${sy} L ${ex} ${ey}`
+        : `M ${sx} ${sy} C ${sx + bend} ${sy}, ${ex - bend} ${ey}, ${ex} ${ey}`;
+      const midX = (sx + ex) / 2;
+      const midY = (sy + ey) / 2 - (isVertical ? 0 : 18);
+
+      const stroke =
+        step.status === 'failed'
+          ? '#B42318'
+          : step.status === 'not_evaluated'
+            ? '#6E6888'
+            : '#0E6B47';
+      const markerEnd =
+        step.status === 'failed'
+          ? 'url(#pm-arrow-journey-fail)'
+          : step.status === 'not_evaluated'
+            ? 'url(#pm-arrow-journey-ne)'
+            : 'url(#pm-arrow-journey-pass)';
+      const dashArray =
+        step.status === 'failed'
+          ? '6 4'
+          : step.status === 'not_evaluated'
+            ? '2 4'
+            : undefined;
+
+      items.push({ step, d, midX, midY, stroke, markerEnd, dashArray });
+    }
+    return items;
+  }, [activeJourney, positions]);
+
+  const journeyLoopGeometry = useMemo(() => {
+    if (!activeJourney) return [];
+    const items: {
+      step: JourneyOverlayStep;
+      d: string;
+      pillX: number;
+      pillY: number;
+      stroke: string;
+      markerEnd: string;
+    }[] = [];
+
+    for (const [pageId, sameSteps] of activeJourney.samePageStepsByPageId.entries()) {
+      const pos = positions.get(pageId);
+      if (!pos) continue;
+      const hasNodeAbove = Array.from(positions.entries()).some(
+        ([otherId, other]) =>
+          otherId !== pageId &&
+          other.x < pos.x + pos.width &&
+          other.x + other.width > pos.x &&
+          other.y + other.height <= pos.y &&
+          pos.y - (other.y + other.height) < 90,
+      );
+      sameSteps.forEach((step, idx) => {
+        const placeAbove = pos.y >= 56 && !hasNodeAbove;
+        const offset = idx * 14;
+        const startX = pos.x + 56 + offset;
+        const endX = pos.x + 148 + offset;
+        const baseY = placeAbove ? pos.y : pos.y + pos.height;
+        const apexY = placeAbove ? pos.y - 42 - offset : pos.y + pos.height + 42 + offset;
+        const d = `M ${startX} ${baseY} C ${startX - 4} ${apexY}, ${endX + 4} ${apexY}, ${endX} ${baseY}`;
+        const pillX = (startX + endX) / 2;
+        const pillY = placeAbove ? apexY - 2 : apexY + 2;
+        const stroke =
+          step.status === 'failed'
+            ? '#B42318'
+            : step.status === 'not_evaluated'
+              ? '#6E6888'
+              : '#0F766E';
+        const markerEnd =
+          step.status === 'failed'
+            ? 'url(#pm-arrow-journey-fail)'
+            : step.status === 'not_evaluated'
+              ? 'url(#pm-arrow-journey-ne)'
+              : 'url(#pm-arrow-journey-state)';
+        items.push({ step, d, pillX, pillY, stroke, markerEnd });
+      });
+    }
+    return items;
+  }, [activeJourney, positions]);
 
   const auditPageMap = useMemo(
     () => new Map(job?.pages.map((p) => [p.pageId, p]) ?? []),
@@ -187,7 +320,11 @@ export function ProjectMapCanvas({
     computeFit();
   }, [fitNonce, computeFit]);
 
+  // Compute extra vertical headroom when same-page loops sit above/below cards.
   const effectiveZoom = controlledZoom ?? fitScale;
+  const maxLoopBottom = journeyLoopGeometry.reduce((max, item) => Math.max(max, item.pillY + 24), height);
+  const canvasHeight = activeJourney && journeyLoopGeometry.length > 0 ? Math.max(height, maxLoopBottom) : height;
+  const canvasWidth = width;
 
   const handleBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
@@ -272,16 +409,16 @@ export function ProjectMapCanvas({
         <div className="flex min-h-full w-max min-w-full items-center justify-center p-4 sm:p-6">
           <div
             style={{
-              width: `${width * effectiveZoom}px`,
-              height: `${height * effectiveZoom}px`,
+              width: `${canvasWidth * effectiveZoom}px`,
+              height: `${canvasHeight * effectiveZoom}px`,
               transform: `translate(${pan.x}px, ${pan.y}px)`,
             }}
             className="relative shrink-0 overflow-clip"
           >
             <div
               style={{
-                width: `${width}px`,
-                height: `${height}px`,
+                width: `${canvasWidth}px`,
+                height: `${canvasHeight}px`,
                 transform: `scale(${effectiveZoom})`,
                 transformOrigin: 'top left',
               }}
@@ -290,9 +427,9 @@ export function ProjectMapCanvas({
               {/* Directed Aggregated Navigation Edges */}
               <svg
                 aria-hidden="true"
-                width={width}
-                height={height}
-                viewBox={`0 0 ${width} ${height}`}
+                width={canvasWidth}
+                height={canvasHeight}
+                viewBox={`0 0 ${canvasWidth} ${canvasHeight}`}
                 className="pointer-events-none absolute inset-0"
               >
                 <defs>
@@ -318,6 +455,50 @@ export function ProjectMapCanvas({
                   >
                     <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#B42318" />
                   </marker>
+                  <marker
+                    id="pm-arrow-journey-pass"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.2 L 9.2 5 L 0 8.8 z" fill="#0E6B47" />
+                  </marker>
+                  <marker
+                    id="pm-arrow-journey-state"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.2 L 9.2 5 L 0 8.8 z" fill="#0F766E" />
+                  </marker>
+                  <marker
+                    id="pm-arrow-journey-fail"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.2 L 9.2 5 L 0 8.8 z" fill="#B42318" />
+                  </marker>
+                  <marker
+                    id="pm-arrow-journey-ne"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.2 L 9.2 5 L 0 8.8 z" fill="#6E6888" />
+                  </marker>
                 </defs>
 
                 {edges.map((edge) => {
@@ -330,7 +511,7 @@ export function ProjectMapCanvas({
                     ? 'url(#pm-arrow-dead)'
                     : 'url(#pm-arrow-default)';
                   return (
-                    <g key={edge.edgeId}>
+                    <g key={edge.edgeId} opacity={activeJourney ? 0.32 : 1}>
                       <path
                         d={edge.d}
                         fill="none"
@@ -366,7 +547,112 @@ export function ProjectMapCanvas({
                     </g>
                   );
                 })}
+
+                {/* Executed Journey Route Transitions */}
+                {journeyRouteGeometry.map(({ step, d, stroke, markerEnd, dashArray }) => (
+                  <path
+                    key={`jroute-${step.stepNumber}`}
+                    data-testid="journey-route-edge"
+                    data-step-status={step.status}
+                    d={d}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth={selectedJourneyStepNumber === step.stepNumber ? 4 : 3}
+                    strokeDasharray={dashArray}
+                    markerEnd={markerEnd}
+                  />
+                ))}
+
+                {/* Same-Page State Transition Loops */}
+                {journeyLoopGeometry.map(({ step, d, stroke, markerEnd }) => (
+                  <path
+                    key={`jloop-${step.stepNumber}`}
+                    data-testid="journey-state-loop"
+                    data-step-status={step.status}
+                    d={d}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth={selectedJourneyStepNumber === step.stepNumber ? 3.5 : 2.5}
+                    className={styles.journeyStepLoop}
+                    markerEnd={markerEnd}
+                  />
+                ))}
               </svg>
+
+              {/* Clickable Journey Route Transition Pills */}
+              {journeyRouteGeometry.map(({ step, midX, midY }) => {
+                const isSelectedStep = selectedJourneyStepNumber === step.stepNumber;
+                const badgeNum = step.intentionalActionNumber ?? step.stepNumber;
+                return (
+                  <button
+                    key={`jpill-route-${step.stepNumber}`}
+                    type="button"
+                    data-testid="journey-route-pill"
+                    aria-pressed={isSelectedStep}
+                    aria-label={`Step ${step.stepNumber} route transition: ${step.actionLabel} (${step.status})`}
+                    onClick={() => onSelectJourneyStep?.(step.stepNumber, step.sourcePageId)}
+                    style={{
+                      left: `${midX}px`,
+                      top: `${midY}px`,
+                      transform: 'translate(-50%, -50%)',
+                    }}
+                    className={`${styles.journeyPillButton} pointer-events-auto absolute z-20 inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold shadow-xs ${
+                      step.status === 'failed'
+                        ? isSelectedStep
+                          ? 'border-[#B42318] bg-[#B42318] text-white'
+                          : 'border-[#F0B4A4] bg-[#FEF3F2] text-[#B42318]'
+                        : step.status === 'not_evaluated'
+                          ? isSelectedStep
+                            ? 'border-[#6E6888] bg-[#6E6888] text-white'
+                            : 'border-[#D4CAE8] bg-[#F5F3F9] text-[#5E5A78]'
+                          : isSelectedStep
+                            ? 'border-[#0E6B47] bg-[#0E6B47] text-white'
+                            : 'border-[#B7E1CD] bg-[#ECFDF3] text-[#0E6B47]'
+                    }`}
+                  >
+                    <span className="font-mono">#{badgeNum}</span>
+                    <span>{step.actionLabel}</span>
+                  </button>
+                );
+              })}
+
+              {/* Clickable Same-Page State Transition Pills */}
+              {journeyLoopGeometry.map(({ step, pillX, pillY }) => {
+                const isSelectedStep = selectedJourneyStepNumber === step.stepNumber;
+                const badgeNum = step.intentionalActionNumber ?? step.stepNumber;
+                return (
+                  <button
+                    key={`jpill-loop-${step.stepNumber}`}
+                    type="button"
+                    data-testid="journey-state-pill"
+                    aria-pressed={isSelectedStep}
+                    aria-label={`Step ${step.stepNumber} same-page state transition: ${step.actionLabel} (${step.status})`}
+                    onClick={() => onSelectJourneyStep?.(step.stepNumber, step.sourcePageId)}
+                    style={{
+                      left: `${pillX}px`,
+                      top: `${pillY}px`,
+                      transform: 'translate(-50%, -50%)',
+                    }}
+                    className={`${styles.journeyPillButton} pointer-events-auto absolute z-20 inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold shadow-xs ${
+                      step.status === 'failed'
+                        ? isSelectedStep
+                          ? 'border-[#B42318] bg-[#B42318] text-white'
+                          : 'border-[#F0B4A4] bg-[#FEF3F2] text-[#B42318]'
+                        : step.status === 'not_evaluated'
+                          ? isSelectedStep
+                            ? 'border-[#6E6888] bg-[#6E6888] text-white'
+                            : 'border-[#D4CAE8] bg-[#F5F3F9] text-[#5E5A78]'
+                          : isSelectedStep
+                            ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                            : 'border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]'
+                    }`}
+                  >
+                    <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span className="font-mono">#{badgeNum}</span>
+                    <span>State · {step.actionLabel}</span>
+                  </button>
+                );
+              })}
 
               {graph.pages.map((page) => {
                 const pos = positions.get(page.pageId);
@@ -374,7 +660,14 @@ export function ProjectMapCanvas({
 
                 const isSelected = selectedPageId === page.pageId;
                 const matchCount = findingCountByPage.get(page.pageId) ?? 0;
-                const dimmed = scopeFilter !== 'all' && matchCount === 0;
+                const isJourneyTouched = journeyTouchedPageIds.has(page.pageId);
+                const dimmed =
+                  (scopeFilter !== 'all' && matchCount === 0) ||
+                  (activeJourney !== null && !isJourneyTouched);
+                const isJourneyStart = activeJourney?.startPageId === page.pageId;
+                const isJourneyGoal = activeJourney?.goalPageId === page.pageId;
+                const journeyGoalPassed =
+                  activeJourney?.viewportRun.goalVerification.passed === true;
                 const clusterActive = clusterMembers.members.has(page.pageId);
                 const clusterDrifted = clusterMembers.drifted.has(page.pageId);
                 const linkSummary = index.outgoingByPage.get(page.pageId);
@@ -434,12 +727,14 @@ export function ProjectMapCanvas({
                     className={`${styles.nodeCard} absolute flex flex-col overflow-hidden rounded-xl border bg-white text-left ${
                       isSelected
                         ? 'border-2 border-[#7052B8] shadow-xs'
-                        : clusterDrifted
-                          ? 'border-2 border-[#D97706] shadow-xs'
-                          : clusterActive
-                            ? 'border-[#8C70CE] shadow-xs'
-                            : 'border-[#DFD8EC] shadow-xs'
-                    } ${dimmed ? 'opacity-45' : 'opacity-100'}`}
+                        : activeJourney && isJourneyTouched
+                          ? 'border-2 border-[#0E6B47] shadow-xs'
+                          : clusterDrifted
+                            ? 'border-2 border-[#D97706] shadow-xs'
+                            : clusterActive
+                              ? 'border-[#8C70CE] shadow-xs'
+                              : 'border-[#DFD8EC] shadow-xs'
+                    } ${dimmed ? 'opacity-60' : 'opacity-100'}`}
                   >
                     {/* Clean Screenshot or Route Thumbnail */}
                     <div className="relative h-[126px] w-full shrink-0 overflow-hidden border-b border-[#EFEBF7] bg-[#FAF8F5]">
@@ -455,6 +750,24 @@ export function ProjectMapCanvas({
                           <span className="max-w-full truncate font-mono text-[11px]">
                             {page.routePath}
                           </span>
+                        </div>
+                      )}
+                      {activeJourney && (isJourneyStart || isJourneyGoal) && (
+                        <div className="absolute left-2 top-2 flex flex-wrap gap-1">
+                          {isJourneyStart && (
+                            <span className="rounded bg-[#1F1B2E]/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-xs">
+                              Start
+                            </span>
+                          )}
+                          {isJourneyGoal && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-xs ${
+                                journeyGoalPassed ? 'bg-[#0E6B47]' : 'bg-[#B42318]'
+                              }`}
+                            >
+                              {journeyGoalPassed ? 'Goal ✓' : 'Goal ✕'}
+                            </span>
+                          )}
                         </div>
                       )}
                       {nodeStatusTag && (
@@ -518,7 +831,7 @@ export function ProjectMapCanvas({
       {/* Floating Bottom-Left Legend */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex items-center gap-3 rounded-lg border border-[#E5DFEF] bg-white/90 px-2.5 py-1 text-[11px] text-[#5E5A78] shadow-2xs backdrop-blur-xs"
+        className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex flex-wrap items-center gap-3 rounded-lg border border-[#E5DFEF] bg-white/90 px-2.5 py-1 text-[11px] text-[#5E5A78] shadow-2xs backdrop-blur-xs"
       >
         <span className="inline-flex items-center gap-1.5">
           <span className="inline-block h-0.5 w-3.5 bg-[#8C7FB0]" />
@@ -528,6 +841,26 @@ export function ProjectMapCanvas({
           <span className="inline-block h-0.5 w-3.5 border-t-2 border-dotted border-[#B42318]" />
           Dead end
         </span>
+        {activeJourney && (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-[3px] w-3.5 bg-[#0E6B47]" />
+              Route step
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3.5 border-t-2 border-dashed border-[#0F766E]" />
+              Same-page state
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3.5 border-t-2 border-dashed border-[#B42318]" />
+              Failed step
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3.5 border-t-2 border-dotted border-[#6E6888]" />
+              Unverified
+            </span>
+          </>
+        )}
       </div>
 
       {/* Floating Bottom-Right Details Trigger */}
