@@ -364,6 +364,13 @@ describe('M4 policy domain helpers', () => {
     });
   });
 
+  it('excludes pairs with mismatched stateFingerprint or non-primary ctaRole to match backend policy-store eligibility', () => {
+    const mismatchedCheckout = { ...checkoutDesktop, stateFingerprint: 'f'.repeat(64) };
+    expect(findEligibleStandardizeViewports(makeSet([cartDesktop, mismatchedCheckout]))).toEqual([]);
+    const nonPrimaryCart = { ...cartDesktop, ctaRole: null };
+    expect(findEligibleStandardizeViewports(makeSet([nonPrimaryCart, checkoutDesktop]))).toEqual([]);
+  });
+
   it('formats labels cleanly', () => {
     expect(formatPolicyActionLabel('standardize')).toBe('Standardized');
     expect(formatPolicyActionLabel('approve_scoped_exception')).toBe('Scoped Exception');

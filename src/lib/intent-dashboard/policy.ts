@@ -25,7 +25,9 @@ export function normalizeHexInput(raw: string): string | null {
 
 export function isEligibleCohortObservation(obs: ApiObservation): boolean {
   if (obs.evaluationStatus !== 'verified') return false;
+  if (obs.ctaRole !== 'primary_cta') return false;
   if (!obs.artifact || !isArtifactBoundToObservation(obs)) return false;
+  if (typeof obs.stateFingerprint !== 'string' || obs.stateFingerprint.length === 0) return false;
   if (!obs.color?.normalized || !NORMALIZED_HEX_RE.test(obs.color.normalized)) return false;
   if (!obs.element || !obs.classification) return false;
   if (obs.classification.cohort !== 'checkout_progression') return false;
@@ -78,6 +80,7 @@ export function findEligibleStandardizeViewports(
     const cart = carts[0];
     const checkout = checkouts[0];
     if (cart.stateId !== checkout.stateId) continue;
+    if (cart.route === checkout.route || cart.stateFingerprint !== checkout.stateFingerprint) continue;
     const cartColor = cart.color?.normalized ?? null;
     const checkoutColor = checkout.color?.normalized ?? null;
     results.push({
