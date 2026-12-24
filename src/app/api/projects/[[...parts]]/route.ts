@@ -7,6 +7,7 @@ import { auditSelection, cancelAudit, enqueueAudit, getJob, jobEnvelope, jobPath
 import { ProjectStore } from '@/lib/project/backend/store';
 import { jobAvailability, workerHealth } from '@/lib/project/backend/worker-health';
 import { handleIntentGet, handleIntentPost } from '@/lib/project/intent/api';
+import { handleJourneyGet, handleJourneyPost } from '@/lib/project/journey/api';
 import { handleProjectReportGet } from '@/lib/project/report/api';
 
 export const runtime = 'nodejs';
@@ -40,6 +41,9 @@ export function GET(request: Request, context: RouteContext) {
     const projectId = parse(ProjectIdSchema, id);
     if (parts.length >= 2 && resource === 'intent') {
       return handleIntentGet(request, projectId, parts.slice(2));
+    }
+    if (parts.length >= 2 && resource === 'journeys') {
+      return handleJourneyGet(request, projectId, parts.slice(2));
     }
     if (parts.length === 2 && resource === 'report') {
       return handleProjectReportGet(request, projectId);
@@ -76,6 +80,9 @@ export function POST(request: Request, context: RouteContext) {
     const projectId = parse(ProjectIdSchema, id);
     if (parts.length >= 2 && resource === 'intent') {
       return handleIntentPost(request, projectId, parts.slice(2));
+    }
+    if (parts.length >= 2 && resource === 'journeys') {
+      return handleJourneyPost(request, projectId, parts.slice(2));
     }
     if (resource !== 'jobs') return notFound();
     if (parts.length === 2) {
